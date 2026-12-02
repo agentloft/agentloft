@@ -98,7 +98,7 @@ pub async fn connect_ssh_with(
     };
     // What SSH says on the way, for when it doesn't work.
     let said = Arc::new(Mutex::new(String::new()));
-    {
+    let stderr_task = {
         let said = said.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 1024];
@@ -117,8 +117,8 @@ pub async fn connect_ssh_with(
                     said.drain(..cut);
                 }
             }
-        });
-    }
+        })
+    };
     let stream = tokio::io::join(stdout, stdin);
     let handshake = tokio::time::timeout(
         HANDSHAKE,
@@ -137,9 +137,12 @@ pub async fn connect_ssh_with(
             Ok(conn)
         }
         failed => {
-            // Let SSH finish saying why before it's stopped.
+            // Let SSH finish saying why before it's stopped, then wait for
+            // the stderr reader task to drain the pipe so `explain` sees
+            // everything SSH wrote before exiting.
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
             let said = said.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let reason = match failed {
                 Ok(Err(err)) => format!("{err:#}"),
