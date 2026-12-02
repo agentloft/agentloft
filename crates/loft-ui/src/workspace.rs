@@ -686,6 +686,12 @@ impl WorkspaceView {
                 self.panel_open = false;
                 self.toggle_dictation(window, cx);
             }
+            // `submit`: the composer's Send button (sends what's typed, or
+            // stops dictation and sends once transcribed).
+            None if dev == "submit" => {
+                let composer = self.composer_for(thread, window, cx);
+                self.submit(&thread_id, &composer, window, cx, false);
+            }
             // `later:<ms>:<hook>`: a hook, that long after launch.
             Some(("later", rest)) => {
                 if let Some((ms, hook)) = rest.split_once(':')
@@ -2359,6 +2365,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let empty = composer.read(cx).value().trim().is_empty()
+            && !self.is_dictating(thread_id)
             && self.attachments.get(thread_id).is_none_or(|a| a.is_empty())
             && self.pasted.get(thread_id).is_none_or(|p| p.is_empty())
             && self.page_notes.get(thread_id).is_none_or(|n| n.is_empty())
@@ -2380,6 +2387,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
         steer: bool,
     ) {
+        if self.submit_while_dictating(thread_id, window, cx, steer) {
+            return;
+        }
         let typed = composer.read(cx).value().trim().to_owned();
         let has_images = self
             .attachments

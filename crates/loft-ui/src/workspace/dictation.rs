@@ -3,8 +3,9 @@
 //! transcribes live, `Request::VoiceLive*`, shown above the toolbar while
 //! recording; else all at once at the end, `Request::VoiceTranscribe`),
 //! optionally tidies it (`Request::VoiceCleanup`), and the text goes where
-//! the cursor was when recording began. Nothing is sent to the agent: the
-//! text waits in the draft like typed text.
+//! the cursor was when recording began. Finishing puts the text in the
+//! draft like typed text; pressing Send (or ↩ / ⌘↩) while dictating stops
+//! recording and sends the completed message once transcription finishes.
 
 use super::WorkspaceView;
 use crate::press::ClaimsPress as _;
@@ -52,7 +53,33 @@ pub(super) struct Dictation {
     heard: (String, String),
     /// Hold to talk: what is being held; letting go finishes.
     held: Option<Held>,
+    /// Send the draft as soon as this dictation lands in it (`true`: steer
+    /// the running turn).
+    send_after: Option<bool>,
     _task: Task<()>,
+}
+
+impl Dictation {
+    /// Where the text goes: the selection recording began with, if the
+    /// draft is as it was; otherwise where the cursor is now.
+    fn insertion(&self, value: &str, now: Range<usize>) -> Range<usize> {
+        insertion_range(Some((&self.start.0, self.start.1.clone())), value, now)
+    }
+
+    fn queue_send(&mut self, steer: bool) {
+        self.send_after = Some(self.send_after.unwrap_or(false) | steer);
+    }
+}
+
+/// What `finish_dictation` did with the recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finish {
+    /// Transcription is running; `put_in` will run when it finishes.
+    Transcribing,
+    /// Shorter than `MIN_SECONDS` (a slip of the finger): dropped.
+    TooShort,
+    /// Not connected to the daemon (or not recording).
+    Failed,
 }
 
 /// What a hold-to-talk recording lasts as long as.
@@ -263,7 +290,9 @@ impl WorkspaceView {
         };
         d.held = None;
         match d.phase {
-            Phase::Recording(_) => self.finish_dictation(window, cx),
+            Phase::Recording(_) => {
+                self.finish_dictation(window, cx);
+            }
             Phase::Starting => {
                 self.cancel_dictation(cx);
             }
@@ -274,13 +303,61 @@ impl WorkspaceView {
     /// The microphone button or the shortcut.
     pub(super) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.dictation.as_ref().map(|d| &d.phase) {
-            Some(Phase::Recording(_)) => self.finish_dictation(window, cx),
+            Some(Phase::Recording(_)) => {
+                self.finish_dictation(window, cx);
+            }
             Some(Phase::Starting) => {
                 self.cancel_dictation(cx);
             }
             // Already on its way.
             Some(Phase::Transcribing | Phase::Tidying(_)) => {}
             None => self.start_dictation(window, cx),
+        }
+    }
+
+    /// Whether dictation is active in `thread_id`.
+    pub(super) fn is_dictating(&self, thread_id: &ThreadId) -> bool {
+        self.dictation
+            .as_ref()
+            .is_some_and(|d| &d.thread_id == thread_id)
+    }
+
+    /// Handle a submit (Send button, ↩, or ⌘↩) while dictating in
+    /// `thread_id`: stop recording and send once the transcript lands in
+    /// the draft. Returns `true` when sending is now waiting on dictation
+    /// (or failed to start transcribing), `false` when the caller should
+    /// send whatever is already in the draft right away.
+    pub(super) fn submit_while_dictating(
+        &mut self,
+        thread_id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        steer: bool,
+    ) -> bool {
+        let Some(d) = self
+            .dictation
+            .as_mut()
+            .filter(|d| &d.thread_id == thread_id)
+        else {
+            return false;
+        };
+        match &d.phase {
+            Phase::Starting => {
+                // Nothing recorded yet: drop the pending microphone and let
+                // the caller send whatever is already in the draft.
+                self.cancel_dictation(cx);
+                false
+            }
+            Phase::Recording(_) => {
+                d.held = None;
+                d.queue_send(steer);
+                !matches!(self.finish_dictation(window, cx), Finish::TooShort)
+            }
+            Phase::Transcribing | Phase::Tidying(_) => {
+                d.queue_send(steer);
+                cx.notify();
+                true
+            }
         }
     }
 
@@ -354,6 +431,7 @@ impl WorkspaceView {
             live: Live::Asking,
             heard: Default::default(),
             held: None,
+            send_after: None,
             _task: task,
         });
         cx.notify();
@@ -537,12 +615,12 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn finish_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Finish {
         let Some(d) = self.dictation.as_mut() else {
-            return;
+            return Finish::Failed;
         };
         let Phase::Recording(_) = d.phase else {
-            return;
+            return Finish::Failed;
         };
         let Phase::Recording(recorder) = std::mem::replace(&mut d.phase, Phase::Transcribing)
         else {
@@ -550,16 +628,15 @@ impl WorkspaceView {
         };
         let pcm = recorder.finish();
         if (pcm.len() as f32) < MIN_SECONDS * SAMPLE_RATE as f32 {
-            self.dictation = None;
-            cx.notify();
-            return;
+            self.cancel_dictation(cx);
+            return Finish::TooShort;
         }
         let Some(client) = self.store.read(cx).client() else {
-            self.dictation = None;
+            self.cancel_dictation(cx);
             self.store.update(cx, |s, cx| {
                 s.toast_error("Not connected to Agentloft.".into(), cx)
             });
-            return;
+            return Finish::Failed;
         };
         let audio: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
         let cleanup = {
@@ -567,6 +644,9 @@ impl WorkspaceView {
             // On another computer its own settings decide; the daemon
             // answers the transcript as heard when cleanup is off there.
             self.store.read(cx).remote().is_some() || !matches!(voice.cleanup.trim(), "" | "off")
+        };
+        let Some(d) = self.dictation.as_mut() else {
+            return Finish::Failed;
         };
         let live = match d.live {
             Live::On { id, .. } => Some(id),
@@ -683,6 +763,7 @@ impl WorkspaceView {
             });
         });
         cx.notify();
+        Finish::Transcribing
     }
 
     /// Skip: the transcript goes in as heard, without waiting for cleanup.
@@ -698,30 +779,15 @@ impl WorkspaceView {
         let d = self.dictation.as_ref()?;
         let composer = self.composers.get(&d.thread_id)?;
         let value = composer.read(cx).value().to_string();
-        let range = self.insertion(&value, composer.read(cx).selected_range());
+        let range = d.insertion(&value, composer.read(cx).selected_range());
         Some((
             value[..range.start].to_owned(),
             value[range.end..].to_owned(),
         ))
     }
 
-    /// Where the text goes: the selection recording began with, if the
-    /// draft is as it was; otherwise where the cursor is now.
-    fn insertion(&self, value: &str, now: Range<usize>) -> Range<usize> {
-        let fits = |r: &Range<usize>| {
-            r.start <= r.end
-                && r.end <= value.len()
-                && value.is_char_boundary(r.start)
-                && value.is_char_boundary(r.end)
-        };
-        match &self.dictation {
-            Some(d) if d.start.0 == value && fits(&d.start.1) => d.start.1.clone(),
-            _ if fits(&now) => now,
-            _ => value.len()..value.len(),
-        }
-    }
-
-    /// Put `text` into the draft and end the dictation.
+    /// Put `text` into the draft and end the dictation. If the user pressed
+    /// Send while dictating, send the completed draft now.
     fn put_in(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.dictation.take() else {
             return;
@@ -734,17 +800,21 @@ impl WorkspaceView {
             let c = composer.read(cx);
             (c.value().to_string(), c.selected_range())
         };
-        self.dictation = Some(d);
-        let range = self.insertion(&value, now);
-        self.dictation = None;
+        let range = d.insertion(&value, now);
         let text = spaced(&value[..range.start], text.trim(), &value[range.end..]);
         // An edit like any other: it can be undone, and the draft follows.
         composer.update(cx, |c, cx| {
             c.set_selected_range(range, cx);
             c.insert(text, window, cx);
         });
-        let focus = gpui_kit::Focusable::focus_handle(composer.read(cx), cx);
-        window.focus(&focus, cx);
+        if let Some(steer) = d.send_after {
+            self.submit(&d.thread_id, &composer, window, cx, steer);
+            return;
+        }
+        if self.store.read(cx).selected.as_ref() == Some(&d.thread_id) {
+            let focus = gpui_kit::Focusable::focus_handle(composer.read(cx), cx);
+            window.focus(&focus, cx);
+        }
     }
 
     /// The microphone button, or while dictating, the recording's controls.
@@ -858,12 +928,20 @@ impl WorkspaceView {
             Phase::Transcribing => row
                 .text_color(p.muted_foreground)
                 .child(crate::spinner::Spinner::new().xsmall())
-                .child("Transcribing…")
+                .child(if d.send_after.is_some() {
+                    "Transcribing to send…"
+                } else {
+                    "Transcribing…"
+                })
                 .child(cancel),
             Phase::Tidying(_) => row
                 .text_color(p.muted_foreground)
                 .child(crate::spinner::Spinner::new().xsmall())
-                .child("Tidying…")
+                .child(if d.send_after.is_some() {
+                    "Tidying to send…"
+                } else {
+                    "Tidying…"
+                })
                 .child(
                     div()
                         .id("dictate-skip")
@@ -879,7 +957,8 @@ impl WorkspaceView {
                             this.skip_cleanup(window, cx);
                             cx.stop_propagation();
                         })),
-                ),
+                )
+                .when(d.send_after.is_some(), |r| r.child(cancel)),
         };
         Some(
             element
@@ -960,6 +1039,26 @@ fn meter(levels: &[f32], p: &Palette) -> impl gpui_kit::IntoElement {
     )
 }
 
+/// Where the text goes: `start`'s selection if the draft still equals
+/// `start`'s text, otherwise `now` if it fits, otherwise the end.
+fn insertion_range(
+    start: Option<(&str, Range<usize>)>,
+    value: &str,
+    now: Range<usize>,
+) -> Range<usize> {
+    let fits = |r: &Range<usize>| {
+        r.start <= r.end
+            && r.end <= value.len()
+            && value.is_char_boundary(r.start)
+            && value.is_char_boundary(r.end)
+    };
+    match start {
+        Some((before, range)) if before == value && fits(&range) => range,
+        _ if fits(&now) => now,
+        _ => value.len()..value.len(),
+    }
+}
+
 /// `text` with a space before it when it would otherwise run into the word
 /// before, and after it when the next character is a word's.
 fn spaced(before: &str, text: &str, after: &str) -> String {
@@ -976,7 +1075,7 @@ fn spaced(before: &str, text: &str, after: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::spaced;
+    use super::{insertion_range, spaced};
 
     #[test]
     fn dictated_text_is_spaced_from_its_neighbours() {
@@ -984,5 +1083,27 @@ mod tests {
         assert_eq!(spaced("Then", "run it", ""), " run it");
         assert_eq!(spaced("Then ", "run it", "now"), "run it ");
         assert_eq!(spaced("a\n", "b", ". c"), "b");
+        assert_eq!(
+            spaced("First recording.", "Second recording.", ""),
+            " Second recording."
+        );
+    }
+
+    #[test]
+    fn insertion_uses_start_selection_when_draft_unchanged_else_cursor() {
+        // Second recording after the first landed at the end of the draft.
+        let first = "First recording.";
+        let end = first.len()..first.len();
+        assert_eq!(
+            insertion_range(Some((first, end.clone())), first, 0..0),
+            end
+        );
+        // Draft edited while recording: falls back to current cursor.
+        assert_eq!(
+            insertion_range(Some((first, end)), "Edited draft", 6..6),
+            6..6
+        );
+        // Out-of-bounds cursor falls back to end of draft.
+        assert_eq!(insertion_range(None, "short", 10..12), 5..5);
     }
 }
