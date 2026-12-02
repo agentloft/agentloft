@@ -638,6 +638,155 @@ pub(crate) fn render_item(
                 })
                 .into_any_element()
         }
+        ItemBody::Handoff {
+            from_harness,
+            from_model,
+            to_harness,
+            to_model,
+            strategy,
+            selected_items,
+            omitted_items,
+            delivery,
+            text,
+        } => {
+            let open = state.is_expanded(&item.id, false);
+            let key = item.id.clone();
+            let thread = thread.clone();
+            let failed = item.status == ItemStatus::Failed;
+            let tone = if failed { p.danger } else { p.muted_foreground };
+            let endpoint_label = |h: &loft_protocol::HarnessId, m: &Option<String>| match m {
+                Some(m) if !m.trim().is_empty() => crate::workspace::pretty_model(m),
+                _ => crate::workspace::harness_name(h).to_owned(),
+            };
+            let from_label = endpoint_label(from_harness, from_model);
+            let to_label = endpoint_label(to_harness, to_model);
+            let mut meta_parts = Vec::new();
+            if *strategy == loft_protocol::HandoffStrategy::Delta {
+                meta_parts.push("delta".to_owned());
+            }
+            if *selected_items > 0 || *omitted_items > 0 {
+                let item_word = if *selected_items == 1 {
+                    "item"
+                } else {
+                    "items"
+                };
+                let mut count = format!("{selected_items} {item_word}");
+                if *omitted_items > 0 {
+                    count.push_str(&format!(", {omitted_items} omitted"));
+                }
+                meta_parts.push(count);
+            }
+            if let Some(d) = delivery {
+                meta_parts.push(match d {
+                    loft_protocol::HandoffDelivery::Injected => "native".to_owned(),
+                    loft_protocol::HandoffDelivery::Inline => "inline".to_owned(),
+                });
+            }
+            let meta = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
+            v_flex()
+                .w_full()
+                .gap_2()
+                .py_1()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("handoff-{}", item.id)))
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(tone)
+                        .hover(|d| d.text_color(if failed { p.danger } else { p.foreground }))
+                        .on_click(move |_, _, cx| {
+                            thread.update(cx, |t, cx| t.toggle(key.clone(), false, cx));
+                        })
+                        .child(div().flex_1().h(px(1.)).bg(p.border))
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1p5()
+                                .items_center()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(999.))
+                                .border_1()
+                                .border_color(if failed {
+                                    p.danger.opacity(0.4)
+                                } else {
+                                    p.border
+                                })
+                                .bg(p.elevated)
+                                .child(Icon::new(IconName::GitCompare).xsmall())
+                                .child(if failed {
+                                    "Context handoff failed"
+                                } else {
+                                    "Context handoff"
+                                })
+                                .child(div().text_color(p.faint_foreground).child("·"))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(crate::brand::agent_logo(
+                                            from_harness.as_str(),
+                                            px(12.),
+                                            p,
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.foreground)
+                                                .child(from_label),
+                                        ),
+                                )
+                                .child(
+                                    Icon::new(IconName::ArrowRight)
+                                        .xsmall()
+                                        .text_color(p.faint_foreground),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(crate::brand::agent_logo(
+                                            to_harness.as_str(),
+                                            px(12.),
+                                            p,
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.foreground)
+                                                .child(to_label),
+                                        ),
+                                )
+                                .child(chevron(open)),
+                        )
+                        .child(div().flex_1().h(px(1.)).bg(p.border)),
+                )
+                .when(open, |d| {
+                    d.child(
+                        v_flex()
+                            .gap_1p5()
+                            .pl_3()
+                            .border_l_1()
+                            .border_color(p.border)
+                            .when_some(meta, |d, meta| {
+                                d.child(div().text_xs().text_color(p.faint_foreground).child(meta))
+                            })
+                            .child(
+                                div().text_sm().text_color(p.muted_foreground).child(
+                                    TextView::markdown(
+                                        SharedString::from(format!("handoff-md-{}", item.id)),
+                                        text.clone(),
+                                    )
+                                    .selectable(true),
+                                ),
+                            ),
+                    )
+                })
+                .into_any_element()
+        }
         ItemBody::UserMessage { text, attachments } => {
             use gpui_kit::StyledImage as _;
             use gpui_kit::component::menu::ContextMenuExt as _;
@@ -2594,9 +2743,18 @@ fn render_turn_footer(
     });
 
     // Fork the conversation (and files) as of the end of this turn.
+    let turn_harness = turn
+        .harness
+        .clone()
+        .unwrap_or_else(|| model.thread.harness.clone());
+    let multi_harness = model
+        .turns
+        .iter()
+        .filter_map(|t| t.harness.as_ref())
+        .any(|h| h != &turn_harness);
     let fork = idle.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
-        let current = model.thread.harness.clone();
+        let current = turn_harness.clone();
         Button::new(SharedString::from(format!("fork-turn-{}", turn.id)))
             .cursor_pointer()
             .icon(IconName::GitFork)
@@ -2667,6 +2825,16 @@ fn render_turn_footer(
         .items_center()
         .text_xs()
         .text_color(color)
+        .when(multi_harness, |d| {
+            let who = turn
+                .model
+                .as_deref()
+                .map(crate::workspace::pretty_model)
+                .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned());
+            d.child(crate::brand::agent_logo(turn_harness.as_str(), px(12.), p))
+                .child(who)
+                .child("·")
+        })
         .child(Icon::new(icon).xsmall())
         .child(parts.join(" · "))
         .child(

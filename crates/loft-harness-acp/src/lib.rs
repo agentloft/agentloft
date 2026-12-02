@@ -373,6 +373,7 @@ impl Harness for AcpHarness {
             live_model_switch: false,
             live_mode_switch: false,
             compact: false,
+            inject_history: false,
         }
     }
 
@@ -687,7 +688,8 @@ async fn run(
                 match cmd {
                     Some(SessionCommand::StartTurn(input)) => {
                         let images = read_images(&input.images).await;
-                        t.start_turn_with(&input.text, images)
+                        let text = input.prompt_text();
+                        t.start_turn_with(&text, images)
                     }
                     Some(SessionCommand::Steer(input)) => {
                         let images = read_images(&input.images).await;
@@ -906,6 +908,7 @@ mod tests {
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Hello".into(),
                 images: Vec::new(),
+                handoff: None,
             }))
             .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1113,6 +1116,7 @@ read l
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Start daemon".into(),
                 images: Vec::new(),
+                handoff: None,
             }))
             .unwrap();
         let seen = tokio::time::timeout(Duration::from_secs(10), async {

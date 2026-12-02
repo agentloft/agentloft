@@ -2,7 +2,7 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
-use loft_harness::{HarnessEvent, ToolResult};
+use loft_harness::{HandoffContext, HandoffRole, HarnessEvent, ToolResult};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
     Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
@@ -27,6 +27,13 @@ enum Pending {
     ThreadStart,
     ThreadResume,
     ThreadFork,
+    /// Injecting historical cross-harness context (`thread/inject_items`)
+    /// ahead of `turn/start`. Falls back to `inline` on `-32601`.
+    InjectItems {
+        text: String,
+        images: Vec<String>,
+        inline: String,
+    },
     TurnStart,
     /// The skills Codex has (`skills/list`).
     Skills,
@@ -116,7 +123,7 @@ pub struct Translator {
     thread_id: Option<String>,
     turn_id: Option<String>,
     /// Prompts queued until the thread exists.
-    queued: VecDeque<(String, Vec<String>)>,
+    queued: VecDeque<(String, Vec<String>, Option<HandoffContext>)>,
     approvals: HashMap<String, OpenApproval>,
     usage: Option<Usage>,
     interrupted: bool,
@@ -835,19 +842,74 @@ impl Translator {
         self.request(Pending::TurnStart, "turn/start", params)
     }
 
+    fn turn_start_with_handoff(
+        &mut self,
+        text: &str,
+        images: &[String],
+        handoff: Option<HandoffContext>,
+        thread: &str,
+    ) -> Vec<Out> {
+        let Some(handoff) = handoff else {
+            return self.turn_start(text, images, thread);
+        };
+        let mut items = Vec::with_capacity(handoff.messages.len() + 1);
+        items.push(json!({
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": handoff.header }],
+        }));
+        for msg in handoff.messages {
+            let (role, content_type) = match msg.role {
+                HandoffRole::User => ("user", "input_text"),
+                HandoffRole::Assistant => ("assistant", "output_text"),
+            };
+            items.push(json!({
+                "type": "message",
+                "role": role,
+                "content": [{ "type": content_type, "text": msg.text }],
+            }));
+        }
+        vec![Out::Send(self.request(
+            Pending::InjectItems {
+                text: text.to_owned(),
+                images: images.to_vec(),
+                inline: handoff.inline,
+            },
+            "thread/inject_items",
+            json!({
+                "threadId": thread,
+                "items": items,
+            }),
+        ))]
+    }
+
     pub fn start_turn(&mut self, text: &str) -> Vec<Out> {
         self.start_turn_with(text, &[])
     }
 
     /// A prompt with image file paths (`localImage` inputs).
     pub fn start_turn_with(&mut self, text: &str, images: &[String]) -> Vec<Out> {
+        self.start_turn_with_handoff(text, images, None)
+    }
+
+    /// A prompt with image file paths and an optional cross-harness handoff.
+    pub fn start_turn_with_handoff(
+        &mut self,
+        text: &str,
+        images: &[String],
+        handoff: Option<HandoffContext>,
+    ) -> Vec<Out> {
         self.interrupted = false;
         self.usage = None;
         self.own_turn_pending = true;
         let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
         match self.thread_id.clone() {
-            Some(thread) => out.extend(self.turn_start(text, images, &thread)),
-            None => self.queued.push_back((text.to_owned(), images.to_vec())),
+            Some(thread) => {
+                out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
+            }
+            None => self
+                .queued
+                .push_back((text.to_owned(), images.to_vec(), handoff)),
         }
         out
     }
@@ -1045,6 +1107,13 @@ impl Translator {
                 // A lost/unknown thread: start fresh rather than failing forever.
                 Pending::ThreadResume => {
                     self.resume = None;
+                    // If a delta handoff was queued for the resumed session,
+                    // upgrade it to its full-thread fallback for the fresh one.
+                    for (_, _, handoff) in &mut self.queued {
+                        if let Some(full) = handoff.as_mut().and_then(|h| h.full_fallback.take()) {
+                            *handoff = Some(*full);
+                        }
+                    }
                     vec![
                         Out::Event(HarnessEvent::Notice {
                             level: NoticeLevel::Warning,
@@ -1066,6 +1135,38 @@ impl Translator {
                         }),
                         Out::Send(self.open_thread()),
                     ]
+                }
+                Pending::InjectItems {
+                    text,
+                    images,
+                    inline,
+                } => {
+                    let code = err.get("code").and_then(Value::as_i64);
+                    // Only `-32601` (method not found on older Codex CLIs)
+                    // falls back to inline context before history mutation;
+                    // any other error leaves injection ambiguous and fails the turn.
+                    if code == Some(-32601)
+                        && let Some(thread) = self.thread_id.clone()
+                    {
+                        let prompt = if inline.is_empty() {
+                            text
+                        } else {
+                            format!("{inline}\n\nUser message:\n{text}")
+                        };
+                        let mut out = vec![Out::Event(HarnessEvent::HandoffDelivered {
+                            injected: false,
+                        })];
+                        out.extend(self.turn_start(&prompt, &images, &thread));
+                        out
+                    } else {
+                        self.own_turn_pending = false;
+                        self.queued.clear();
+                        vec![Out::Event(HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Failed,
+                            usage: None,
+                            error: Some(format!("Codex: {msg}")),
+                        })]
+                    }
                 }
                 Pending::Initialize | Pending::ThreadStart | Pending::TurnStart => {
                     self.own_turn_pending = false;
@@ -1131,7 +1232,16 @@ impl Translator {
                     "skills/list",
                     json!({ "cwds": [cwd] }),
                 )));
-                while let Some((text, images)) = self.queued.pop_front() {
+                while let Some((text, images, handoff)) = self.queued.pop_front() {
+                    out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
+                }
+                out
+            }
+            Pending::InjectItems { text, images, .. } => {
+                let mut out = vec![Out::Event(HarnessEvent::HandoffDelivered {
+                    injected: true,
+                })];
+                if let Some(thread) = self.thread_id.clone() {
                     out.extend(self.turn_start(&text, &images, &thread));
                 }
                 out
@@ -2779,5 +2889,196 @@ mod tests {
         };
         assert_eq!(title, "python3 - <<'PY' print(1) print(2) PY");
         assert_eq!(input["command"], script);
+    }
+
+    #[test]
+    fn handoff_injects_items_before_turn_start_and_falls_back_on_method_not_found() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let init = t.initialize();
+        let init_id = init["id"].as_u64().unwrap();
+        let out = t.on_line(&format!(r#"{{"id":{init_id},"result":{{}}}}"#));
+        let start_id = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v) if v.get("method").and_then(Value::as_str) == Some("thread/start") => {
+                    v["id"].as_u64()
+                }
+                _ => None,
+            })
+            .unwrap();
+        t.on_line(&format!(
+            r#"{{"id":{start_id},"result":{{"thread":{{"id":"T1"}},"model":"gpt-5.3-codex"}}}}"#
+        ));
+
+        let handoff = HandoffContext {
+            header: "Cross-harness context handoff.".into(),
+            messages: vec![
+                loft_harness::HandoffMessage {
+                    role: HandoffRole::User,
+                    text: "Fix bug".into(),
+                },
+                loft_harness::HandoffMessage {
+                    role: HandoffRole::Assistant,
+                    text: "Found it".into(),
+                },
+            ],
+            inline: "Cross-harness context handoff.\n\nFix bug\n\nFound it".into(),
+            full_fallback: None,
+        };
+
+        // 1. Supported server: thread/inject_items succeeds, then clean turn/start.
+        let out = t.start_turn_with_handoff("Write tests", &[], Some(handoff.clone()));
+        let inject = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v)
+                    if v.get("method").and_then(Value::as_str) == Some("thread/inject_items") =>
+                {
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+            .expect("thread/inject_items request");
+        assert_eq!(inject["params"]["threadId"], "T1");
+        assert_eq!(inject["params"]["items"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            inject["params"]["items"][2]["content"][0]["type"],
+            "output_text"
+        );
+        let inject_id = inject["id"].as_u64().unwrap();
+        let out = t.on_line(&format!(r#"{{"id":{inject_id},"result":{{}}}}"#));
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Out::Event(HarnessEvent::HandoffDelivered { injected: true })
+        )));
+        let turn_start = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v) if v.get("method").and_then(Value::as_str) == Some("turn/start") => {
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+            .expect("turn/start after inject");
+        assert_eq!(turn_start["params"]["input"][0]["text"], "Write tests");
+
+        // 2. Older server (-32601): falls back to inline prompt text.
+        let out = t.start_turn_with_handoff("Second try", &[], Some(handoff.clone()));
+        let inject_id = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v)
+                    if v.get("method").and_then(Value::as_str) == Some("thread/inject_items") =>
+                {
+                    v["id"].as_u64()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let out = t.on_line(&format!(
+            r#"{{"id":{inject_id},"error":{{"code":-32601,"message":"method not found"}}}}"#
+        ));
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Out::Event(HarnessEvent::HandoffDelivered { injected: false })
+        )));
+        let turn_start = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v) if v.get("method").and_then(Value::as_str) == Some("turn/start") => {
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+            .expect("turn/start fallback");
+        let sent_text = turn_start["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(sent_text.contains("Cross-harness context handoff."));
+        assert!(sent_text.ends_with("User message:\nSecond try"));
+
+        // 3. Other error (-32602): fails the turn without sending turn/start.
+        let out = t.start_turn_with_handoff("Third try", &[], Some(handoff));
+        let inject_id = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v)
+                    if v.get("method").and_then(Value::as_str) == Some("thread/inject_items") =>
+                {
+                    v["id"].as_u64()
+                }
+                _ => None,
+            })
+            .unwrap();
+        let out = t.on_line(&format!(
+            r#"{{"id":{inject_id},"error":{{"code":-32602,"message":"invalid params"}}}}"#
+        ));
+        assert!(out.iter().all(|o| !matches!(o, Out::Send(_))));
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Out::Event(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn failed_thread_resume_upgrades_queued_delta_handoff_to_full() {
+        let mut t = Translator::new("/w".into(), None, None, Some("old-thread".into()));
+        let init = t.initialize();
+        let init_id = init["id"].as_u64().unwrap();
+        let out = t.on_line(&format!(r#"{{"id":{init_id},"result":{{}}}}"#));
+        let resume_id = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v)
+                    if v.get("method").and_then(Value::as_str) == Some("thread/resume") =>
+                {
+                    v["id"].as_u64()
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        let delta = HandoffContext {
+            header: "DELTA".into(),
+            messages: vec![],
+            inline: "DELTA".into(),
+            full_fallback: Some(Box::new(HandoffContext {
+                header: "FULL".into(),
+                messages: vec![],
+                inline: "FULL".into(),
+                full_fallback: None,
+            })),
+        };
+        let _ = t.start_turn_with_handoff("Continue", &[], Some(delta));
+
+        // Resume fails -> starts fresh thread.
+        let out = t.on_line(&format!(
+            r#"{{"id":{resume_id},"error":{{"code":-32000,"message":"not found"}}}}"#
+        ));
+        let start_id = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v) if v.get("method").and_then(Value::as_str) == Some("thread/start") => {
+                    v["id"].as_u64()
+                }
+                _ => None,
+            })
+            .expect("fresh thread/start");
+        let out = t.on_line(&format!(
+            r#"{{"id":{start_id},"result":{{"thread":{{"id":"NEW"}}}}}}"#
+        ));
+        let inject = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v)
+                    if v.get("method").and_then(Value::as_str) == Some("thread/inject_items") =>
+                {
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+            .expect("inject_items");
+        assert_eq!(inject["params"]["items"][0]["content"][0]["text"], "FULL");
     }
 }

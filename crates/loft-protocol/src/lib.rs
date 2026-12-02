@@ -310,10 +310,18 @@ pub enum Request {
         thread_id: ThreadId,
         effort: Option<String>,
     },
-    /// Change a thread's harness; only allowed before its first message.
+    /// Change a thread's harness. Allowed before the first message and
+    /// between turns on a started thread (context is handed off when the
+    /// next message runs on the new harness).
     SetThreadHarness {
         thread_id: ThreadId,
         harness: HarnessId,
+        /// Optional model to select on the target harness.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Optional reasoning effort to select on the target harness.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// Work in the project checkout or in a new worktree (created on the
     /// first message); only allowed before the first message.

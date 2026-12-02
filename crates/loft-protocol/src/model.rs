@@ -2,6 +2,7 @@
 
 use crate::ids::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Project {
@@ -179,6 +180,29 @@ pub struct Thread {
     /// `WaitingApproval` meanwhile. Cleared when the daemon starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
+    /// Native session state remembered per harness across mid-thread
+    /// cross-harness handoffs. The active harness's session id is also
+    /// mirrored in `native_session_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub harness_sessions: BTreeMap<String, HarnessSessionState>,
+}
+
+/// Per-harness session state kept across cross-harness handoffs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessSessionState {
+    /// Provider's native session id for this harness on this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    /// Highest turn ordinal whose conversation has been delivered to
+    /// (or produced by) this harness session.
+    #[serde(default)]
+    pub last_seen_ordinal: u32,
+    /// Model last used by this harness on this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Effort last used by this harness on this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl Thread {
@@ -233,6 +257,7 @@ impl Thread {
             landed,
             suggestion,
             handover,
+            harness_sessions,
         } = self;
         Thread {
             id: id.clone(),
@@ -260,6 +285,7 @@ impl Thread {
             landed: *landed,
             suggestion: suggestion.clone(),
             handover: handover.clone(),
+            harness_sessions: harness_sessions.clone(),
         }
     }
 }
@@ -602,6 +628,10 @@ pub struct Turn {
     /// don't have it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The harness that ran the turn (older turns don't have it; fall back
+    /// to the thread's harness).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
 }
 
 /// Tokens in the agent's context, and the most it holds when it says.
@@ -682,6 +712,24 @@ pub enum ItemBody {
     ContextSummary {
         text: String,
     },
+    /// Cross-harness context handoff recorded when a thread switches
+    /// harnesses mid-conversation.
+    Handoff {
+        from_harness: HarnessId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_model: Option<String>,
+        to_harness: HarnessId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_model: Option<String>,
+        strategy: HandoffStrategy,
+        #[serde(default)]
+        selected_items: u32,
+        #[serde(default)]
+        omitted_items: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<HandoffDelivery>,
+        text: String,
+    },
     UserMessage {
         text: String,
         /// Images sent with the message.
@@ -722,6 +770,20 @@ impl ItemBody {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffStrategy {
+    Full,
+    Delta,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffDelivery {
+    Injected,
+    Inline,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

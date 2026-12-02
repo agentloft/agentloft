@@ -34,6 +34,7 @@ impl Harness for CodexHarness {
             live_effort_switch: true,
             native_fork: true,
             compact: true,
+            inject_history: true,
         }
     }
 
@@ -186,7 +187,7 @@ async fn run(
                             .iter()
                             .map(|i| i.path.to_string_lossy().into_owned())
                             .collect();
-                        t.start_turn_with(&input.text, &images)
+                        t.start_turn_with_handoff(&input.text, &images, input.handoff)
                     }
                     Some(SessionCommand::Steer(input)) => {
                         let images: Vec<String> = input

@@ -78,7 +78,8 @@ async fn run(mut ends: SessionEnds, session_id: String) {
         match cmd {
             SessionCommand::StartTurn(input) => {
                 turn_no += 1;
-                if !run_turn(&mut ends, &mut background, turn_no, &input.text).await {
+                let text = input.prompt_text();
+                if !run_turn(&mut ends, &mut background, turn_no, &text).await {
                     return;
                 }
             }

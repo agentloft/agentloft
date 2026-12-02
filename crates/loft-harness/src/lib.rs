@@ -55,10 +55,53 @@ pub struct McpServer {
     pub args: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffRole {
+    User,
+    Assistant,
+}
+
+/// One historical message in a cross-harness context handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffMessage {
+    pub role: HandoffRole,
+    pub text: String,
+}
+
+/// Budgeted historical context handed to a harness on the first turn after
+/// switching harnesses. Harnesses supporting native history injection (Codex
+/// `thread/inject_items`) inject `header` + `messages` directly; others
+/// prepend `inline` to the user's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffContext {
+    pub header: String,
+    pub messages: Vec<HandoffMessage>,
+    /// Pre-rendered inline context for harnesses without native injection
+    /// (or if native injection is unsupported by the CLI).
+    pub inline: String,
+    /// When this handoff is a delta for a resumed native session, a full
+    /// thread handoff to fall back to if resuming that native session fails.
+    pub full_fallback: Option<Box<HandoffContext>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageInput>,
+    pub handoff: Option<HandoffContext>,
+}
+
+impl TurnInput {
+    /// Text to send to a harness that does not support native history
+    /// injection: prepends the inline handoff context when present.
+    pub fn prompt_text(&self) -> std::borrow::Cow<'_, str> {
+        match &self.handoff {
+            Some(h) if !h.inline.is_empty() => {
+                std::borrow::Cow::Owned(format!("{}\n\nUser message:\n{}", h.inline, self.text))
+            }
+            _ => std::borrow::Cow::Borrowed(&self.text),
+        }
+    }
 }
 
 /// An image attached to a prompt: a file the daemon stored.
@@ -201,6 +244,11 @@ pub enum HarnessEvent {
     /// among its extra arguments). The core asks for one anyway; the first
     /// to come is offered.
     PromptSuggestion(String),
+    /// A cross-harness context handoff attached to the current turn was
+    /// delivered (`injected = true`: native injection; `false`: inline).
+    HandoffDelivered {
+        injected: bool,
+    },
     /// The session's process went away. No more events follow.
     Exited {
         code: Option<i32>,
@@ -260,6 +308,8 @@ pub struct Capabilities {
     pub native_fork: bool,
     /// A `/compact` prompt compacts the conversation (a turn of its own).
     pub compact: bool,
+    /// Native historical-context injection (Codex `thread/inject_items`).
+    pub inject_history: bool,
 }
 
 pub trait Harness: Send + Sync + 'static {

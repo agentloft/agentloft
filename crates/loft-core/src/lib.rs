@@ -1955,8 +1955,19 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetEffort { effort, reply })
                     .await
             }
-            Request::SetThreadHarness { thread_id, harness } => {
-                self.set_thread_harness(&thread_id, harness)
+            Request::SetThreadHarness {
+                thread_id,
+                harness,
+                model,
+                effort,
+            } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::SetHarness {
+                    harness,
+                    model,
+                    effort,
+                    reply,
+                })
+                .await
             }
             Request::SetThreadWorkspace {
                 thread_id,
@@ -2332,37 +2343,6 @@ impl Core {
         Ok(Response::Thread { thread })
     }
 
-    fn set_thread_harness(&self, id: &ThreadId, harness: HarnessId) -> CoreResult<Response> {
-        if self.harness(&harness).is_none() {
-            return Err(ErrorBody::new(
-                ErrorCode::BadRequest,
-                format!("unknown harness `{harness}`"),
-            ));
-        }
-        let (thread, turns) = self.with_store(|s| Ok((s.thread(id)?, s.turns(id)?)))?;
-        let mut thread =
-            thread.ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
-        if !turns.is_empty() {
-            return Err(ErrorBody::new(
-                ErrorCode::Conflict,
-                "a thread keeps its harness once it has started; fork it instead",
-            ));
-        }
-        // Drop any idle actor holding the old thread state.
-        lock(&self.threads).remove(id);
-        let (model, mode, effort) = thread_defaults(&self.config(), &harness);
-        thread.harness = harness;
-        thread.native_session_id = None;
-        thread.model = model;
-        thread.effort = effort;
-        thread.permission_mode = mode;
-        thread.updated_at_ms = now_ms();
-        self.commit(vec![Event::ThreadUpdated {
-            thread: thread.clone(),
-        }])?;
-        Ok(Response::Thread { thread })
-    }
-
     fn create_thread(
         &self,
         project_id: ProjectId,
@@ -2426,6 +2406,7 @@ impl Core {
             landed: false,
             suggestion: None,
             handover: None,
+            harness_sessions: Default::default(),
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),

@@ -203,7 +203,13 @@ fn report(
         range.add(u, cost);
         range_threads.insert(turn.thread_id.as_str());
         active_days.insert(day);
-        let agent = thread.map_or("unknown", |t| t.harness.as_str()).to_owned();
+        let agent = turn
+            .harness
+            .as_ref()
+            .map(|h| h.as_str())
+            .or_else(|| thread.map(|t| t.harness.as_str()))
+            .unwrap_or("unknown")
+            .to_owned();
         per_day
             .entry((day - first) / bucket)
             .or_default()
@@ -341,6 +347,7 @@ mod tests {
             changes: None,
             context: None,
             model: None,
+            harness: None,
         }
     }
 

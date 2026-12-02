@@ -556,6 +556,15 @@ impl Core {
                 ItemBody::ContextSummary { text } => {
                     out.push_str(&format!("## Inherited context · {at}\n{text}\n\n"))
                 }
+                ItemBody::Handoff {
+                    from_harness,
+                    to_harness,
+                    selected_items,
+                    omitted_items,
+                    ..
+                } => out.push_str(&format!(
+                    "## Context handoff ({from_harness} -> {to_harness}; {selected_items} selected, {omitted_items} omitted) · {at}\n\n"
+                )),
                 ItemBody::UserMessage { text, .. } => {
                     out.push_str(&format!("## User · {at}\n{text}\n\n"))
                 }

@@ -42,6 +42,7 @@ impl Harness for ClaudeHarness {
             live_effort_switch: false,
             native_fork: true,
             compact: true,
+            inject_history: false,
         }
     }
 
@@ -185,7 +186,8 @@ async fn run(
                 let outs = match cmd {
                     Some(SessionCommand::StartTurn(input)) => {
                         let images = read_images(&input.images).await;
-                        t.start_turn_with(&input.text, &images)
+                        let text = input.prompt_text();
+                        t.start_turn_with(&text, &images)
                     }
                     Some(SessionCommand::Steer(input)) => {
                         let images = read_images(&input.images).await;

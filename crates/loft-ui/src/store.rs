@@ -1970,16 +1970,29 @@ impl AppStore {
         );
     }
 
-    /// Switch an unstarted thread to another harness (and remember it).
+    /// Switch a thread to another harness (before its first message, or
+    /// between turns with cross-harness context handoff).
     pub fn set_thread_harness(
         &mut self,
         thread_id: ThreadId,
         harness: HarnessId,
         cx: &mut Context<Self>,
     ) {
-        self.default_harness = harness.clone();
+        let started = self
+            .threads
+            .get(&thread_id)
+            .and_then(|t| t.read(cx).model.as_ref())
+            .is_some_and(|m| !m.turns.is_empty());
+        if !started {
+            self.default_harness = harness.clone();
+        }
         self.request(
-            Request::SetThreadHarness { thread_id, harness },
+            Request::SetThreadHarness {
+                thread_id,
+                harness,
+                model: None,
+                effort: None,
+            },
             cx,
             |_, _, _| {},
         );
@@ -3073,10 +3086,16 @@ impl ThreadState {
             };
             let turn = &model.turns[turn_ix];
             let done = turn.status.is_terminal();
-            // The prompt, then the work, then (once done) the answer.
+            // Any cross-harness handoff divider + the prompt, then the work,
+            // then (once done) the answer.
             let lead = run
                 .iter()
-                .take_while(|&&i| matches!(items[i].body, ItemBody::UserMessage { .. }))
+                .take_while(|&&i| {
+                    matches!(
+                        items[i].body,
+                        ItemBody::UserMessage { .. } | ItemBody::Handoff { .. }
+                    )
+                })
                 .count();
             push_runs(&mut rows, items, &run[..lead]);
             let rest = &run[lead..];

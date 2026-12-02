@@ -775,6 +775,7 @@ mod tests {
             landed: false,
             suggestion: None,
             handover: None,
+            harness_sessions: Default::default(),
         }
     }
 
@@ -956,6 +957,7 @@ mod tests {
             changes: None,
             context: None,
             model: None,
+            harness: None,
         };
         store
             .commit(vec![

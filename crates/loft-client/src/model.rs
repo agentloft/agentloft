@@ -326,6 +326,7 @@ mod tests {
             landed: false,
             suggestion: None,
             handover: None,
+            harness_sessions: Default::default(),
         };
         let item = Item {
             id: ItemId::new(),

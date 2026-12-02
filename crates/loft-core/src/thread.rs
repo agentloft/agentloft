@@ -3,11 +3,14 @@
 //! streaming deltas into periodic item snapshots.
 
 use crate::{Core, CoreResult, internal};
-use loft_harness::{HarnessEvent, SessionCommand, SessionConfig, SessionHandle, TurnInput};
+use loft_harness::{
+    HandoffContext, HarnessEvent, SessionCommand, SessionConfig, SessionHandle, TurnInput,
+};
 use loft_protocol::{
-    AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind, Item,
-    ItemBody, ItemId, ItemStatus, LimitStop, PermissionMode, QueuedMessage, RequestId, RequestKind,
-    RequestStatus, Response, RuntimeRequest, Thread, ThreadStatus, Turn, TurnId, TurnStatus,
+    AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
+    HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LimitStop,
+    PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus, Response, RuntimeRequest,
+    Thread, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -102,6 +105,12 @@ pub(crate) enum ThreadCmd {
         effort: Option<String>,
         reply: Reply,
     },
+    SetHarness {
+        harness: HarnessId,
+        model: Option<String>,
+        effort: Option<String>,
+        reply: Reply,
+    },
     Rename {
         title: String,
         reply: Reply,
@@ -191,9 +200,14 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         core,
         thread,
         session: None,
+        session_harness: None,
         session_pid: None,
         restart_session: false,
         turn: None,
+        turn_started: false,
+        turn_deferred_handoff: false,
+        active_handoff: None,
+        pending_handoff_ctx: None,
         items: HashMap::new(),
         subagents: HashMap::new(),
         requests: HashMap::new(),
@@ -234,11 +248,26 @@ struct ThreadActor {
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
+    /// Which harness owns `self.session` (may differ from `self.thread.harness`
+    /// while the thread is idle after switching harnesses before sending).
+    session_harness: Option<HarnessId>,
     session_pid: Option<u32>,
     /// A setting the running session can't take live changed: restart it
     /// (resuming the conversation) once it's idle.
     restart_session: bool,
     turn: Option<Turn>,
+    /// Whether the harness acknowledged `TurnStarted` for the running turn.
+    turn_started: bool,
+    /// True when the running turn is a slash command that deferred any
+    /// pending cross-harness handoff (so completing it must not advance
+    /// `last_seen_ordinal` past unseen turns from other harnesses).
+    turn_deferred_handoff: bool,
+    /// Active cross-harness handoff item for the running turn:
+    /// `(item_id, target_had_prior_session)`.
+    active_handoff: Option<(ItemId, bool)>,
+    /// Prepared handoff context waiting for the pre-turn checkpoint before
+    /// `start_prompt` dispatches `TurnInput`.
+    pending_handoff_ctx: Option<HandoffContext>,
     /// native item id → app item id (current session).
     items: HashMap<String, ItemId>,
     /// Subagents (native id → item) for the whole session: background ones
@@ -273,7 +302,39 @@ impl ThreadActor {
                         let _ = done.send(());
                         return;
                     }
-                    Some(cmd) => self.on_command(cmd),
+                    Some(cmd) => {
+                        if self.session.is_some()
+                            && self.session_harness.as_ref() != Some(&self.thread.harness)
+                            && self.turn.is_none()
+                            && self.pending_start.is_none()
+                            && matches!(
+                                cmd,
+                                ThreadCmd::SendMessage { .. }
+                                    | ThreadCmd::AgentInfo { .. }
+                                    | ThreadCmd::SendQueued { .. }
+                                    | ThreadCmd::LimitReset
+                            )
+                        {
+                            if !self.thread.waiting_on.is_empty() {
+                                let err = ErrorBody::new(
+                                    ErrorCode::Conflict,
+                                    "Wait for background work to finish before switching agents.",
+                                );
+                                match cmd {
+                                    ThreadCmd::SendMessage { reply, .. }
+                                    | ThreadCmd::AgentInfo { reply, .. }
+                                    | ThreadCmd::SendQueued { reply, .. } => {
+                                        let _ = reply.send(Err(err));
+                                    }
+                                    ThreadCmd::LimitReset => {}
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            self.stop_session().await;
+                        }
+                        self.on_command(cmd);
+                    }
                     None => {
                         self.stop_session().await;
                         return;
@@ -497,7 +558,8 @@ impl ThreadActor {
                 let _ = reply.send(self.respond(request_id, decision, answer));
             }
             ThreadCmd::SetPermissionMode { mode, reply } => {
-                let restart = self.session.is_some()
+                let matches = self.session_matches_harness();
+                let restart = matches
                     && self.core.harness(&self.thread.harness).is_some_and(|h| {
                         h.permission_mode_requires_restart(self.thread.permission_mode, mode)
                     });
@@ -515,7 +577,7 @@ impl ThreadActor {
                     self.thread.permission_mode = previous;
                 } else if restart {
                     self.restart_session = true;
-                } else if let Some(s) = &self.session {
+                } else if matches && let Some(s) = &self.session {
                     let _ = s.commands.send(SessionCommand::SetPermissionMode(mode));
                 }
                 let _ = reply.send(res);
@@ -524,7 +586,9 @@ impl ThreadActor {
                 // What the session said it ran no longer holds.
                 self.session_model = None;
                 self.thread.model = model.clone();
-                if let Some(s) = &self.session {
+                if self.session_matches_harness()
+                    && let Some(s) = &self.session
+                {
                     let _ = s.commands.send(SessionCommand::SetModel(model));
                 }
                 let res = self.save_thread().map(|_| Response::Ok);
@@ -536,6 +600,7 @@ impl ThreadActor {
                     .harness(&self.thread.harness)
                     .is_some_and(|h| h.capabilities().live_effort_switch);
                 if self.thread.effort != effort
+                    && self.session_matches_harness()
                     && let Some(s) = &self.session
                 {
                     if live {
@@ -547,6 +612,14 @@ impl ThreadActor {
                 self.thread.effort = effort;
                 let res = self.save_thread().map(|_| Response::Ok);
                 let _ = reply.send(res);
+            }
+            ThreadCmd::SetHarness {
+                harness,
+                model,
+                effort,
+                reply,
+            } => {
+                let _ = reply.send(self.set_harness(harness, model, effort));
             }
             ThreadCmd::Reverted {
                 ordinal,
@@ -716,6 +789,303 @@ impl ThreadActor {
         }
     }
 
+    fn session_matches_harness(&self) -> bool {
+        self.session.is_some() && self.session_harness.as_ref() == Some(&self.thread.harness)
+    }
+
+    /// Switch the thread's active harness. Allowed before the first message
+    /// and between turns on a started thread; context is handed off once the
+    /// next message runs on the new harness.
+    fn set_harness(
+        &mut self,
+        harness: HarnessId,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> CoreResult<Response> {
+        if self.core.harness(&harness).is_none() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("unknown harness `{harness}`"),
+            ));
+        }
+        if self.turn.is_some() || self.pending_start.is_some() {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "Wait for the current turn to finish before switching agents.",
+            ));
+        }
+        if !self.thread.waiting_on.is_empty() && harness != self.thread.harness {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "Wait for background work to finish before switching agents.",
+            ));
+        }
+        if harness == self.thread.harness {
+            let mut changed = false;
+            if model.is_some() && self.thread.model != model {
+                self.session_model = None;
+                self.thread.model = model;
+                changed = true;
+            }
+            if effort.is_some() && self.thread.effort != effort {
+                self.thread.effort = effort;
+                changed = true;
+            }
+            if changed {
+                self.save_thread()?;
+            }
+            return Ok(Response::Thread {
+                thread: self.thread.clone(),
+            });
+        }
+
+        let turns = self.core.with_store(|s| s.turns(&self.thread.id))?;
+        let started = !turns.is_empty();
+        let old_harness = self.thread.harness.clone();
+        let mut events = Vec::new();
+
+        if started {
+            // Stamp legacy turns that predate `Turn::harness` so handoff
+            // attribution and deltas stay exact.
+            let mut max_terminal = 0u32;
+            for mut t in turns {
+                if t.harness.is_none() {
+                    t.harness = Some(old_harness.clone());
+                    if t.status.is_terminal() {
+                        max_terminal = max_terminal.max(t.ordinal);
+                    }
+                    events.push(Event::TurnUpdated { turn: t });
+                } else if t.harness.as_ref() == Some(&old_harness) && t.status.is_terminal() {
+                    max_terminal = max_terminal.max(t.ordinal);
+                }
+            }
+            let entry = self
+                .thread
+                .harness_sessions
+                .entry(old_harness.as_str().to_owned())
+                .or_default();
+            if self.thread.native_session_id.is_some() {
+                entry.native_session_id = self.thread.native_session_id.clone();
+            }
+            if entry.last_seen_ordinal == 0 && max_terminal > 0 {
+                entry.last_seen_ordinal = max_terminal;
+            }
+            entry.model = self.thread.model.clone();
+            entry.effort = self.thread.effort.clone();
+        }
+
+        let (default_model, default_mode, default_effort) =
+            crate::thread_defaults(&self.core.config(), &harness);
+        let saved = self.thread.harness_sessions.get(harness.as_str()).cloned();
+
+        self.thread.harness = harness;
+        self.thread.native_session_id = saved.as_ref().and_then(|s| s.native_session_id.clone());
+        self.thread.model = model
+            .or_else(|| saved.as_ref().and_then(|s| s.model.clone()))
+            .or(default_model);
+        self.thread.effort = effort
+            .or_else(|| saved.as_ref().and_then(|s| s.effort.clone()))
+            .or(default_effort);
+        if !started {
+            self.thread.permission_mode = default_mode;
+        }
+        self.thread.slash_commands.clear();
+        self.thread.command_info.clear();
+        if self.session_harness.as_ref() != Some(&self.thread.harness) {
+            self.session_model = None;
+        }
+        self.thread.updated_at_ms = now_ms();
+        events.push(Event::ThreadUpdated {
+            thread: self.thread.clone(),
+        });
+        self.core.commit(events)?;
+        Ok(Response::Thread {
+            thread: self.thread.clone(),
+        })
+    }
+
+    /// Decide whether sending `text` on the thread's current harness needs a
+    /// cross-harness context handoff, and build the budgeted payload.
+    fn plan_cross_harness_handoff(
+        &self,
+        text: &str,
+        attachments: &[AttachmentRef],
+    ) -> CoreResult<Option<PlannedHandoff>> {
+        // Slash commands (e.g. `/compact`, `/status`, `/clear`) must reach
+        // the harness bare; inline context waits for the next normal message.
+        if is_slash_command(text) {
+            return Ok(None);
+        }
+        let (turns, items) = self
+            .core
+            .with_store(|s| Ok((s.turns(&self.thread.id)?, s.items(&self.thread.id)?)))?;
+        if turns.is_empty() {
+            return Ok(None);
+        }
+
+        // Latest completed `/clear` turn resets the conversation boundary.
+        let clear_turn_ids: HashSet<&TurnId> = items
+            .iter()
+            .filter_map(|i| match (&i.turn_id, &i.body) {
+                (Some(tid), ItemBody::UserMessage { text, .. })
+                    if text.split_whitespace().next() == Some("/clear") =>
+                {
+                    Some(tid)
+                }
+                _ => None,
+            })
+            .collect();
+        let clear_boundary = turns
+            .iter()
+            .filter(|t| t.status == TurnStatus::Completed && clear_turn_ids.contains(&t.id))
+            .map(|t| t.ordinal)
+            .max()
+            .unwrap_or(0);
+
+        let target = &self.thread.harness;
+        let saved = self.thread.harness_sessions.get(target.as_str());
+        let saved_native = saved
+            .and_then(|s| s.native_session_id.as_ref())
+            .or(self.thread.native_session_id.as_ref());
+        let saved_seen = saved.map(|s| s.last_seen_ordinal).unwrap_or(0);
+
+        // If `/clear` ran after the target harness last saw this thread, its
+        // saved native session still holds pre-clear history: start fresh.
+        let reset_native_session = saved_native.is_some() && clear_boundary > saved_seen;
+        let can_resume_target = !reset_native_session && saved_native.is_some() && saved_seen > 0;
+        let since_ordinal = if can_resume_target {
+            saved_seen.max(clear_boundary)
+        } else {
+            clear_boundary
+        };
+
+        let source_turns: Vec<&Turn> = turns
+            .iter()
+            .filter(|t| {
+                t.ordinal > since_ordinal
+                    && t.status.is_terminal()
+                    && !clear_turn_ids.contains(&t.id)
+            })
+            .collect();
+
+        let Some(from_turn) = source_turns
+            .iter()
+            .rev()
+            .find(|t| t.harness.as_ref() != Some(target))
+            .copied()
+        else {
+            return Ok(None);
+        };
+
+        let strategy = if can_resume_target {
+            HandoffStrategy::Delta
+        } else {
+            HandoffStrategy::Full
+        };
+        let from_harness = from_turn.harness.clone().unwrap_or_else(|| target.clone());
+        let from_model = from_turn.model.clone();
+        let (target_used, target_window) = if can_resume_target {
+            let last_ctx = turns
+                .iter()
+                .rev()
+                .filter(|t| t.harness.as_ref() == Some(target))
+                .find_map(|t| t.context);
+            let window = turns
+                .iter()
+                .rev()
+                .filter(|t| t.harness.as_ref() == Some(target))
+                .find_map(|t| t.context.and_then(|c| c.window));
+            (last_ctx.map(|c| c.tokens), window)
+        } else {
+            (None, None)
+        };
+
+        let token_cap = crate::handoff::handoff_token_cap();
+        let budget = crate::handoff::handoff_budget(
+            token_cap,
+            text,
+            attachments,
+            target_used,
+            target_window,
+        );
+        let excluded_turn_ids: HashSet<&TurnId> = turns
+            .iter()
+            .filter(|t| t.ordinal <= since_ordinal)
+            .map(|t| &t.id)
+            .collect();
+        let min_unturned_ordinal = items
+            .iter()
+            .filter(|i| {
+                i.turn_id
+                    .as_ref()
+                    .is_some_and(|tid| excluded_turn_ids.contains(tid))
+            })
+            .map(|i| i.ordinal + 1)
+            .max()
+            .unwrap_or(0);
+
+        let mut prepared = crate::handoff::prepare_handoff(crate::handoff::HandoffInput {
+            thread_id: &self.thread.id,
+            strategy,
+            covered_turns: &source_turns,
+            items: &items,
+            fallback_harness: &from_harness,
+            include_inherited: strategy == HandoffStrategy::Full && clear_boundary == 0,
+            min_unturned_ordinal,
+            budget,
+        });
+
+        // If resuming a native session for a delta handoff fails (e.g. Codex
+        // thread expired on disk), carry a full-thread fallback for the fresh session.
+        if strategy == HandoffStrategy::Delta {
+            let full_turns: Vec<&Turn> = turns
+                .iter()
+                .filter(|t| {
+                    t.ordinal > clear_boundary
+                        && t.status.is_terminal()
+                        && !clear_turn_ids.contains(&t.id)
+                })
+                .collect();
+            let full_budget =
+                crate::handoff::handoff_budget(token_cap, text, attachments, None, target_window);
+            let full_excluded: HashSet<&TurnId> = turns
+                .iter()
+                .filter(|t| t.ordinal <= clear_boundary)
+                .map(|t| &t.id)
+                .collect();
+            let full_min_unturned = items
+                .iter()
+                .filter(|i| {
+                    i.turn_id
+                        .as_ref()
+                        .is_some_and(|tid| full_excluded.contains(tid))
+                })
+                .map(|i| i.ordinal + 1)
+                .max()
+                .unwrap_or(0);
+            let full = crate::handoff::prepare_handoff(crate::handoff::HandoffInput {
+                thread_id: &self.thread.id,
+                strategy: HandoffStrategy::Full,
+                covered_turns: &full_turns,
+                items: &items,
+                fallback_harness: &from_harness,
+                include_inherited: clear_boundary == 0,
+                min_unturned_ordinal: full_min_unturned,
+                budget: full_budget,
+            });
+            prepared.context.full_fallback = Some(Box::new(full.context));
+        }
+
+        Ok(Some(PlannedHandoff {
+            from_harness,
+            from_model,
+            strategy,
+            prepared,
+            can_resume_target,
+            reset_native_session,
+        }))
+    }
+
     fn send_message(
         &mut self,
         text: String,
@@ -727,12 +1097,38 @@ impl ThreadActor {
                 "a turn is already running in this thread",
             ));
         }
+        self.turn_started = false;
+        self.turn_deferred_handoff =
+            is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
+        self.active_handoff = None;
+        self.pending_handoff_ctx = None;
+
+        // Plan any cross-harness handoff before starting the session or
+        // deciding whether to idle-compact.
+        let planned_handoff = self.plan_cross_harness_handoff(&text, &attachments)?;
+        if planned_handoff
+            .as_ref()
+            .is_some_and(|p| p.reset_native_session)
+        {
+            self.thread.native_session_id = None;
+            if let Some(entry) = self
+                .thread
+                .harness_sessions
+                .get_mut(self.thread.harness.as_str())
+            {
+                entry.native_session_id = None;
+                entry.last_seen_ordinal = 0;
+            }
+        }
+
         // Worked out before this turn joins the thread's turns. Not for a
-        // message that compacts or clears the conversation itself.
+        // message that compacts or clears the conversation itself, nor on a
+        // cross-harness handoff.
         let command = text.split_whitespace().next().unwrap_or_default();
-        let compact_first = (!matches!(command, "/compact" | "/clear"))
-            .then(|| self.idle_compaction(now_ms()))
-            .flatten();
+        let compact_first = (planned_handoff.is_none()
+            && !matches!(command, "/compact" | "/clear"))
+        .then(|| self.idle_compaction(now_ms()))
+        .flatten();
         self.ensure_session()?;
         if self.thread.started_at_ms.is_none() || self.thread.draft.is_some() {
             self.thread.started_at_ms.get_or_insert_with(now_ms);
@@ -759,15 +1155,53 @@ impl ThreadActor {
             changes: None,
             context: None,
             model: None,
+            harness: Some(self.thread.harness.clone()),
         };
-        let user_item = self.new_item(
-            Some(turn.id.clone()),
-            ItemBody::UserMessage {
+        let mut next_ord = self.next_item_ordinal()?;
+        let handoff_item = if let Some(plan) = planned_handoff {
+            let item = Item {
+                id: ItemId::new(),
+                thread_id: self.thread.id.clone(),
+                turn_id: Some(turn.id.clone()),
+                ordinal: next_ord,
+                status: ItemStatus::InProgress,
+                body: ItemBody::Handoff {
+                    from_harness: plan.from_harness,
+                    from_model: plan.from_model,
+                    to_harness: self.thread.harness.clone(),
+                    to_model: self.thread.model.clone(),
+                    strategy: plan.strategy,
+                    selected_items: plan.prepared.selected_items,
+                    omitted_items: plan.prepared.omitted_items,
+                    delivery: None,
+                    text: plan.prepared.context.inline.clone(),
+                },
+                updated_at_ms: now,
+                parent_id: None,
+                started_at_ms: Some(now),
+            };
+            next_ord += 1;
+            self.active_handoff = Some((item.id.clone(), plan.can_resume_target));
+            self.pending_handoff_ctx = Some(plan.prepared.context);
+            Some(item)
+        } else {
+            None
+        };
+        let user_item = Item {
+            id: ItemId::new(),
+            thread_id: self.thread.id.clone(),
+            turn_id: Some(turn.id.clone()),
+            ordinal: next_ord,
+            status: ItemStatus::Completed,
+            body: ItemBody::UserMessage {
                 text: text.clone(),
                 attachments: attachments.clone(),
             },
-            ItemStatus::Completed,
-        )?;
+            updated_at_ms: now,
+            parent_id: None,
+            started_at_ms: Some(now),
+        };
+        next_ord += 1;
         // A new worktree in place of one that was cleaned up: said in the
         // conversation, and to the agent with this prompt.
         let renewed = match self.core.take_pending_note(&self.thread.id) {
@@ -776,14 +1210,20 @@ impl ThreadActor {
                     Some(earlier) => format!("{earlier}\n{note}"),
                     None => note,
                 });
-                Some(self.new_item(
-                    Some(turn.id.clone()),
-                    ItemBody::Notice {
+                Some(Item {
+                    id: ItemId::new(),
+                    thread_id: self.thread.id.clone(),
+                    turn_id: Some(turn.id.clone()),
+                    ordinal: next_ord,
+                    status: ItemStatus::Completed,
+                    body: ItemBody::Notice {
                         level: loft_protocol::NoticeLevel::Info,
                         text: notice,
                     },
-                    ItemStatus::Completed,
-                )?)
+                    updated_at_ms: now,
+                    parent_id: None,
+                    started_at_ms: Some(now),
+                })
             }
             None => None,
         };
@@ -801,10 +1241,9 @@ impl ThreadActor {
         }
         self.thread.suggestion = None;
         self.suggest_after = None;
-        let mut events = vec![
-            Event::TurnStarted { turn: turn.clone() },
-            Event::ItemUpserted { item: user_item },
-        ];
+        let mut events = vec![Event::TurnStarted { turn: turn.clone() }];
+        events.extend(handoff_item.map(|item| Event::ItemUpserted { item }));
+        events.push(Event::ItemUpserted { item: user_item });
         events.extend(renewed.map(|item| Event::ItemUpserted { item }));
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
@@ -895,7 +1334,11 @@ impl ThreadActor {
             .collect();
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
-                .send(SessionCommand::Steer(TurnInput { text, images }))
+                .send(SessionCommand::Steer(TurnInput {
+                    text,
+                    images,
+                    handoff: None,
+                }))
                 .is_ok()
         });
         if !sent {
@@ -1239,11 +1682,13 @@ impl ThreadActor {
         attachments: Vec<AttachmentRef>,
         note: Option<String>,
     ) {
+        let handoff = self.pending_handoff_ctx.take();
         // The summary belongs to the fork, not its composer. Read the
         // saved item here so it survives a restart before the first send.
         // Keep including it after a failed first turn; once a turn has
         // completed the provider's session carries the context forward.
-        let context = if self.handoff_pending && !text.starts_with('/') {
+        // Skip when a cross-harness handoff already carries inherited context.
+        let context = if handoff.is_none() && self.handoff_pending && !text.starts_with('/') {
             self.core.with_store(|s| {
                 let turns = s.turns(&self.thread.id)?;
                 let items = s.items(&self.thread.id)?;
@@ -1289,7 +1734,11 @@ impl ThreadActor {
             .collect();
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
-                .send(SessionCommand::StartTurn(TurnInput { text, images }))
+                .send(SessionCommand::StartTurn(TurnInput {
+                    text,
+                    images,
+                    handoff,
+                }))
                 .is_ok()
         });
         if !sent {
@@ -1307,6 +1756,7 @@ impl ThreadActor {
     fn idle_compaction(&self, now: i64) -> Option<String> {
         let cfg = self.core.config().threads;
         if !cfg.compact_when_idle
+            || self.thread.native_session_id.is_none()
             || !self
                 .core
                 .harness(&self.thread.harness)
@@ -1315,11 +1765,15 @@ impl ThreadActor {
             return None;
         }
         let turns = self.core.with_store(|s| s.turns(&self.thread.id)).ok()?;
-        let idle_ms = now - turns.last()?.ended_at_ms?;
+        let own_turns: Vec<&Turn> = turns
+            .iter()
+            .filter(|t| t.harness.as_ref().unwrap_or(&self.thread.harness) == &self.thread.harness)
+            .collect();
+        let idle_ms = now - own_turns.last()?.ended_at_ms?;
         if idle_ms < i64::from(cfg.compact_idle_minutes) * 60_000 {
             return None;
         }
-        let tokens = turns.iter().rev().find_map(|t| t.context)?.tokens;
+        let tokens = own_turns.iter().rev().find_map(|t| t.context)?.tokens;
         if tokens < cfg.compact_min_tokens.max(1) {
             return None;
         }
@@ -1445,7 +1899,16 @@ impl ThreadActor {
             .with_store(|s| s.thread(&parent.thread_id))
             .ok()
             .flatten()
-            .and_then(|p| p.native_session_id);
+            .and_then(|p| {
+                p.harness_sessions
+                    .get(self.thread.harness.as_str())
+                    .and_then(|s| s.native_session_id.clone())
+                    .or_else(|| {
+                        (p.harness == self.thread.harness)
+                            .then_some(p.native_session_id)
+                            .flatten()
+                    })
+            });
         let at = parent.turn_id.as_ref().and_then(|turn_id| {
             self.core
                 .with_store(|s| s.turns(&parent.thread_id))
@@ -1524,6 +1987,7 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        self.session_harness = Some(self.thread.harness.clone());
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
             self.thread.native_session_id = Some(id);
@@ -1534,6 +1998,7 @@ impl ThreadActor {
 
     async fn stop_session(&mut self) {
         self.flush_dirty();
+        self.session_harness = None;
         if let Some(session) = self.session.take() {
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
@@ -1593,7 +2058,14 @@ impl ThreadActor {
                 if !native_session_id.is_empty()
                     && self.thread.native_session_id.as_deref() != Some(&native_session_id)
                 {
-                    self.thread.native_session_id = Some(native_session_id);
+                    self.thread.native_session_id = Some(native_session_id.clone());
+                    if let Some(entry) = self
+                        .thread
+                        .harness_sessions
+                        .get_mut(self.thread.harness.as_str())
+                    {
+                        entry.native_session_id = Some(native_session_id);
+                    }
                     changed = true;
                 }
                 if model.is_some() {
@@ -1647,6 +2119,7 @@ impl ThreadActor {
                     changes: None,
                     context: None,
                     model: None,
+                    harness: Some(self.thread.harness.clone()),
                 };
                 self.thread.status = ThreadStatus::Running;
                 self.thread.updated_at_ms = now;
@@ -1657,8 +2130,25 @@ impl ThreadActor {
                     },
                 ])?;
                 self.turn = Some(turn);
+                self.turn_started = true;
             }
-            HarnessEvent::TurnStarted => {}
+            HarnessEvent::TurnStarted => {
+                self.turn_started = true;
+            }
+            HarnessEvent::HandoffDelivered { injected } => {
+                if let Some((handoff_id, _)) = &self.active_handoff
+                    && let Some(mut item) = self.load_item(handoff_id)?
+                    && let ItemBody::Handoff { delivery, .. } = &mut item.body
+                {
+                    *delivery = Some(if injected {
+                        HandoffDelivery::Injected
+                    } else {
+                        HandoffDelivery::Inline
+                    });
+                    item.updated_at_ms = now_ms();
+                    self.core.commit(vec![Event::ItemUpserted { item }])?;
+                }
+            }
             HarnessEvent::ItemStarted {
                 native_id,
                 body,
@@ -1890,6 +2380,7 @@ impl ThreadActor {
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.session = None;
+        self.session_harness = None;
         self.background_work_gone();
         if let Some(pid) = self.session_pid.take() {
             self.core.forget_process(pid);
@@ -2024,6 +2515,32 @@ impl ThreadActor {
         }
         self.pending_start = None;
         self.after_compact = None;
+        self.pending_handoff_ctx = None;
+        let was_turn_started = std::mem::take(&mut self.turn_started);
+        let deferred_handoff = std::mem::take(&mut self.turn_deferred_handoff);
+        let handoff_succeeded = status == TurnStatus::Completed
+            || (status == TurnStatus::Interrupted && was_turn_started);
+        if let Some((handoff_id, had_prior_session)) = self.active_handoff.take()
+            && let Some(mut item) = self.load_item(&handoff_id)?
+            && let ItemBody::Handoff { delivery, .. } = &mut item.body
+        {
+            if handoff_succeeded {
+                item.status = ItemStatus::Completed;
+                if delivery.is_none() {
+                    *delivery = Some(HandoffDelivery::Inline);
+                }
+            } else {
+                item.status = ItemStatus::Failed;
+                // If a brand-new target session failed before the prompt
+                // started, discard its native id so retry starts fresh.
+                if !had_prior_session && !was_turn_started {
+                    self.thread.native_session_id = None;
+                    self.restart_session = true;
+                }
+            }
+            item.updated_at_ms = now_ms();
+            events.push(Event::ItemUpserted { item });
+        }
         let mut finished = None;
         if let Some(mut turn) = self.turn.take() {
             turn.status = status;
@@ -2033,7 +2550,25 @@ impl ThreadActor {
                 .session_model
                 .clone()
                 .or_else(|| self.thread.model.clone());
+            if turn.harness.is_none() {
+                turn.harness = Some(self.thread.harness.clone());
+            }
             turn.ended_at_ms = Some(now_ms());
+            if handoff_succeeded {
+                let entry = self
+                    .thread
+                    .harness_sessions
+                    .entry(self.thread.harness.as_str().to_owned())
+                    .or_default();
+                if self.thread.native_session_id.is_some() {
+                    entry.native_session_id = self.thread.native_session_id.clone();
+                }
+                if !deferred_handoff {
+                    entry.last_seen_ordinal = entry.last_seen_ordinal.max(turn.ordinal);
+                }
+                entry.model = turn.model.clone();
+                entry.effort = self.thread.effort.clone();
+            }
             finished = Some(turn.clone());
             events.push(Event::TurnUpdated { turn });
         }
@@ -2207,12 +2742,7 @@ impl ThreadActor {
         })
     }
 
-    fn new_item(
-        &self,
-        turn_id: Option<TurnId>,
-        body: ItemBody,
-        status: ItemStatus,
-    ) -> CoreResult<Item> {
+    fn next_item_ordinal(&self) -> CoreResult<u64> {
         let ordinal = self
             .core
             .with_store(|s| s.next_item_ordinal(&self.thread.id))?;
@@ -2225,11 +2755,20 @@ impl ThreadActor {
             .map(|i| i.ordinal + 1)
             .max()
             .unwrap_or(0);
+        Ok(ordinal.max(live_max))
+    }
+
+    fn new_item(
+        &self,
+        turn_id: Option<TurnId>,
+        body: ItemBody,
+        status: ItemStatus,
+    ) -> CoreResult<Item> {
         Ok(Item {
             id: ItemId::new(),
             thread_id: self.thread.id.clone(),
             turn_id,
-            ordinal: ordinal.max(live_max),
+            ordinal: self.next_item_ordinal()?,
             status,
             body,
             updated_at_ms: now_ms(),
@@ -2395,6 +2934,29 @@ impl ThreadActor {
             }
         });
     }
+}
+
+/// Cross-harness handoff planned for the turn being started.
+struct PlannedHandoff {
+    from_harness: HarnessId,
+    from_model: Option<String>,
+    strategy: HandoffStrategy,
+    prepared: crate::handoff::PreparedHandoff,
+    can_resume_target: bool,
+    reset_native_session: bool,
+}
+
+/// Whether `text` opens with a slash command (a first token starting with `/`
+/// that contains no second `/`, so filesystem paths like `/tmp/foo` are not
+/// mistaken for commands).
+fn is_slash_command(text: &str) -> bool {
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    let Some(rest) = first.strip_prefix('/') else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('/')
 }
 
 /// "2 h 5 min", "45 min", "3 days".

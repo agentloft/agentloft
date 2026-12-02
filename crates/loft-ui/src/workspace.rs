@@ -9156,14 +9156,26 @@ fn thread_stats(
     let model = thread.model.as_ref()?;
     let turns = &model.turns;
     let mut stats = ThreadStats {
-        context: turns.iter().rev().find_map(|t| t.context),
+        context: turns
+            .iter()
+            .rev()
+            .filter(|t| {
+                t.harness.as_ref().unwrap_or(&model.thread.harness) == &model.thread.harness
+            })
+            .find_map(|t| t.context),
         ..Default::default()
     };
     // A window said once (Claude says it at a turn's end) still holds.
     if let Some(c) = stats.context.as_mut()
         && c.window.is_none()
     {
-        c.window = turns.iter().rev().find_map(|t| t.context?.window);
+        c.window = turns
+            .iter()
+            .rev()
+            .filter(|t| {
+                t.harness.as_ref().unwrap_or(&model.thread.harness) == &model.thread.harness
+            })
+            .find_map(|t| t.context?.window);
     }
     for turn in turns {
         let Some(u) = &turn.usage else { continue };

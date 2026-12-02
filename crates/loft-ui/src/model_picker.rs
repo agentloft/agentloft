@@ -42,6 +42,8 @@ impl EventEmitter<PickerEvent> for ModelPicker {}
 struct Snapshot {
     harness: HarnessId,
     started: bool,
+    running: bool,
+    waiting_bg: bool,
     current_model: Option<String>,
     current_effort: Option<String>,
     current_mode: Option<PermissionMode>,
@@ -107,11 +109,25 @@ impl ModelPicker {
             .threads
             .get(&self.thread_id)
             .and_then(|t| t.read(cx).model.as_ref())
-            .map(|m| (m.thread.clone(), !m.items.is_empty()));
-        let (harness, started, current_model, current_effort, current_mode) = match thread {
-            Some((t, started)) => (t.harness, started, t.model, t.effort, t.permission_mode),
-            None => (HarnessId::claude(), false, None, None, None),
-        };
+            .map(|m| {
+                let started = !m.turns.is_empty() || !m.items.is_empty();
+                let waiting_bg = !m.thread.waiting_on.is_empty();
+                let running = m.running_turn().is_some() || waiting_bg;
+                (m.thread.clone(), started, running, waiting_bg)
+            });
+        let (harness, started, running, waiting_bg, current_model, current_effort, current_mode) =
+            match thread {
+                Some((t, started, running, waiting_bg)) => (
+                    t.harness,
+                    started,
+                    running,
+                    waiting_bg,
+                    t.model,
+                    t.effort,
+                    t.permission_mode,
+                ),
+                None => (HarnessId::claude(), false, false, false, None, None, None),
+            };
         let all = store.models.get(&harness).cloned().unwrap_or_default();
         let hidden = store
             .hidden_models
@@ -134,6 +150,8 @@ impl ModelPicker {
         Snapshot {
             harness,
             started,
+            running,
+            waiting_bg,
             current_model,
             current_effort,
             current_mode,
@@ -252,7 +270,7 @@ impl ModelPicker {
     }
 
     fn pick_agent(&mut self, harness: &'static str, snap: &Snapshot, cx: &mut Context<Self>) {
-        if snap.started || snap.harness.as_str() == harness {
+        if snap.running || snap.harness.as_str() == harness {
             return;
         }
         let (t, h) = (self.thread_id.clone(), HarnessId(harness.into()));
@@ -268,7 +286,9 @@ impl ModelPicker {
         let mut row = h_flex().gap(px(2.)).p(px(2.)).rounded(px(9.)).bg(p.muted);
         for &(id, name) in &snap.agents {
             let active = snap.harness.as_str() == id;
-            let locked = snap.started && !active;
+            let locked = snap.running && !active;
+            let waiting_bg = snap.waiting_bg;
+            let handoff_tip = !active && !locked && snap.started;
             row = row.child(
                 h_flex()
                     .id(SharedString::from(format!("picker-agent-{id}")))
@@ -289,14 +309,24 @@ impl ModelPicker {
                             .text_color(p.muted_foreground)
                             .hover(|d| d.text_color(p.foreground))
                     })
+                    .when(handoff_tip, |d| {
+                        d.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(format!(
+                                "Switch to {name} (hands off conversation context)"
+                            ))
+                            .build(window, cx)
+                        })
+                    })
                     .when(locked, |d| {
+                        let reason = if waiting_bg {
+                            "Wait for background work to finish before switching agents"
+                        } else {
+                            "Wait for the current turn to finish before switching agents"
+                        };
                         d.text_color(p.faint_foreground)
                             .opacity(0.6)
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(
-                                    "Fork the thread (⋯) to use another agent",
-                                )
-                                .build(window, cx)
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(reason).build(window, cx)
                             })
                     })
                     .child(crate::brand::agent_logo(id, px(13.), p))

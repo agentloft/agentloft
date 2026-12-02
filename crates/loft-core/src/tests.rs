@@ -4113,3 +4113,631 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn cross_harness_handoff_full_then_delta_and_cancel_switch() {
+    use loft_harness::{
+        Capabilities, HandoffContext, Harness, HarnessEvent, SessionCommand, SessionConfig,
+        SessionHandle,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Clone)]
+    struct RecordedTurn {
+        resume: Option<String>,
+        text: String,
+        handoff: Option<HandoffContext>,
+    }
+
+    struct RecordingHarness {
+        id: &'static str,
+        model: &'static str,
+        inject: bool,
+        opens: Arc<AtomicUsize>,
+        turns: Arc<std::sync::Mutex<Vec<RecordedTurn>>>,
+    }
+
+    impl Harness for RecordingHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId(self.id.into())
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                inject_history: self.inject,
+                ..Default::default()
+            }
+        }
+
+        fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+            let open_no = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
+            let (handle, mut ends) = SessionHandle::pair();
+            let id = self.id;
+            let model = self.model;
+            let inject = self.inject;
+            let resume = cfg.resume.clone();
+            let session_id = resume
+                .clone()
+                .unwrap_or_else(|| format!("{id}-session-{open_no}"));
+            let turns = self.turns.clone();
+            tokio::spawn(async move {
+                ends.emit(HarnessEvent::SessionReady {
+                    native_session_id: session_id,
+                    model: Some(model.into()),
+                    slash_commands: vec![],
+                    models: vec![],
+                });
+                let mut turn_no = 0u32;
+                while let Some(cmd) = ends.commands.recv().await {
+                    match cmd {
+                        SessionCommand::StartTurn(input) => {
+                            turn_no += 1;
+                            let had_handoff = input.handoff.is_some();
+                            turns.lock().unwrap().push(RecordedTurn {
+                                resume: resume.clone(),
+                                text: input.text.clone(),
+                                handoff: input.handoff.clone(),
+                            });
+                            ends.emit(HarnessEvent::TurnStarted);
+                            if had_handoff && inject {
+                                ends.emit(HarnessEvent::HandoffDelivered { injected: true });
+                            }
+                            let nid = format!("{id}-m-{turn_no}");
+                            ends.emit(HarnessEvent::ItemStarted {
+                                native_id: nid.clone(),
+                                body: ItemBody::AssistantMessage {
+                                    text: String::new(),
+                                },
+                                parent: None,
+                            });
+                            ends.emit(HarnessEvent::ItemCompleted {
+                                native_id: nid,
+                                body: Some(ItemBody::AssistantMessage {
+                                    text: format!("{id} reply: {}", input.text),
+                                }),
+                                tool_result: None,
+                                status: ItemStatus::Completed,
+                            });
+                            ends.emit(HarnessEvent::TurnCompleted {
+                                status: TurnStatus::Completed,
+                                usage: None,
+                                error: None,
+                            });
+                        }
+                        SessionCommand::Shutdown => break,
+                        _ => {}
+                    }
+                }
+            });
+            Ok(handle)
+        }
+    }
+
+    let alpha_opens = Arc::new(AtomicUsize::new(0));
+    let alpha_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let beta_opens = Arc::new(AtomicUsize::new(0));
+    let beta_turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let core = Core::new(
+        Store::open_in_memory().unwrap(),
+        vec![
+            Arc::new(RecordingHarness {
+                id: "alpha",
+                model: "alpha-1",
+                inject: false,
+                opens: alpha_opens.clone(),
+                turns: alpha_turns.clone(),
+            }),
+            Arc::new(RecordingHarness {
+                id: "beta",
+                model: "beta-1",
+                inject: true,
+                opens: beta_opens.clone(),
+                turns: beta_turns.clone(),
+            }),
+        ],
+        CoreOptions {
+            flush_interval: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let Response::Project { project } = core
+        .handle(Request::AddProject {
+            path: dir.path().to_string_lossy().into_owned(),
+            name: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Response::Thread { thread } = core
+        .handle(Request::CreateThread {
+            project_id: project.id,
+            harness: HarnessId("alpha".into()),
+            title: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    // Turn 1 on alpha.
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Implement feature X".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, turn_done).await;
+    assert_eq!(alpha_opens.load(Ordering::SeqCst), 1);
+
+    // Browse to beta and immediately switch back to alpha before sending:
+    // no handoff and no session restart.
+    core.handle(Request::SetThreadHarness {
+        thread_id: thread.id.clone(),
+        harness: HarnessId("beta".into()),
+        model: None,
+        effort: None,
+    })
+    .await
+    .unwrap();
+    core.handle(Request::SetThreadHarness {
+        thread_id: thread.id.clone(),
+        harness: HarnessId("alpha".into()),
+        model: None,
+        effort: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(beta_opens.load(Ordering::SeqCst), 0);
+    let (_, _, items, _) = thread_snapshot(&core, &thread.id);
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i.body, ItemBody::Handoff { .. }))
+    );
+
+    // Switch to beta and send Turn 2 -> Full handoff, native injection.
+    core.handle(Request::SetThreadHarness {
+        thread_id: thread.id.clone(),
+        harness: HarnessId("beta".into()),
+        model: None,
+        effort: None,
+    })
+    .await
+    .unwrap();
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Add unit tests".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 2 && turn_done(t, turns)
+    })
+    .await;
+
+    {
+        let recorded = beta_turns.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].resume, None);
+        assert_eq!(recorded[0].text, "Add unit tests");
+        let h = recorded[0].handoff.as_ref().expect("full handoff");
+        assert!(h.header.contains("full conversation"), "{}", h.header);
+        assert!(h.inline.contains("Implement feature X"), "{}", h.inline);
+        assert!(h.inline.contains("alpha reply: Implement feature X"));
+        assert!(h.full_fallback.is_none());
+    }
+    let (_, turns, items, _) = thread_snapshot(&core, &thread.id);
+    assert_eq!(turns[0].harness, Some(HarnessId("alpha".into())));
+    assert_eq!(turns[1].harness, Some(HarnessId("beta".into())));
+    let handoff_pos = items
+        .iter()
+        .position(|i| matches!(i.body, ItemBody::Handoff { .. }))
+        .expect("handoff item");
+    let user2_pos = items
+        .iter()
+        .position(
+            |i| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Add unit tests"),
+        )
+        .expect("user2 item");
+    assert!(handoff_pos < user2_pos, "handoff precedes user bubble");
+    let ItemBody::Handoff {
+        from_harness,
+        to_harness,
+        strategy,
+        selected_items,
+        omitted_items,
+        delivery,
+        ..
+    } = &items[handoff_pos].body
+    else {
+        panic!()
+    };
+    assert_eq!(from_harness.as_str(), "alpha");
+    assert_eq!(to_harness.as_str(), "beta");
+    assert_eq!(*strategy, loft_protocol::HandoffStrategy::Full);
+    assert_eq!(*selected_items, 2);
+    assert_eq!(*omitted_items, 0);
+    assert_eq!(*delivery, Some(loft_protocol::HandoffDelivery::Injected));
+    assert_eq!(items[handoff_pos].status, ItemStatus::Completed);
+
+    // Switch BACK to alpha and send Turn 3 -> resumes alpha-session-1 with Delta handoff!
+    core.handle(Request::SetThreadHarness {
+        thread_id: thread.id.clone(),
+        harness: HarnessId("alpha".into()),
+        model: None,
+        effort: None,
+    })
+    .await
+    .unwrap();
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Update docs".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 3 && turn_done(t, turns)
+    })
+    .await;
+
+    {
+        let recorded = alpha_turns.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].resume.as_deref(), Some("alpha-session-1"));
+        let h = recorded[1].handoff.as_ref().expect("delta handoff");
+        assert!(
+            h.header.contains("delta since your last turn"),
+            "{}",
+            h.header
+        );
+        assert!(h.inline.contains("Add unit tests"), "{}", h.inline);
+        assert!(h.inline.contains("beta reply: Add unit tests"));
+        assert!(
+            !h.inline.contains("Implement feature X"),
+            "delta should not repeat Turn 1: {}",
+            h.inline
+        );
+        let fallback = h.full_fallback.as_ref().expect("full fallback for delta");
+        assert!(fallback.inline.contains("Implement feature X"));
+        assert!(fallback.inline.contains("Add unit tests"));
+    }
+    let (_, _, items, _) = thread_snapshot(&core, &thread.id);
+    let handoffs: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Handoff { .. }))
+        .collect();
+    assert_eq!(handoffs.len(), 2);
+    assert!(matches!(
+        &handoffs[1].body,
+        ItemBody::Handoff {
+            from_harness,
+            to_harness,
+            strategy: loft_protocol::HandoffStrategy::Delta,
+            delivery: Some(loft_protocol::HandoffDelivery::Inline),
+            ..
+        } if from_harness.as_str() == "beta" && to_harness.as_str() == "alpha"
+    ));
+}
+
+#[tokio::test]
+async fn cross_harness_handoff_slash_defer_clear_boundary_and_retry_after_failure() {
+    use loft_harness::{
+        Capabilities, HandoffContext, Harness, HarnessEvent, SessionCommand, SessionConfig,
+        SessionHandle,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type SeenTurns = Arc<std::sync::Mutex<Vec<(Option<String>, String, Option<HandoffContext>)>>>;
+
+    struct FlakyHarness {
+        id: &'static str,
+        fail_next: Arc<AtomicBool>,
+        seen: SeenTurns,
+    }
+
+    impl Harness for FlakyHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId(self.id.into())
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+            let (handle, mut ends) = SessionHandle::pair();
+            let id = self.id;
+            let resume = cfg.resume.clone();
+            let fail_next = self.fail_next.clone();
+            let seen = self.seen.clone();
+            let session_id = resume
+                .clone()
+                .unwrap_or_else(|| format!("{id}-{}", uuid::Uuid::new_v4()));
+            tokio::spawn(async move {
+                ends.emit(HarnessEvent::SessionReady {
+                    native_session_id: session_id,
+                    model: Some(format!("{id}-m")),
+                    slash_commands: vec![],
+                    models: vec![],
+                });
+                let mut n = 0u32;
+                while let Some(cmd) = ends.commands.recv().await {
+                    match cmd {
+                        SessionCommand::StartTurn(input) => {
+                            n += 1;
+                            seen.lock().unwrap().push((
+                                resume.clone(),
+                                input.text.clone(),
+                                input.handoff.clone(),
+                            ));
+                            if fail_next.swap(false, Ordering::SeqCst) {
+                                ends.emit(HarnessEvent::TurnCompleted {
+                                    status: TurnStatus::Failed,
+                                    usage: None,
+                                    error: Some("auth required".into()),
+                                });
+                                continue;
+                            }
+                            ends.emit(HarnessEvent::TurnStarted);
+                            let nid = format!("{id}-{n}");
+                            ends.emit(HarnessEvent::ItemStarted {
+                                native_id: nid.clone(),
+                                body: ItemBody::AssistantMessage {
+                                    text: String::new(),
+                                },
+                                parent: None,
+                            });
+                            ends.emit(HarnessEvent::ItemCompleted {
+                                native_id: nid,
+                                body: Some(ItemBody::AssistantMessage {
+                                    text: format!("{id}: {}", input.text),
+                                }),
+                                tool_result: None,
+                                status: ItemStatus::Completed,
+                            });
+                            ends.emit(HarnessEvent::TurnCompleted {
+                                status: TurnStatus::Completed,
+                                usage: None,
+                                error: None,
+                            });
+                        }
+                        SessionCommand::Shutdown => break,
+                        _ => {}
+                    }
+                }
+            });
+            Ok(handle)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let a_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let b_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let b_fail = Arc::new(AtomicBool::new(true));
+
+    let make_core = |a_seen: Arc<_>, b_seen: Arc<_>, b_fail: Arc<_>| {
+        Core::new(
+            Store::open(&db).unwrap(),
+            vec![
+                Arc::new(FlakyHarness {
+                    id: "a",
+                    fail_next: Arc::new(AtomicBool::new(false)),
+                    seen: a_seen,
+                }),
+                Arc::new(FlakyHarness {
+                    id: "b",
+                    fail_next: b_fail,
+                    seen: b_seen,
+                }),
+            ],
+            CoreOptions {
+                flush_interval: Duration::from_millis(20),
+                ..Default::default()
+            },
+        )
+    };
+
+    let core = make_core(a_seen.clone(), b_seen.clone(), b_fail.clone());
+    let Response::Project { project } = core
+        .handle(Request::AddProject {
+            path: dir.path().to_string_lossy().into_owned(),
+            name: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Response::Thread { thread } = core
+        .handle(Request::CreateThread {
+            project_id: project.id,
+            harness: HarnessId("a".into()),
+            title: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    // Turn 1 on `a`.
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Old secret context".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, turn_done).await;
+
+    // Switch to `b`, send `/status` -> slash command defers handoff.
+    core.handle(Request::SetThreadHarness {
+        thread_id: thread.id.clone(),
+        harness: HarnessId("b".into()),
+        model: None,
+        effort: None,
+    })
+    .await
+    .unwrap();
+    // Temporarily don't fail `/status`.
+    b_fail.store(false, Ordering::SeqCst);
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "/status".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 2 && turn_done(t, turns)
+    })
+    .await;
+    assert!(
+        b_seen.lock().unwrap()[0].2.is_none(),
+        "slash defers handoff"
+    );
+
+    // Next normal message fails on `b` -> handoff marked Failed, not lost.
+    b_fail.store(true, Ordering::SeqCst);
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Continue".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 3 && turn_done(t, turns)
+    })
+    .await;
+    let (_, turns, items, _) = thread_snapshot(&core, &thread.id);
+    assert_eq!(turns[2].status, TurnStatus::Failed);
+    let failed_h = items
+        .iter()
+        .find(|i| matches!(i.body, ItemBody::Handoff { .. }))
+        .expect("failed handoff row");
+    assert_eq!(failed_h.status, ItemStatus::Failed);
+
+    // Restart daemon and retry on `b` -> handoff still delivers!
+    core.shutdown().await;
+    let core = make_core(a_seen.clone(), b_seen.clone(), b_fail.clone());
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Continue".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 4 && turn_done(t, turns)
+    })
+    .await;
+    let last_b = b_seen.lock().unwrap().last().cloned().unwrap();
+    let delivered = last_b.2.expect("handoff retried after restart");
+    assert!(delivered.inline.contains("Old secret context"));
+
+    // `/clear` on `b`, then fresh topic on `b`, then switch back to `a`:
+    // `a` must start a fresh session (no resume of pre-clear session) and
+    // only receive post-clear turns!
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "/clear".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 5 && turn_done(t, turns)
+    })
+    .await;
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Fresh topic".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 6 && turn_done(t, turns)
+    })
+    .await;
+    core.handle(Request::SetThreadHarness {
+        thread_id: thread.id.clone(),
+        harness: HarnessId("a".into()),
+        model: None,
+        effort: None,
+    })
+    .await
+    .unwrap();
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "Summarize fresh".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 7 && turn_done(t, turns)
+    })
+    .await;
+
+    let last_a = a_seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        last_a.0, None,
+        "pre-clear native session must not be resumed after /clear"
+    );
+    let h = last_a.2.expect("post-clear full handoff");
+    assert!(h.header.contains("full conversation"), "{}", h.header);
+    assert!(h.inline.contains("Fresh topic"), "{}", h.inline);
+    assert!(
+        !h.inline.contains("Old secret context"),
+        "pre-clear context must not leak across /clear: {}",
+        h.inline
+    );
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn set_thread_harness_is_rejected_while_turn_is_running() {
+    let f = fixture();
+    let work = tempfile::tempdir().unwrap();
+    let thread = new_thread(&f.core, work.path()).await;
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "slow task".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, |t, _| {
+        t.status == ThreadStatus::Running
+    })
+    .await;
+    let err = f
+        .core
+        .handle(Request::SetThreadHarness {
+            thread_id: thread.id.clone(),
+            harness: HarnessId(HarnessId::FAKE.into()),
+            model: None,
+            effort: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    let _ = f
+        .core
+        .handle(Request::Interrupt {
+            thread_id: thread.id.clone(),
+        })
+        .await;
+    wait_for(&f.core, &thread.id, turn_done).await;
+}

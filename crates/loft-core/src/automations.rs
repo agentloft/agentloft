@@ -309,6 +309,7 @@ impl Core {
             landed: false,
             suggestion: None,
             handover: None,
+            harness_sessions: Default::default(),
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),

@@ -237,6 +237,7 @@ impl Core {
             landed: false,
             suggestion: None,
             handover: None,
+            harness_sessions: Default::default(),
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -296,10 +297,25 @@ impl Core {
             }
             None => items,
         };
-        let same = harness == parent.harness;
+        let source_harness = at
+            .as_ref()
+            .and_then(|t| t.harness.as_ref())
+            .or_else(|| turns.last().and_then(|t| t.harness.as_ref()))
+            .unwrap_or(&parent.harness);
+        let source_has_native = parent
+            .harness_sessions
+            .get(source_harness.as_str())
+            .and_then(|s| s.native_session_id.as_ref())
+            .or_else(|| {
+                (source_harness == &parent.harness)
+                    .then_some(parent.native_session_id.as_ref())
+                    .flatten()
+            })
+            .is_some();
+        let same = harness == *source_harness;
         // A native fork from an earlier turn needs the agent's marker for it.
         let native = same
-            && parent.native_session_id.is_some()
+            && source_has_native
             && h.capabilities().native_fork
             && at.as_ref().is_none_or(|t| t.native_turn.is_some());
         let context = if native || items.is_empty() {
@@ -397,6 +413,7 @@ impl Core {
             landed: false,
             suggestion: None,
             handover: None,
+            harness_sessions: Default::default(),
         };
         let mut events = vec![Event::ThreadCreated {
             thread: thread.clone(),
