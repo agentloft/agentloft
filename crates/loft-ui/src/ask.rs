@@ -1,7 +1,8 @@
 //! What an agent asks of the user beyond allow/deny: questions to answer
-//! (Claude's `AskUserQuestion`, Codex's `requestUserInput`) and a plan to
-//! approve (Claude's `ExitPlanMode`). The open request shows as a form above
-//! the composer; once answered, the timeline keeps a record of it.
+//! (Claude's `AskUserQuestion`, Codex's `requestUserInput`, ACP's
+//! `elicitation/create`) and a plan to approve (Claude's `ExitPlanMode`). The
+//! open request shows as a form above the composer; once answered, the timeline
+//! keeps a record of it.
 
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
@@ -404,11 +405,9 @@ impl AskForm {
         let mut options = v_flex().gap_0p5();
         for (o, option) in q.options.iter().enumerate() {
             let on = self.picked[ix].contains(&o);
-            // "(Recommended)" reads better as a tag.
-            let (label, recommended) = match option.label.strip_suffix("(Recommended)") {
-                Some(rest) => (rest.trim_end().to_owned(), true),
-                None => (option.label.clone(), false),
-            };
+            // "(Recommended)" reads better as a tag (Claude puts it at the end,
+            // Antigravity at the start).
+            let (label, recommended) = split_recommended(&option.label);
             let mark = if on && q.multi_select {
                 Icon::new(IconName::Check).xsmall().into_any_element()
             } else {
@@ -934,6 +933,23 @@ pub(crate) fn render_record(
     col.into_any_element()
 }
 
+/// Strip a leading or trailing `"(Recommended)"` marker so it renders as a tag.
+fn split_recommended(label: &str) -> (String, bool) {
+    if let Some(rest) = label.strip_suffix("(Recommended)") {
+        let trimmed = rest.trim_end();
+        if !trimmed.is_empty() {
+            return (trimmed.to_owned(), true);
+        }
+    }
+    if let Some(rest) = label.strip_prefix("(Recommended)") {
+        let trimmed = rest.trim_start();
+        if !trimmed.is_empty() {
+            return (trimmed.to_owned(), true);
+        }
+    }
+    (label.to_owned(), false)
+}
+
 /// The answer to `question` in Claude's `AskUserQuestion` result text
 /// (`"question"="answer"`).
 fn answer_in_output(output: &str, question: &str) -> Option<String> {
@@ -953,5 +969,25 @@ mod tests {
             Some("Tests, Docs")
         );
         assert_eq!(super::answer_in_output(out, "Nope?"), None);
+    }
+
+    #[test]
+    fn recommended_tag_strips_prefix_and_suffix() {
+        assert_eq!(
+            super::split_recommended("SQLite (Recommended)"),
+            ("SQLite".into(), true)
+        );
+        assert_eq!(
+            super::split_recommended("(Recommended) Safe junk in ~/.cache"),
+            ("Safe junk in ~/.cache".into(), true)
+        );
+        assert_eq!(
+            super::split_recommended("(Recommended)"),
+            ("(Recommended)".into(), false)
+        );
+        assert_eq!(
+            super::split_recommended("Postgres"),
+            ("Postgres".into(), false)
+        );
     }
 }

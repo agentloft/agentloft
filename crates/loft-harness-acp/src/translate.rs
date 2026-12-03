@@ -9,7 +9,7 @@
 use loft_harness::{HarnessEvent, McpServer, ToolResult};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
-    RequestKind, ToolKind, TurnStatus, Usage,
+    Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -142,11 +142,45 @@ impl ToolState {
 }
 
 #[derive(Debug, Clone)]
-struct OpenApproval {
+struct OpenRequest {
     /// The agent's JSON-RPC id, echoed back verbatim.
     rpc_id: Value,
-    /// `(kind, optionId)` pairs, in the agent's order.
-    options: Vec<(String, String)>,
+    kind: OpenRequestKind,
+}
+
+#[derive(Debug, Clone)]
+enum OpenRequestKind {
+    /// `session/request_permission`: `(kind, optionId)` pairs, in the agent's order.
+    Permission { options: Vec<(String, String)> },
+    /// `elicitation/create` (`mode: "form"`): fields to encode back into `content`.
+    Elicitation { fields: Vec<ElicitationField> },
+}
+
+#[derive(Debug, Clone)]
+struct ElicitationField {
+    /// Property name in `requestedSchema.properties` (also `Question::id`).
+    key: String,
+    kind: ElicitationFieldKind,
+}
+
+#[derive(Debug, Clone)]
+enum ElicitationFieldKind {
+    SingleSelect {
+        /// `(display_label, const_value)` in option order.
+        options: Vec<(String, String)>,
+        /// Companion `<key>_other` property name, if paired.
+        other_key: Option<String>,
+    },
+    MultiSelect {
+        /// `(display_label, const_value)` in option order.
+        options: Vec<(String, String)>,
+        /// Companion `<key>_other` property name, if paired.
+        other_key: Option<String>,
+    },
+    Boolean,
+    String,
+    Integer,
+    Number,
 }
 
 /// The streamed message or thought currently open.
@@ -217,7 +251,7 @@ pub struct Translator {
     tools: HashMap<String, ToolState>,
     /// Tool call ids in arrival order, for flushing at turn end.
     tool_order: Vec<String>,
-    approvals: HashMap<String, OpenApproval>,
+    approvals: HashMap<String, OpenRequest>,
 
     // -- Antigravity background work & autonomous wakeups --
     /// Non-daemon tool calls still `in_progress` after `end_turn`.
@@ -582,10 +616,13 @@ impl Translator {
         let mut out = Vec::new();
         for id in ids {
             if let Some(open) = self.approvals.remove(&id) {
-                out.push(Out::Send(Self::reply(
-                    open.rpc_id,
-                    json!({ "outcome": { "outcome": "cancelled" } }),
-                )));
+                let result = match open.kind {
+                    OpenRequestKind::Permission { .. } => {
+                        json!({ "outcome": { "outcome": "cancelled" } })
+                    }
+                    OpenRequestKind::Elicitation { .. } => json!({ "action": "cancel" }),
+                };
+                out.push(Out::Send(Self::reply(open.rpc_id, result)));
                 out.push(Out::Event(HarnessEvent::RequestResolved { native_id: id }));
             }
         }
@@ -748,21 +785,43 @@ impl Translator {
     }
 
     pub fn respond(&mut self, request_id: &str, decision: DecisionKind) -> Vec<Out> {
+        self.respond_with(request_id, decision, None)
+    }
+
+    pub fn respond_with(
+        &mut self,
+        request_id: &str,
+        decision: DecisionKind,
+        reply: Option<&RequestReply>,
+    ) -> Vec<Out> {
         let Some(open) = self.approvals.remove(request_id) else {
             return vec![];
         };
-        let outcome = match pick_option(&open.options, decision) {
-            Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
-            None => json!({ "outcome": "cancelled" }),
+        let result = match &open.kind {
+            OpenRequestKind::Permission { options } => {
+                let outcome = match pick_option(options, decision) {
+                    Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
+                    None => json!({ "outcome": "cancelled" }),
+                };
+                json!({ "outcome": outcome })
+            }
+            OpenRequestKind::Elicitation { fields } => match decision {
+                DecisionKind::AllowOnce | DecisionKind::AllowSession => json!({
+                    "action": "accept",
+                    "content": encode_elicitation_content(fields, reply),
+                }),
+                DecisionKind::Deny => json!({ "action": "decline" }),
+                DecisionKind::DenyAndStop => json!({ "action": "cancel" }),
+            },
         };
         let mut out = vec![
-            Out::Send(Self::reply(open.rpc_id, json!({ "outcome": outcome }))),
+            Out::Send(Self::reply(open.rpc_id, result)),
             Out::Event(HarnessEvent::RequestResolved {
                 native_id: request_id.to_owned(),
             }),
         ];
         if decision == DecisionKind::DenyAndStop {
-            // PLAN §2.7: reject_once + session/cancel.
+            // PLAN §2.7: reject_once/cancel + session/cancel.
             out.extend(self.interrupt());
         }
         out
@@ -1578,6 +1637,7 @@ impl Translator {
     fn on_agent_request(&mut self, method: &str, id: Value, p: &Value) -> Vec<Out> {
         match method {
             "session/request_permission" => self.permission(id, p),
+            "elicitation/create" => self.elicitation(id, p),
             _ => {
                 // fs/* and terminal/* are not advertised; anything else is
                 // newer than us. Answer so the agent never blocks.
@@ -1588,6 +1648,76 @@ impl Translator {
                 }))]
             }
         }
+    }
+
+    fn elicitation(&mut self, rpc_id: Value, p: &Value) -> Vec<Out> {
+        if p.get("mode").and_then(Value::as_str) != Some("form") {
+            return vec![Out::Send(json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": { "code": -32602, "message": "Agentloft only supports form elicitation" },
+            }))];
+        }
+        let (questions, fields) = match parse_elicitation_form(p) {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                return vec![Out::Send(json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": { "code": -32602, "message": msg },
+                }))];
+            }
+        };
+        let mut out = Vec::new();
+        if self.is_antigravity {
+            if self.active_prompt.is_none() && !self.autonomous_turn {
+                out.extend(self.begin_autonomous_turn());
+            }
+            self.autonomous_settle = false;
+        }
+        out.extend(self.close_stream());
+        let tool_id = p
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(id) = &tool_id
+            && let Some(mut tool) = self.tools.remove(id)
+        {
+            if !tool.started {
+                out.extend(self.start_tool(id, &mut tool));
+            }
+            self.tools.insert(id.clone(), tool);
+        }
+        let native_id = id_string(&rpc_id);
+        let first = questions
+            .first()
+            .map(|q| q.question.as_str())
+            .unwrap_or_default();
+        let title = if first.is_empty() {
+            format!("{} has a question", self.agent)
+        } else {
+            format!("{}: {}", self.agent, one_line(first, 200))
+        };
+        self.approvals.insert(
+            native_id.clone(),
+            OpenRequest {
+                rpc_id,
+                kind: OpenRequestKind::Elicitation { fields },
+            },
+        );
+        out.push(Out::Event(HarnessEvent::RequestOpened {
+            native_id,
+            kind: RequestKind::Question,
+            title,
+            detail: json!({ "questions": questions }),
+            options: vec![
+                DecisionKind::AllowOnce,
+                DecisionKind::Deny,
+                DecisionKind::DenyAndStop,
+            ],
+            related_item: tool_id,
+        }));
+        out
     }
 
     fn permission(&mut self, rpc_id: Value, p: &Value) -> Vec<Out> {
@@ -1736,8 +1866,13 @@ impl Translator {
         if canonical.len() == 1 && options.is_empty() {
             canonical.insert(0, DecisionKind::AllowOnce);
         }
-        self.approvals
-            .insert(native_id.clone(), OpenApproval { rpc_id, options });
+        self.approvals.insert(
+            native_id.clone(),
+            OpenRequest {
+                rpc_id,
+                kind: OpenRequestKind::Permission { options },
+            },
+        );
         out.push(Out::Event(HarnessEvent::RequestOpened {
             native_id,
             kind: if tool_kind == ToolKind::FileChange {
@@ -1856,6 +1991,356 @@ fn pick_option(options: &[(String, String)], decision: DecisionKind) -> Option<S
             .find(|(kind, _)| kind == k)
             .map(|(_, id)| id.clone())
     })
+}
+
+/// Split trailing ASCII digits so `q1, q2, …, q10` sort numerically rather
+/// than lexicographically (`q1, q10, q2`).
+fn natural_key(s: &str) -> (&str, Option<u64>) {
+    let digits_start = s.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    if digits_start < s.len()
+        && let Ok(n) = s[digits_start..].parse::<u64>()
+    {
+        return (&s[..digits_start], Some(n));
+    }
+    (s, None)
+}
+
+fn titled_enum_options(arr: &[Value]) -> Option<Vec<(QuestionOption, String)>> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let const_val = item.get("const").and_then(Value::as_str)?.to_owned();
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&const_val)
+            .to_owned();
+        let description = str_at(item, "description");
+        out.push((
+            QuestionOption {
+                label: title,
+                description,
+            },
+            const_val,
+        ));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn plain_enum_options(arr: &[Value]) -> Option<Vec<(QuestionOption, String)>> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str()?.to_owned();
+        out.push((
+            QuestionOption {
+                label: s.clone(),
+                description: String::new(),
+            },
+            s,
+        ));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn single_select_options(prop: &Value) -> Option<Vec<(QuestionOption, String)>> {
+    let ty = prop.get("type").and_then(Value::as_str);
+    if !matches!(ty, None | Some("string")) {
+        return None;
+    }
+    if let Some(arr) = prop.get("oneOf").and_then(Value::as_array) {
+        return titled_enum_options(arr);
+    }
+    if let Some(arr) = prop.get("enum").and_then(Value::as_array) {
+        return plain_enum_options(arr);
+    }
+    None
+}
+
+fn multi_select_options(prop: &Value) -> Option<Vec<(QuestionOption, String)>> {
+    if prop.get("type").and_then(Value::as_str) != Some("array") {
+        return None;
+    }
+    let items = prop.get("items")?;
+    let item_ty = items.get("type").and_then(Value::as_str);
+    if !matches!(item_ty, None | Some("string")) {
+        return None;
+    }
+    if let Some(arr) = items.get("anyOf").and_then(Value::as_array) {
+        return titled_enum_options(arr);
+    }
+    if let Some(arr) = items.get("enum").and_then(Value::as_array) {
+        return plain_enum_options(arr);
+    }
+    None
+}
+
+fn is_plain_string_schema(prop: &Value) -> bool {
+    prop.get("type").and_then(Value::as_str) == Some("string")
+        && prop.get("oneOf").is_none()
+        && prop.get("enum").is_none()
+}
+
+/// Parse an ACP `elicitation/create` (`mode: "form"`) request into canonical
+/// `Question`s and field encoders for mapping the user's answers back.
+fn parse_elicitation_form(p: &Value) -> Result<(Vec<Question>, Vec<ElicitationField>), String> {
+    let schema = p
+        .get("requestedSchema")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "elicitation/create requires requestedSchema".to_owned())?;
+    if let Some(ty) = schema.get("type").and_then(Value::as_str)
+        && ty != "object"
+    {
+        return Err(format!("unsupported requestedSchema.type `{ty}`"));
+    }
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            "elicitation/create requires non-empty requestedSchema.properties".to_owned()
+        })?;
+    let required: HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort_by(|a, b| (natural_key(a), a.as_str()).cmp(&(natural_key(b), b.as_str())));
+
+    // Pair `<key>` select fields with optional `<key>_other` string fields
+    // (Antigravity's `ask_question` schema) into a single `allow_other` question.
+    let mut paired_other: HashMap<&str, String> = HashMap::new();
+    let mut consumed_other: HashSet<String> = HashSet::new();
+    for key in &keys {
+        let prop = &props[*key];
+        if single_select_options(prop).is_none() && multi_select_options(prop).is_none() {
+            continue;
+        }
+        let other_key = format!("{key}_other");
+        if !required.contains(other_key.as_str())
+            && let Some(other_prop) = props.get(&other_key)
+            && is_plain_string_schema(other_prop)
+        {
+            paired_other.insert(key.as_str(), other_key.clone());
+            consumed_other.insert(other_key);
+        }
+    }
+
+    let active_keys: Vec<&String> = keys
+        .into_iter()
+        .filter(|k| !consumed_other.contains(k.as_str()))
+        .collect();
+    let total = active_keys.len();
+    let message = str_at(p, "message").trim().to_owned();
+
+    let mut questions = Vec::with_capacity(total);
+    let mut fields = Vec::with_capacity(total);
+
+    for key in active_keys {
+        let prop = &props[key];
+        let other_key = paired_other.get(key.as_str()).cloned();
+        let (options, multi_select, allow_other, kind) =
+            if let Some(opts) = single_select_options(prop) {
+                let (q_opts, pairs): (Vec<_>, Vec<_>) = opts
+                    .into_iter()
+                    .map(|(opt, val)| {
+                        let pair = (opt.label.clone(), val);
+                        (opt, pair)
+                    })
+                    .unzip();
+                let allow_other = other_key.is_some();
+                (
+                    q_opts,
+                    false,
+                    allow_other,
+                    ElicitationFieldKind::SingleSelect {
+                        options: pairs,
+                        other_key,
+                    },
+                )
+            } else if let Some(opts) = multi_select_options(prop) {
+                let (q_opts, pairs): (Vec<_>, Vec<_>) = opts
+                    .into_iter()
+                    .map(|(opt, val)| {
+                        let pair = (opt.label.clone(), val);
+                        (opt, pair)
+                    })
+                    .unzip();
+                let allow_other = other_key.is_some();
+                (
+                    q_opts,
+                    true,
+                    allow_other,
+                    ElicitationFieldKind::MultiSelect {
+                        options: pairs,
+                        other_key,
+                    },
+                )
+            } else {
+                match prop.get("type").and_then(Value::as_str) {
+                    Some("boolean") => (
+                        vec![
+                            QuestionOption {
+                                label: "Yes".into(),
+                                description: String::new(),
+                            },
+                            QuestionOption {
+                                label: "No".into(),
+                                description: String::new(),
+                            },
+                        ],
+                        false,
+                        false,
+                        ElicitationFieldKind::Boolean,
+                    ),
+                    Some("string") => (vec![], false, true, ElicitationFieldKind::String),
+                    Some("integer") => (vec![], false, true, ElicitationFieldKind::Integer),
+                    Some("number") => (vec![], false, true, ElicitationFieldKind::Number),
+                    other => {
+                        return Err(format!(
+                            "unsupported elicitation schema for `{key}` (type: {})",
+                            other.unwrap_or("missing")
+                        ));
+                    }
+                }
+            };
+
+        let raw_title = str_at(prop, "title").trim().to_owned();
+        let raw_desc = str_at(prop, "description").trim().to_owned();
+        let (header, question) = if total == 1 {
+            let q = match (raw_title.is_empty(), raw_desc.is_empty()) {
+                (false, false) => format!("{raw_title} — {raw_desc}"),
+                (false, true) => raw_title,
+                (true, false) => raw_desc,
+                (true, true) => {
+                    if !message.is_empty() {
+                        message.clone()
+                    } else {
+                        key.clone()
+                    }
+                }
+            };
+            (String::new(), q)
+        } else {
+            match (raw_title.is_empty(), raw_desc.is_empty()) {
+                (false, false) if raw_title.chars().count() <= 24 => (raw_title, raw_desc),
+                (false, false) => (String::new(), format!("{raw_title} — {raw_desc}")),
+                (false, true) => {
+                    let header = if !raw_title.ends_with('?') && raw_title.chars().count() <= 24 {
+                        raw_title.clone()
+                    } else {
+                        String::new()
+                    };
+                    (header, raw_title)
+                }
+                (true, false) => (String::new(), raw_desc),
+                (true, true) => (String::new(), key.clone()),
+            }
+        };
+
+        questions.push(Question {
+            id: key.clone(),
+            header,
+            question,
+            options,
+            multi_select,
+            allow_other,
+            secret: false,
+        });
+        fields.push(ElicitationField {
+            key: key.clone(),
+            kind,
+        });
+    }
+
+    Ok((questions, fields))
+}
+
+fn encode_elicitation_content(fields: &[ElicitationField], reply: Option<&RequestReply>) -> Value {
+    let mut map = Map::new();
+    let answers = reply.map(|r| r.answers.as_slice()).unwrap_or(&[]);
+    for field in fields {
+        let Some(qa) = answers.iter().find(|a| a.id == field.key) else {
+            continue;
+        };
+        if qa.answers.is_empty() {
+            continue;
+        }
+        match &field.kind {
+            ElicitationFieldKind::SingleSelect { options, other_key } => {
+                let mut picked: Option<&str> = None;
+                let mut other: Vec<&str> = Vec::new();
+                for ans in &qa.answers {
+                    if picked.is_none()
+                        && let Some((_, val)) = options.iter().find(|(label, _)| label == ans)
+                    {
+                        picked = Some(val.as_str());
+                    } else {
+                        other.push(ans.as_str());
+                    }
+                }
+                if let Some(val) = picked {
+                    map.insert(field.key.clone(), json!(val));
+                }
+                if !other.is_empty() {
+                    let joined = other.join(", ");
+                    if let Some(ok) = other_key {
+                        map.insert(ok.clone(), json!(joined));
+                    } else if picked.is_none() {
+                        map.insert(field.key.clone(), json!(joined));
+                    }
+                }
+            }
+            ElicitationFieldKind::MultiSelect { options, other_key } => {
+                let mut picked: Vec<&str> = Vec::new();
+                let mut other: Vec<&str> = Vec::new();
+                for ans in &qa.answers {
+                    if let Some((_, val)) = options.iter().find(|(label, _)| label == ans) {
+                        picked.push(val.as_str());
+                    } else {
+                        other.push(ans.as_str());
+                    }
+                }
+                if !picked.is_empty() || other_key.is_none() {
+                    map.insert(field.key.clone(), json!(picked));
+                }
+                if !other.is_empty()
+                    && let Some(ok) = other_key
+                {
+                    map.insert(ok.clone(), json!(other.join(", ")));
+                }
+            }
+            ElicitationFieldKind::Boolean => {
+                let yes = qa.answers.first().is_some_and(|a| {
+                    a.eq_ignore_ascii_case("yes") || a.eq_ignore_ascii_case("true")
+                });
+                map.insert(field.key.clone(), json!(yes));
+            }
+            ElicitationFieldKind::String => {
+                map.insert(field.key.clone(), json!(qa.answers.join(", ")));
+            }
+            ElicitationFieldKind::Integer => {
+                let text = qa.answers.first().map(|s| s.trim()).unwrap_or_default();
+                let val = match text.parse::<i64>() {
+                    Ok(n) => json!(n),
+                    Err(_) => json!(text),
+                };
+                map.insert(field.key.clone(), val);
+            }
+            ElicitationFieldKind::Number => {
+                let text = qa.answers.first().map(|s| s.trim()).unwrap_or_default();
+                let val = match text.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                    Some(n) => json!(n),
+                    None => json!(text),
+                };
+                map.insert(field.key.clone(), val);
+            }
+        }
+    }
+    Value::Object(map)
 }
 
 /// Text of a `ContentBlock` (text and resource links; media is skipped).
@@ -2060,6 +2545,9 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp_servers: &[String]) -> ItemBody {
             ("TodoWrite".to_owned(), ToolKind::Todo)
         }
         _ if matches!(name, "task" | "Task" | "agent") => ("Agent".to_owned(), ToolKind::Subagent),
+        _ if matches!(name, "ask_question" | "AskUserQuestion") => {
+            ("AskUserQuestion".to_owned(), ToolKind::Other)
+        }
         _ => (
             if name.is_empty() {
                 capitalize(kind)
@@ -2138,6 +2626,11 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp_servers: &[String]) -> ItemBody {
                 "prompt",
                 "Prompt",
             ])
+            .or_else(|| {
+                raw.pointer("/questions/0/question")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .or_else(|| {
                 // Code-mode tools (OpenCode `execute`): the first line.
                 raw_str(&["code"]).and_then(|code| {
@@ -2265,6 +2758,7 @@ pub fn initialize_params() -> Value {
         "clientCapabilities": {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
+            "elicitation": { "form": {} },
         },
         "clientInfo": { "name": "agentloft", "title": "Agentloft", "version": env!("CARGO_PKG_VERSION") },
     })
@@ -3822,6 +4316,364 @@ mod tests {
             !events(&stray)
                 .iter()
                 .any(|e| matches!(e, HarnessEvent::TurnStarted))
+        );
+    }
+
+    #[test]
+    fn initialize_advertises_form_elicitation_only() {
+        let params = initialize_params();
+        assert_eq!(
+            params["clientCapabilities"]["elicitation"]["form"],
+            json!({})
+        );
+        assert!(
+            params["clientCapabilities"]["elicitation"]
+                .get("url")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn antigravity_elicitation_fixture_opens_question_widget_and_encodes_reply() {
+        use loft_protocol::QuestionAnswer;
+
+        let fixture = include_str!("../fixtures/antigravity-1.5.22-elicitation.jsonl");
+        let mut lines = fixture.lines();
+        let mut t = antigravity_translator();
+        t.initialize();
+        t.start_turn("ask me two questions");
+        t.on_line(lines.next().unwrap()); // initialize
+        t.on_line(lines.next().unwrap()); // session/new
+
+        // `ask_question` tool_call normalizes to `AskUserQuestion` so the UI
+        // renders it as a question record rather than a raw tool line.
+        let started = t.on_line(lines.next().unwrap());
+        assert!(events(&started).iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemStarted {
+                native_id,
+                body: ItemBody::ToolCall { tool, .. },
+                ..
+            } if native_id == "call_q1" && tool == "AskUserQuestion"
+        )));
+
+        // Pending update while waiting for elicitation.
+        t.on_line(lines.next().unwrap());
+
+        // `elicitation/create` pairs `q1`+`q1_other` and `q2`+`q2_other` into 2 Questions.
+        let elicited = t.on_line(lines.next().unwrap());
+        let (req_id, questions, related) = events(&elicited)
+            .into_iter()
+            .find_map(|e| match e {
+                HarnessEvent::RequestOpened {
+                    native_id,
+                    kind: RequestKind::Question,
+                    detail,
+                    options,
+                    related_item,
+                    ..
+                } => {
+                    assert_eq!(
+                        options,
+                        &vec![
+                            DecisionKind::AllowOnce,
+                            DecisionKind::Deny,
+                            DecisionKind::DenyAndStop
+                        ]
+                    );
+                    let qs: Vec<Question> =
+                        serde_json::from_value(detail["questions"].clone()).unwrap();
+                    Some((native_id.clone(), qs, related_item.clone()))
+                }
+                _ => None,
+            })
+            .expect("RequestKind::Question opened");
+        assert_eq!(req_id, "1");
+        assert_eq!(related.as_deref(), Some("call_q1"));
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].id, "q1");
+        assert_eq!(questions[0].question, "Which color?");
+        assert!(!questions[0].multi_select);
+        assert!(questions[0].allow_other);
+        assert_eq!(
+            questions[0]
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Red", "Blue"]
+        );
+        assert_eq!(questions[1].id, "q2");
+        assert_eq!(questions[1].question, "Which extras?");
+        assert!(questions[1].multi_select);
+        assert!(questions[1].allow_other);
+        assert_eq!(
+            questions[1]
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Tests", "Docs"]
+        );
+
+        // Answering maps labels back to `const` values and custom text to `*_other`.
+        let reply = RequestReply {
+            answers: vec![
+                QuestionAnswer {
+                    id: "q1".into(),
+                    answers: vec!["Red".into()],
+                },
+                QuestionAnswer {
+                    id: "q2".into(),
+                    answers: vec!["Tests".into(), "Docs".into(), "custom".into()],
+                },
+            ],
+            message: None,
+        };
+        let responded = t.respond_with("1", DecisionKind::AllowOnce, Some(&reply));
+        assert_eq!(
+            sends(&responded),
+            vec![&json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": {
+                    "action": "accept",
+                    "content": {
+                        "q1": "1",
+                        "q2": ["1", "2"],
+                        "q2_other": "custom"
+                    }
+                }
+            })]
+        );
+        assert!(events(&responded).iter().any(|e| matches!(
+            e,
+            HarnessEvent::RequestResolved { native_id } if native_id == "1"
+        )));
+
+        // Remaining updates finish the tool call and turn cleanly.
+        let mut rest = Vec::new();
+        for line in lines {
+            rest.extend(t.on_line(line));
+        }
+        assert!(events(&rest).iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemCompleted { native_id, status: ItemStatus::Completed, .. }
+                if native_id == "call_q1"
+        )));
+        assert!(events(&rest).iter().any(|e| matches!(
+            e,
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn elicitation_other_only_decline_cancel_and_interrupt() {
+        use loft_protocol::QuestionAnswer;
+
+        let req = |id: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "S",
+                    "mode": "form",
+                    "message": "The agent has a question.",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "q1": {
+                                "type": "string",
+                                "title": "Which DB?",
+                                "oneOf": [
+                                    {"const": "1", "title": "(Recommended) SQLite"},
+                                    {"const": "2", "title": "Postgres"}
+                                ]
+                            },
+                            "q1_other": {
+                                "type": "string",
+                                "title": "Other"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        // Custom-only answer omits `q1` and populates `q1_other`.
+        let mut t = ready();
+        t.start_turn("go");
+        t.on_line(&req("e1"));
+        let reply = RequestReply {
+            answers: vec![QuestionAnswer {
+                id: "q1".into(),
+                answers: vec!["DuckDB".into()],
+            }],
+            message: None,
+        };
+        let out = t.respond_with("e1", DecisionKind::AllowOnce, Some(&reply));
+        assert_eq!(
+            sends(&out)[0]["result"],
+            json!({ "action": "accept", "content": { "q1_other": "DuckDB" } })
+        );
+
+        // Skip (Deny) sends `decline`.
+        t.on_line(&req("e2"));
+        let out = t.respond_with("e2", DecisionKind::Deny, None);
+        assert_eq!(sends(&out)[0]["result"], json!({ "action": "decline" }));
+
+        // Stop (DenyAndStop) sends `cancel` and `session/cancel`.
+        t.on_line(&req("e3"));
+        let out = t.respond_with("e3", DecisionKind::DenyAndStop, None);
+        assert_eq!(sends(&out)[0]["result"], json!({ "action": "cancel" }));
+        assert_eq!(sends(&out)[1]["method"], "session/cancel");
+
+        // Interrupting while an elicitation is open replies `cancel`.
+        let mut t2 = ready();
+        t2.start_turn("go");
+        t2.on_line(&req("e4"));
+        let out = t2.interrupt();
+        assert_eq!(sends(&out)[0]["method"], "session/cancel");
+        assert_eq!(sends(&out)[1]["id"], "e4");
+        assert_eq!(sends(&out)[1]["result"], json!({ "action": "cancel" }));
+        assert!(events(&out).iter().any(|e| matches!(
+            e,
+            HarnessEvent::RequestResolved { native_id } if native_id == "e4"
+        )));
+    }
+
+    #[test]
+    fn elicitation_handles_all_form_schema_types_and_rejects_unsupported() {
+        use loft_protocol::QuestionAnswer;
+
+        let mut t = ready();
+        t.start_turn("configure");
+
+        // Unsupported URL mode returns -32602.
+        let url_out = t.on_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "S",
+                    "mode": "url",
+                    "elicitationId": "oauth-1",
+                    "url": "https://example.com/auth",
+                    "message": "Sign in"
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(sends(&url_out)[0]["error"]["code"], -32602);
+        assert!(events(&url_out).is_empty());
+
+        // Unsupported property type returns -32602.
+        let bad_prop = t.on_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "S",
+                    "mode": "form",
+                    "message": "Bad",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "nested": { "type": "object" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(sends(&bad_prop)[0]["error"]["code"], -32602);
+
+        // Full restricted JSON Schema: string, integer, number, boolean, plain enum,
+        // items.enum, plus numeric key ordering (q2 before q10).
+        let form = t.on_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 46,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "S",
+                    "mode": "form",
+                    "message": "Project settings",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "q10": { "type": "boolean", "title": "Enable Logging" },
+                            "q2": { "type": "integer", "title": "Port" },
+                            "q3": { "type": "number", "title": "Timeout" },
+                            "q1": { "type": "string", "title": "Name" },
+                            "q4": { "type": "string", "title": "Color", "enum": ["Red", "Blue"] },
+                            "q5": { "type": "array", "title": "Tags", "items": { "type": "string", "enum": ["cli", "web"] } }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let qs: Vec<Question> = match events(&form)[0] {
+            HarnessEvent::RequestOpened { detail, .. } => {
+                serde_json::from_value(detail["questions"].clone()).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            qs.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
+            vec!["q1", "q2", "q3", "q4", "q5", "q10"]
+        );
+        let reply = RequestReply {
+            answers: vec![
+                QuestionAnswer {
+                    id: "q1".into(),
+                    answers: vec!["demo".into()],
+                },
+                QuestionAnswer {
+                    id: "q2".into(),
+                    answers: vec!["8080".into()],
+                },
+                QuestionAnswer {
+                    id: "q3".into(),
+                    answers: vec!["1.5".into()],
+                },
+                QuestionAnswer {
+                    id: "q4".into(),
+                    answers: vec!["Blue".into()],
+                },
+                QuestionAnswer {
+                    id: "q5".into(),
+                    answers: vec!["cli".into(), "web".into()],
+                },
+                QuestionAnswer {
+                    id: "q10".into(),
+                    answers: vec!["Yes".into()],
+                },
+            ],
+            message: None,
+        };
+        let out = t.respond_with("46", DecisionKind::AllowOnce, Some(&reply));
+        assert_eq!(
+            sends(&out)[0]["result"],
+            json!({
+                "action": "accept",
+                "content": {
+                    "q1": "demo",
+                    "q2": 8080,
+                    "q3": 1.5,
+                    "q4": "Blue",
+                    "q5": ["cli", "web"],
+                    "q10": true
+                }
+            })
         );
     }
 }

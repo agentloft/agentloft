@@ -709,9 +709,11 @@ async fn run(
                         }
                         vec![]
                     }
-                    Some(SessionCommand::Respond { native_request_id, decision, .. }) => {
-                        t.respond(&native_request_id, decision)
-                    }
+                    Some(SessionCommand::Respond {
+                        native_request_id,
+                        decision,
+                        reply,
+                    }) => t.respond_with(&native_request_id, decision, reply.as_ref()),
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
                     Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
@@ -1142,6 +1144,200 @@ read l
         .await
         .expect("autonomous turn settles without a second prompt response");
         assert_eq!(seen, (2, 2));
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_session_forwards_elicitation_reply() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-acp-elicit-{}", std::process::id()))
+                .unwrap();
+        let binary = dir.join("agy");
+        let reply_log = dir.join("reply.jsonl");
+        let fixture = include_str!("../fixtures/antigravity-1.5.22-elicitation.jsonl");
+        let lines: Vec<&str> = fixture.lines().collect();
+        let mut script = String::from("#!/bin/sh\n[ \"$1\" = acp ] || exit 1\n");
+        // initialize, session/new
+        for response in &lines[..2] {
+            script.push_str(&format!(
+                "read -r request || exit 1\nprintf '%s\\n' '{response}'\n"
+            ));
+        }
+        // session/prompt -> tool_call, pending update, elicitation/create
+        script.push_str("read -r request || exit 1\n");
+        for response in &lines[2..5] {
+            script.push_str(&format!("printf '%s\\n' '{response}'\n"));
+        }
+        // wait for elicitation reply and record it, then emit the rest of the turn
+        script.push_str(&format!(
+            "read -r reply || exit 1\nprintf '%s\\n' \"$reply\" > '{}'\n",
+            reply_log.display()
+        ));
+        for response in &lines[5..] {
+            script.push_str(&format!("printf '%s\\n' '{response}'\n"));
+        }
+        script.push_str("read -r request\n");
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir.clone();
+        config.binary = Some(binary);
+        let mut session = AcpHarness::antigravity().open_session(config).unwrap();
+        session
+            .commands
+            .send(SessionCommand::StartTurn(loft_harness::TurnInput {
+                text: "Ask me two questions".into(),
+                images: Vec::new(),
+                handoff: None,
+            }))
+            .unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut saw_question = false;
+            while let Some(event) = session.events.recv().await {
+                match event {
+                    HarnessEvent::RequestOpened {
+                        native_id,
+                        kind: loft_protocol::RequestKind::Question,
+                        ..
+                    } => {
+                        saw_question = true;
+                        session
+                            .commands
+                            .send(SessionCommand::Respond {
+                                native_request_id: native_id,
+                                decision: loft_protocol::DecisionKind::AllowOnce,
+                                reply: Some(loft_protocol::RequestReply {
+                                    answers: vec![
+                                        loft_protocol::QuestionAnswer {
+                                            id: "q1".into(),
+                                            answers: vec!["Red".into()],
+                                        },
+                                        loft_protocol::QuestionAnswer {
+                                            id: "q2".into(),
+                                            answers: vec![
+                                                "Tests".into(),
+                                                "Docs".into(),
+                                                "custom".into(),
+                                            ],
+                                        },
+                                    ],
+                                    message: None,
+                                }),
+                            })
+                            .unwrap();
+                    }
+                    HarnessEvent::TurnCompleted {
+                        status: loft_protocol::TurnStatus::Completed,
+                        ..
+                    } => return saw_question,
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await
+        .expect("elicitation turn completes");
+        assert!(completed);
+        let wire: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_log).unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": {
+                    "action": "accept",
+                    "content": {
+                        "q1": "1",
+                        "q2": ["1", "2"],
+                        "q2_other": "custom"
+                    }
+                }
+            })
+        );
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[ignore = "runs the real signed-in `agy` CLI"]
+    #[tokio::test]
+    async fn live_antigravity_elicitation() {
+        let dir = loft_config::private_temp_dir(&format!(
+            "agentloft-acp-live-elicit-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir.clone();
+        config.env = std::sync::Arc::new(std::env::vars().collect());
+        config.permission_mode = Some(PermissionMode::FullAccess);
+        let mut session = AcpHarness::antigravity().open_session(config).unwrap();
+        session
+            .commands
+            .send(SessionCommand::StartTurn(loft_harness::TurnInput {
+                text: "Call ask_question with 1 single-select question 'Which fruit?' with options 'Apple', 'Mango'. After I answer, reply with only my chosen fruit.".into(),
+                images: Vec::new(),
+                handoff: None,
+            }))
+            .unwrap();
+        let (saw_question, reply_text) = tokio::time::timeout(Duration::from_secs(60), async {
+            let mut saw_question = false;
+            let mut text = String::new();
+            while let Some(event) = session.events.recv().await {
+                match event {
+                    HarnessEvent::RequestOpened {
+                        native_id,
+                        kind: loft_protocol::RequestKind::Question,
+                        detail,
+                        ..
+                    } => {
+                        saw_question = true;
+                        let qs: Vec<loft_protocol::Question> =
+                            serde_json::from_value(detail["questions"].clone()).unwrap();
+                        assert_eq!(qs.len(), 1, "{qs:?}");
+                        assert!(qs[0].allow_other);
+                        session
+                            .commands
+                            .send(SessionCommand::Respond {
+                                native_request_id: native_id,
+                                decision: loft_protocol::DecisionKind::AllowOnce,
+                                reply: Some(loft_protocol::RequestReply {
+                                    answers: vec![loft_protocol::QuestionAnswer {
+                                        id: qs[0].id.clone(),
+                                        answers: vec!["Mango".into()],
+                                    }],
+                                    message: None,
+                                }),
+                            })
+                            .unwrap();
+                    }
+                    HarnessEvent::ItemDelta {
+                        channel: loft_protocol::DeltaChannel::Text,
+                        text: chunk,
+                        ..
+                    } => text.push_str(&chunk),
+                    HarnessEvent::TurnCompleted {
+                        status: loft_protocol::TurnStatus::Completed,
+                        ..
+                    } => break,
+                    HarnessEvent::TurnCompleted { status, error, .. } => {
+                        panic!("turn ended {status:?}: {error:?}");
+                    }
+                    _ => {}
+                }
+            }
+            (saw_question, text)
+        })
+        .await
+        .expect("live elicitation completes");
+        assert!(saw_question, "expected RequestKind::Question from agy acp");
+        assert!(
+            reply_text.contains("Mango"),
+            "expected Mango in reply: {reply_text:?}"
+        );
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
     }
