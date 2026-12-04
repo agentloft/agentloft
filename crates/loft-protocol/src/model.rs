@@ -76,6 +76,24 @@ pub struct SlashCommandInfo {
     pub insert: String,
 }
 
+/// App-level slash commands Agentloft runs itself for every agent (merged
+/// into the `/` menu alongside whatever the agent advertises).
+pub fn app_builtin_commands() -> Vec<SlashCommandInfo> {
+    let c = |name: &str, description: &str| SlashCommandInfo {
+        name: name.into(),
+        description: description.into(),
+        argument_hint: String::new(),
+        builtin: true,
+        insert: String::new(),
+    };
+    vec![
+        c("model", "Choose the model and reasoning effort"),
+        c("diff", "Show this thread's changes"),
+        c("new", "Start a new thread"),
+        c("fork", "Fork this thread into a new one"),
+    ]
+}
+
 /// The commands Agentloft runs for Codex (through its app-server or the
 /// app itself); its skills come on top, once its session reports them.
 pub fn codex_builtin_commands() -> Vec<SlashCommandInfo> {

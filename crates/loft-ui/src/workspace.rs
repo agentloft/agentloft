@@ -2429,16 +2429,16 @@ impl WorkspaceView {
         let report = {
             use loft_protocol::{AgentInfoKind, HarnessId};
             match (harness.as_str(), typed.as_str()) {
-                (HarnessId::CLAUDE, "/context") => Some(AgentInfoKind::Context),
+                (HarnessId::CLAUDE | HarnessId::KIRO, "/context") => Some(AgentInfoKind::Context),
                 (HarnessId::CLAUDE, "/usage" | "/cost") => Some(AgentInfoKind::Usage),
                 (HarnessId::CODEX, "/status" | "/usage") => Some(AgentInfoKind::Status),
                 (HarnessId::ANTIGRAVITY, "/usage") => Some(AgentInfoKind::Usage),
                 _ => None,
             }
         };
-        // Codex commands Agentloft runs itself.
+        // App-level commands Agentloft runs itself across every agent.
         let no_notes = notes.is_empty() && doc_notes.is_empty();
-        if harness == loft_protocol::HarnessId::CODEX && pasted.is_empty() && no_notes {
+        if pasted.is_empty() && no_notes {
             let done = match typed.as_str() {
                 "/model" => {
                     let picker = self.model_picker_for(thread_id, window, cx);
@@ -2452,6 +2452,13 @@ impl WorkspaceView {
                 }
                 "/new" => {
                     self.new_thread(None, cx);
+                    true
+                }
+                "/fork" => {
+                    let tid = thread_id.clone();
+                    let h = HarnessId(harness.clone());
+                    self.store
+                        .update(cx, |s, cx| s.fork_thread(tid, h, None, cx));
                     true
                 }
                 _ => false,
@@ -3122,7 +3129,7 @@ impl WorkspaceView {
                         .flatten()
                         .filter(|l| !l.is_empty())
                 });
-                let commands = thread
+                let mut commands = thread
                     .filter(has)
                     .map(|t| {
                         if t.command_info.is_empty() {
@@ -3154,6 +3161,11 @@ impl WorkspaceView {
                         }
                         _ => Vec::new(),
                     });
+                for cmd in loft_protocol::app_builtin_commands() {
+                    if !commands.iter().any(|c| c.name == cmd.name) {
+                        commands.push(cmd);
+                    }
+                }
                 let info = match_commands(&commands, &query);
                 let items: Vec<String> = info.iter().map(|c| c.name.clone()).collect();
                 // Keep the chosen row in view (a new list starts at the top).

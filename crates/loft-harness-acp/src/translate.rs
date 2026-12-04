@@ -21,6 +21,8 @@ pub const PROTOCOL_VERSION: u64 = 1;
 pub enum Out {
     Event(HarnessEvent),
     Send(Value),
+    /// Reply to a pending `SessionCommand::Query` (e.g. Kiro `/context`).
+    QueryReply(Result<Value, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,10 @@ enum Pending {
     LoadSession,
     ResumeSession,
     Prompt,
+    /// Kiro's `_kiro/session/compact` extension RPC.
+    Compact,
+    /// Kiro's `_kiro/session/context` extension RPC.
+    ContextQuery,
     /// A model switch can replace the advertised effort options.
     SetModel,
     Setting,
@@ -236,6 +242,12 @@ pub struct Translator {
     queued: VecDeque<(String, Vec<(String, String)>)>,
     /// The agent accepts image content blocks (`promptCapabilities.image`).
     images_ok: bool,
+    /// Latest Kiro `/context` breakdown translated from `session_info_update`.
+    last_kiro_context: Option<Value>,
+    /// A `/context` query is waiting for a reply.
+    want_context: bool,
+    /// A fresh `session_info_update` answered the in-flight `_kiro/session/context`.
+    saw_fresh_context: bool,
 
     // -- turn --
     /// The latest prompt owns completion. Antigravity ends superseded RPCs
@@ -384,6 +396,15 @@ impl Translator {
         images: Vec<(String, String)>,
         session: &str,
     ) -> Vec<Out> {
+        if self.is_kiro && images.is_empty() && text.trim() == "/compact" {
+            let request = self.request(
+                Pending::Compact,
+                "_kiro/session/compact",
+                json!({ "sessionId": session }),
+            );
+            self.active_prompt = Some(self.next_id);
+            return vec![Out::Send(request)];
+        }
         let mut out = Vec::new();
         let images = if images.is_empty() || self.images_ok {
             images
@@ -457,8 +478,38 @@ impl Translator {
         if !switching {
             out.extend(self.apply_effort(false));
         }
+        if self.want_context {
+            if let Some(info) = self.last_kiro_context.clone() {
+                self.want_context = false;
+                out.push(Out::QueryReply(Ok(info)));
+            } else if let Some(session) = self.session_id.clone() {
+                self.saw_fresh_context = false;
+                out.push(Out::Send(self.request(
+                    Pending::ContextQuery,
+                    "_kiro/session/context",
+                    json!({ "sessionId": session }),
+                )));
+            }
+        }
         out.extend(self.flush_queue());
         out
+    }
+
+    /// Ask Kiro for its context breakdown (`_kiro/session/context`).
+    pub fn query_context(&mut self) -> Vec<Out> {
+        if let Some(err) = &self.fatal {
+            return vec![Out::QueryReply(Err(err.clone()))];
+        }
+        self.want_context = true;
+        if let Some(session) = self.session_id.clone() {
+            self.saw_fresh_context = false;
+            return vec![Out::Send(self.request(
+                Pending::ContextQuery,
+                "_kiro/session/context",
+                json!({ "sessionId": session }),
+            ))];
+        }
+        vec![]
     }
 
     pub fn start_turn(&mut self, text: &str) -> Vec<Out> {
@@ -934,6 +985,21 @@ impl Translator {
                 self.session_ready(offered_models(result))
             }
             Pending::Prompt => self.finish_prompt(result),
+            Pending::Compact => {
+                let mut out = vec![Self::notice(NoticeLevel::Info, "Compacted conversation.")];
+                out.extend(self.end_turn(TurnStatus::Completed, None));
+                out
+            }
+            Pending::ContextQuery => {
+                if self.want_context
+                    && !self.saw_fresh_context
+                    && let Some(info) = self.last_kiro_context.clone()
+                {
+                    self.want_context = false;
+                    return vec![Out::QueryReply(Ok(info))];
+                }
+                vec![]
+            }
             Pending::SetModel | Pending::Setting => {
                 self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
                 let mut out = Vec::new();
@@ -989,12 +1055,26 @@ impl Translator {
                     out.push(Out::Event(HarnessEvent::TurnCompleted {
                         status: TurnStatus::Failed,
                         usage: None,
-                        error: Some(error),
+                        error: Some(error.clone()),
                     }));
                 } else {
-                    out.push(Self::notice(NoticeLevel::Warning, error));
+                    out.push(Self::notice(NoticeLevel::Warning, error.clone()));
+                }
+                if self.want_context {
+                    self.want_context = false;
+                    out.push(Out::QueryReply(Err(error)));
                 }
                 out
+            }
+            Pending::Compact => {
+                self.end_turn(TurnStatus::Failed, Some(format!("{}: {msg}", self.agent)))
+            }
+            Pending::ContextQuery => {
+                if self.want_context {
+                    self.want_context = false;
+                    return vec![Out::QueryReply(Err(format!("{}: {msg}", self.agent)))];
+                }
+                vec![]
             }
             Pending::Prompt => {
                 if !self.interrupted
@@ -1253,12 +1333,28 @@ impl Translator {
         // Slash commands arrive on new and resumed sessions alike (including
         // while `session/load` is replaying history).
         if update_kind == Some("available_commands_update") {
-            let commands = available_commands(u, self.is_antigravity);
+            let commands = available_commands(u, self.is_antigravity, self.is_kiro);
             return if commands.is_empty() {
                 vec![]
             } else {
                 vec![Out::Event(HarnessEvent::CommandsAvailable(commands))]
             };
+        }
+        if update_kind == Some("session_info_update") && self.is_kiro {
+            if let Some((context_use, info)) = kiro_context_info(u) {
+                let mut out = Vec::new();
+                if context_use.tokens > 0 {
+                    out.push(Out::Event(HarnessEvent::ContextUsed(context_use)));
+                }
+                self.last_kiro_context = Some(info.clone());
+                if self.want_context {
+                    self.want_context = false;
+                    self.saw_fresh_context = true;
+                    out.push(Out::QueryReply(Ok(info)));
+                }
+                return out;
+            }
+            return vec![];
         }
         if self.replaying {
             return vec![]; // history the thread already has
@@ -2851,9 +2947,12 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
 ///
 /// When `include_usage` is set (Antigravity), `/usage` is added if the agent
 /// didn't list it: Agentloft renders `/usage` as a plan-quota card for it.
+/// When `is_kiro` is set, `/compact` and `/context` (wired to Kiro's ACP
+/// extension RPCs) are added if not already listed.
 pub fn available_commands(
     update: &Value,
     include_usage: bool,
+    is_kiro: bool,
 ) -> Vec<loft_protocol::SlashCommandInfo> {
     let mut commands: Vec<loft_protocol::SlashCommandInfo> = update
         .get("availableCommands")
@@ -2897,16 +2996,146 @@ pub fn available_commands(
             })
         })
         .collect();
-    if include_usage && !commands.iter().any(|c| c.name == "usage") {
-        commands.push(loft_protocol::SlashCommandInfo {
-            name: "usage".into(),
-            description: "Show plan usage and quota limits".into(),
-            argument_hint: String::new(),
-            builtin: true,
-            insert: String::new(),
-        });
+    let mut add_builtin = |name: &str, description: &str| {
+        if !commands.iter().any(|c| c.name == name) {
+            commands.push(loft_protocol::SlashCommandInfo {
+                name: name.into(),
+                description: description.into(),
+                argument_hint: String::new(),
+                builtin: true,
+                insert: String::new(),
+            });
+        }
+    };
+    if include_usage {
+        add_builtin("usage", "Show plan usage and quota limits");
+    }
+    if is_kiro {
+        add_builtin(
+            "compact",
+            "Compact conversation history to reduce context usage",
+        );
+        add_builtin("context", "Show context window usage breakdown");
     }
     commands
+}
+
+/// Translate Kiro's `session_info_update` (`_meta.kiro.breakdown`) into the
+/// footer `ContextUse` meter and the `/context` card payload.
+fn kiro_context_info(u: &Value) -> Option<(ContextUse, Value)> {
+    let kiro = u.pointer("/_meta/kiro")?;
+    let breakdown = kiro.get("breakdown").filter(|b| b.is_object())?;
+    let tok = |ptr: &str| breakdown.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+    let ctx_files = tok("/contextFiles/tokens");
+    let mcp_tools = tok("/tools/mcp/tokens");
+    let tools_total = tok("/tools/tokens");
+    let builtin_tools = {
+        let b = tok("/tools/builtin/tokens");
+        if b == 0 && mcp_tools == 0 {
+            tools_total
+        } else {
+            b
+        }
+    };
+    let memory = tok("/memory/tokens");
+    let prompts = tok("/yourPrompts/tokens");
+    let responses = tok("/kiroResponses/tokens");
+    let session_files = tok("/sessionFiles/tokens");
+    let total =
+        ctx_files + builtin_tools + mcp_tools + memory + prompts + responses + session_files;
+    let pct = kiro
+        .get("usagePercentage")
+        .or_else(|| kiro.pointer("/contextUsage/usagePercentage"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let max_tokens = if pct > 0.0 && total > 0 {
+        ((total as f64) / (pct / 100.0)).round() as u64
+    } else {
+        total.max(1)
+    };
+    let mut categories = Vec::new();
+    let mut push_cat = |id: &str, name: &str, tokens: u64, kind: &str| {
+        if tokens > 0 {
+            categories.push(json!({
+                "id": id,
+                "name": name,
+                "tokens": tokens,
+                "kind": kind,
+            }));
+        }
+    };
+    push_cat("system_tools", "Built-in tools", builtin_tools, "used");
+    push_cat("mcp_tools", "MCP tools", mcp_tools, "used");
+    push_cat(
+        "memory_files",
+        "Context & memory",
+        ctx_files + memory + session_files,
+        "used",
+    );
+    push_cat("messages", "Messages", prompts + responses, "used");
+    push_cat(
+        "free",
+        "Free space",
+        max_tokens.saturating_sub(total),
+        "free",
+    );
+
+    let mut memory_files = Vec::new();
+    for (ptr, kind_label) in [
+        ("/contextFiles/items", "context"),
+        ("/sessionFiles/items", "session"),
+    ] {
+        for item in breakdown
+            .pointer(ptr)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("file");
+            let path = item
+                .get("uri")
+                .and_then(Value::as_str)
+                .and_then(|u| u.strip_prefix("file://"))
+                .unwrap_or(name);
+            let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+            memory_files.push(json!({
+                "name": name,
+                "path": path,
+                "tokens": tokens,
+                "type": kind_label,
+            }));
+        }
+    }
+
+    let threshold_pct = kiro
+        .get("summarizationThreshold")
+        .or_else(|| kiro.pointer("/contextUsage/summarizationThreshold"))
+        .and_then(Value::as_f64);
+    let mut info = json!({
+        "totalTokens": total,
+        "maxTokens": max_tokens,
+        "percentage": pct.round(),
+        "categories": categories,
+        "memoryFiles": memory_files,
+    });
+    if prompts + responses > 0 {
+        info["messageBreakdown"] = json!({
+            "userMessageTokens": prompts,
+            "assistantMessageTokens": responses,
+        });
+    }
+    if let Some(tp) = threshold_pct.filter(|p| *p > 0.0) {
+        info["isAutoCompactEnabled"] = json!(true);
+        info["autoCompactThreshold"] = json!(((max_tokens as f64) * (tp / 100.0)).round() as u64);
+    }
+    let window = (pct > 0.0 && total > 0).then_some(max_tokens);
+    Some((
+        ContextUse {
+            tokens: total,
+            window,
+        },
+        info,
+    ))
 }
 
 #[cfg(test)]
@@ -4826,11 +5055,98 @@ mod tests {
             [HarnessEvent::CommandsAvailable(cmds)] => cmds,
             ref other => panic!("expected CommandsAvailable, got {other:?}"),
         };
-        assert_eq!(cmds.len(), 2);
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["general-task-execution", "my-skill", "compact", "context"]
+        );
         assert_eq!(cmds[0].argument_hint, "task to delegate");
         assert!(cmds[0].builtin);
         assert_eq!(cmds[1].argument_hint, "optional context");
         assert!(!cmds[1].builtin);
+        assert!(cmds[2].builtin && cmds[3].builtin);
+    }
+
+    #[test]
+    fn kiro_compact_uses_extension_rpc_and_completes_turn() {
+        let mut t = ready();
+        t.is_kiro = true;
+        let out = t.start_turn("/compact");
+        assert!(matches!(events(&out)[..], [HarnessEvent::TurnStarted]));
+        let sent = sends(&out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "_kiro/session/compact");
+        assert_eq!(sent[0]["params"]["sessionId"], "S");
+        let id = sent[0]["id"].as_u64().unwrap();
+
+        let done = t.on_line(
+            &json!({ "jsonrpc": "2.0", "id": id, "result": { "success": true } }).to_string(),
+        );
+        assert!(events(&done).iter().any(|e| matches!(
+            e,
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                error: None,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn kiro_context_query_and_session_info_update_build_context_card() {
+        let mut t = ready();
+        t.is_kiro = true;
+        let out = t.query_context();
+        let sent = sends(&out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "_kiro/session/context");
+        let id = sent[0]["id"].as_u64().unwrap();
+
+        // Kiro answers `result: null` and pushes `session_info_update`.
+        let ack = t.on_line(&json!({ "jsonrpc": "2.0", "id": id, "result": null }).to_string());
+        assert!(ack.is_empty());
+
+        let info_out = t.on_line(&update(json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "kiro": {
+                    "kind": "context_usage",
+                    "usagePercentage": 2.0,
+                    "summarizationThreshold": 80,
+                    "breakdown": {
+                        "contextFiles": {
+                            "tokens": 12000,
+                            "items": [{ "name": "AGENTS.md", "uri": "file:///repo/AGENTS.md", "tokens": 12000 }]
+                        },
+                        "tools": { "tokens": 4000, "builtin": { "tokens": 3000 }, "mcp": { "tokens": 1000 } },
+                        "memory": { "tokens": 0 },
+                        "yourPrompts": { "tokens": 2500 },
+                        "kiroResponses": { "tokens": 1500 },
+                        "sessionFiles": { "tokens": 0, "items": [] }
+                    }
+                }
+            }
+        })));
+        assert!(events(&info_out).iter().any(|e| matches!(
+            e,
+            HarnessEvent::ContextUsed(ContextUse {
+                tokens: 20_000,
+                window: Some(1_000_000)
+            })
+        )));
+        let card = info_out
+            .iter()
+            .find_map(|o| match o {
+                Out::QueryReply(Ok(v)) => Some(v),
+                _ => None,
+            })
+            .expect("QueryReply for Kiro /context");
+        assert_eq!(card["totalTokens"], 20_000);
+        assert_eq!(card["maxTokens"], 1_000_000);
+        assert_eq!(card["isAutoCompactEnabled"], true);
+        assert_eq!(card["autoCompactThreshold"], 800_000);
+        assert_eq!(card["memoryFiles"][0]["path"], "/repo/AGENTS.md");
+        assert_eq!(card["messageBreakdown"]["userMessageTokens"], 2500);
     }
 
     #[test]

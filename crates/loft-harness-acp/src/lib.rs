@@ -428,7 +428,11 @@ fn probe_commands(
             && let Some(update) = commands_update(&message)
         {
             saw_non_empty |= has_raw_commands(update);
-            latest = Some(translate::available_commands(update, is_antigravity));
+            latest = Some(translate::available_commands(
+                update,
+                is_antigravity,
+                wait_for_more,
+            ));
         }
     }
     let overall = std::time::Instant::now() + COMMANDS_WAIT;
@@ -452,13 +456,18 @@ fn probe_commands(
             && let Some(update) = commands_update(&message)
         {
             saw_non_empty |= has_raw_commands(update);
-            latest = Some(translate::available_commands(update, is_antigravity));
+            latest = Some(translate::available_commands(
+                update,
+                is_antigravity,
+                wait_for_more,
+            ));
             last_at = Some(std::time::Instant::now());
         }
     }
     probe.close_session(2, &init, &id);
-    Ok(latest
-        .unwrap_or_else(|| translate::available_commands(&serde_json::Value::Null, is_antigravity)))
+    Ok(latest.unwrap_or_else(|| {
+        translate::available_commands(&serde_json::Value::Null, is_antigravity, wait_for_more)
+    }))
 }
 
 fn commands_update(message: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -516,7 +525,10 @@ impl Harness for AcpHarness {
             // posts a notice otherwise, but the UI can't rely on them.
             live_model_switch: false,
             live_mode_switch: false,
-            compact: false,
+            compact: matches!(
+                self.id.as_str(),
+                HarnessId::KIRO | HarnessId::OPENCODE | HarnessId::ANTIGRAVITY
+            ),
             inject_history: false,
         }
     }
@@ -843,6 +855,8 @@ async fn run(
     }
     let mut settle_deadline: Option<tokio::time::Instant> = None;
     let mut model_deadline: Option<tokio::time::Instant> = None;
+    let mut context_waiters: Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>> =
+        Vec::new();
     loop {
         let outs = tokio::select! {
             line = lines.next_line() => {
@@ -878,8 +892,13 @@ async fn run(
                                     .map_err(|e| e.to_string());
                                 let _ = reply.send(res);
                             });
+                            vec![]
+                        } else if kind == loft_protocol::AgentInfoKind::Context && t.is_kiro {
+                            context_waiters.push(reply);
+                            t.query_context()
+                        } else {
+                            vec![]
                         }
-                        vec![]
                     }
                     Some(SessionCommand::Respond {
                         native_request_id,
@@ -912,7 +931,10 @@ async fn run(
             && outs
                 .iter()
                 .any(|out| matches!(out, Out::Event(HarnessEvent::TurnCompleted { .. })));
-        if dispatch(&events, &mut stdin, outs).await.is_err() {
+        if dispatch(&events, &mut stdin, &mut context_waiters, outs)
+            .await
+            .is_err()
+        {
             return RunEnd::Eof;
         }
         if failed_start {
@@ -924,6 +946,7 @@ async fn run(
 async fn dispatch(
     events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
     stdin: &mut ChildStdin,
+    context_waiters: &mut Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
     outs: Vec<Out>,
 ) -> std::io::Result<()> {
     for out in outs {
@@ -932,6 +955,11 @@ async fn dispatch(
                 let _ = events.send(e);
             }
             Out::Send(v) => write_json(stdin, &v).await?,
+            Out::QueryReply(res) => {
+                for tx in context_waiters.drain(..) {
+                    let _ = tx.send(res.clone());
+                }
+            }
         }
     }
     Ok(())
@@ -1644,11 +1672,15 @@ done
             .list_commands(&env, Some(binary), &dir.to_string_lossy())
             .unwrap();
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, vec!["context-gatherer", "my-skill"]);
+        assert_eq!(
+            names,
+            vec!["context-gatherer", "my-skill", "compact", "context"]
+        );
         assert!(cmds[0].builtin);
         assert_eq!(cmds[0].argument_hint, "task");
         assert!(!cmds[1].builtin);
         assert_eq!(cmds[1].argument_hint, "optional");
+        assert!(cmds[2].builtin && cmds[3].builtin);
         let _ = std::fs::remove_dir_all(dir);
     }
 
