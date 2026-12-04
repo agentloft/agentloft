@@ -167,6 +167,144 @@ fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
     Some(text)
 }
 
+/// Short-lived ACP child process used by `list_models` and `list_commands`.
+// Runs a CLI: never in a browser, so std's clock is fine here.
+#[allow(clippy::disallowed_methods)]
+struct AcpProbe<'a> {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: std::sync::mpsc::Receiver<serde_json::Value>,
+    auth_hint: Option<&'a str>,
+}
+
+#[allow(clippy::disallowed_methods)]
+impl<'a> AcpProbe<'a> {
+    fn spawn(
+        binary: &Path,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: &Path,
+        auth_hint: Option<&'a str>,
+    ) -> Result<Self> {
+        use std::io::BufRead as _;
+        let mut cmd = std::process::Command::new(binary);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env.iter())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawn {}", binary.display()))?;
+        let stdin = child.stdin.take().context("ACP agent stdin")?;
+        let stdout = child.stdout.take().context("ACP agent stdout")?;
+        // Read on a thread so a stuck agent can't hang us past the deadline.
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if let Ok(v) = serde_json::from_str(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            auth_hint,
+        })
+    }
+
+    fn call(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+        mut on_other: impl FnMut(&serde_json::Value),
+    ) -> Result<serde_json::Value> {
+        use std::io::Write as _;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let msg =
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let stdin = self.stdin.as_mut().context("ACP agent stdin closed")?;
+        writeln!(stdin, "{msg}")?;
+        stdin.flush()?;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let v = self
+                .rx
+                .recv_timeout(left)
+                .with_context(|| format!("the agent didn't answer `{method}`"))?;
+            if v.get("id") == Some(&serde_json::json!(id)) && v.get("method").is_none() {
+                if let Some(err) = v.get("error") {
+                    if err.get("code").and_then(serde_json::Value::as_i64) == Some(-32000)
+                        && let Some(hint) = self.auth_hint
+                    {
+                        let msg = err
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Authentication required");
+                        anyhow::bail!("{msg} — {hint}");
+                    }
+                    anyhow::bail!("{method}: {err}");
+                }
+                return Ok(v.get("result").cloned().unwrap_or_default());
+            }
+            on_other(&v);
+        }
+    }
+
+    fn close_session(&mut self, id: u64, init: &serde_json::Value, session_id: &serde_json::Value) {
+        if init
+            .pointer("/agentCapabilities/sessionCapabilities/delete")
+            .is_some()
+        {
+            let _ = self.call(
+                id,
+                "session/delete",
+                serde_json::json!({ "sessionId": session_id }),
+                |_| {},
+            );
+        } else if init
+            .pointer("/agentCapabilities/sessionCapabilities/close")
+            .is_some()
+        {
+            let _ = self.call(
+                id,
+                "session/close",
+                serde_json::json!({ "sessionId": session_id }),
+                |_| {},
+            );
+        }
+    }
+}
+
+impl Drop for AcpProbe<'_> {
+    fn drop(&mut self) {
+        // The agent exits when its input ends; its helpers go with the group.
+        self.stdin.take();
+        let pid = self.child.id();
+        for _ in 0..20 {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// The models a short-lived session offers, each with its effort levels
 /// (read by switching the session to each model in turn). The session is
 /// deleted again if the agent can (`sessionCapabilities.delete`), so it
@@ -180,155 +318,161 @@ fn probe_session(
     auth_hint: Option<&str>,
     wait_for_models: bool,
 ) -> Result<Vec<loft_protocol::ModelInfo>> {
-    use std::io::{BufRead as _, Write as _};
     // An empty folder of the user's own, not the shared `/tmp` (on Linux)
     // whose project settings anyone could have planted.
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
-    let mut cmd = std::process::Command::new(binary);
-    cmd.args(args)
-        .current_dir(&cwd)
-        .env_clear()
-        .envs(env.iter())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
-    let mut stdin = child.stdin.take().context("ACP agent stdin")?;
-    let stdout = child.stdout.take().context("ACP agent stdout")?;
-    // Read on a thread so a stuck agent can't hang us past the deadline.
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
+    let mut probe = AcpProbe::spawn(binary, args, env, &cwd, auth_hint)?;
+    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let mut initial_models = None;
+    let mut session = probe.call(
+        1,
+        "session/new",
+        serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
+        |v| {
+            if wait_for_models && model_update(v).is_some() {
+                initial_models = Some(v.clone());
+            }
+        },
+    )?;
+    let id = session.get("sessionId").cloned().unwrap_or_default();
+    if wait_for_models && translate::offered_models(&session).is_empty() {
+        let deadline = std::time::Instant::now() + MODEL_OPTIONS_WAIT;
+        let mut update = initial_models.take();
+        loop {
+            if let Some(message) = update
+                && message.pointer("/params/sessionId") == Some(&id)
+                && let Some(options) = model_update(&message)
             {
+                session["configOptions"] = options.clone();
                 break;
             }
+            let Ok(message) = probe
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            else {
+                break;
+            };
+            update = Some(message);
         }
-    });
-    let initial_models = std::cell::Cell::new(None);
-    let mut call = |id: u64,
-                    method: &str,
-                    params: serde_json::Value|
-     -> Result<serde_json::Value> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let msg =
-            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        writeln!(stdin, "{msg}")?;
-        stdin.flush()?;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let v = rx
-                .recv_timeout(left)
-                .with_context(|| format!("the agent didn't answer `{method}`"))?;
-            if wait_for_models && method == "session/new" && model_update(&v).is_some() {
-                initial_models.set(Some(v));
-            } else if v.get("id") == Some(&serde_json::json!(id)) && v.get("method").is_none() {
-                if let Some(err) = v.get("error") {
-                    if err.get("code").and_then(serde_json::Value::as_i64) == Some(-32000)
-                        && let Some(hint) = auth_hint
-                    {
-                        let msg = err
-                            .get("message")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("Authentication required");
-                        anyhow::bail!("{msg} — {hint}");
-                    }
-                    anyhow::bail!("{method}: {err}");
-                }
-                return Ok(v.get("result").cloned().unwrap_or_default());
-            }
-        }
-    };
-    let result = (|| {
-        let init = call(0, "initialize", translate::initialize_params())?;
-        let mut session = call(
-            1,
-            "session/new",
-            serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
-        )?;
-        let id = session.get("sessionId").cloned().unwrap_or_default();
-        if wait_for_models && translate::offered_models(&session).is_empty() {
-            let deadline = std::time::Instant::now() + MODEL_OPTIONS_WAIT;
-            let mut update = initial_models.take();
-            loop {
-                if let Some(message) = update
-                    && message.pointer("/params/sessionId") == Some(&id)
-                    && let Some(options) = model_update(&message)
-                {
-                    session["configOptions"] = options.clone();
-                    break;
-                }
-                let Ok(message) =
-                    rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                else {
-                    break;
-                };
-                update = Some(message);
-            }
-        }
-        let mut models = translate::offered_models(&session);
-        let mut next = 2;
-        // Kiro publishes each model's efforts and default in its model list,
-        // even if the current model (e.g. Auto) has no effort selector.
-        if models.iter().all(|m| m.efforts.is_empty())
-            && translate::offered_efforts(&session).is_some()
-        {
-            let current = models.iter().position(|m| m.is_default);
-            for m in &mut models {
-                let reply = call(
-                    next,
-                    "session/set_config_option",
-                    serde_json::json!({ "sessionId": id, "configId": "model", "value": m.id }),
-                );
-                next += 1;
-                if let Some(efforts) = reply.ok().as_ref().and_then(translate::offered_efforts) {
-                    m.efforts = efforts;
-                }
-            }
-            // Leave nothing changed behind (some agents remember the last
-            // model for new sessions).
-            if let Some(m) = current.map(|i| models[i].id.clone()) {
-                let _ = call(
-                    next,
-                    "session/set_config_option",
-                    serde_json::json!({ "sessionId": id, "configId": "model", "value": m }),
-                );
-                next += 1;
-            }
-        }
-        let deletes = init
-            .pointer("/agentCapabilities/sessionCapabilities/delete")
-            .is_some();
-        if deletes {
-            let _ = call(
+    }
+    let mut models = translate::offered_models(&session);
+    let mut next = 2;
+    // Kiro publishes each model's efforts and default in its model list,
+    // even if the current model (e.g. Auto) has no effort selector.
+    if models.iter().all(|m| m.efforts.is_empty()) && translate::offered_efforts(&session).is_some()
+    {
+        let current = models.iter().position(|m| m.is_default);
+        for m in &mut models {
+            let reply = probe.call(
                 next,
-                "session/delete",
-                serde_json::json!({ "sessionId": id }),
+                "session/set_config_option",
+                serde_json::json!({ "sessionId": id, "configId": "model", "value": m.id }),
+                |_| {},
             );
+            next += 1;
+            if let Some(efforts) = reply.ok().as_ref().and_then(translate::offered_efforts) {
+                m.efforts = efforts;
+            }
         }
-        Ok(models)
-    })();
-    // The agent exits when its input ends; its helpers go with the group.
-    drop(stdin);
-    let pid = child.id();
-    for _ in 0..20 {
-        if child.try_wait().ok().flatten().is_some() {
+        // Leave nothing changed behind (some agents remember the last
+        // model for new sessions).
+        if let Some(m) = current.map(|i| models[i].id.clone()) {
+            let _ = probe.call(
+                next,
+                "session/set_config_option",
+                serde_json::json!({ "sessionId": id, "configId": "model", "value": m }),
+                |_| {},
+            );
+            next += 1;
+        }
+    }
+    probe.close_session(next, &init, &id);
+    Ok(models)
+}
+
+/// The slash commands a short-lived session advertises for `cwd` via ACP's
+/// `available_commands_update`. The session is deleted (or closed) once read.
+#[allow(clippy::disallowed_methods)]
+fn probe_commands(
+    binary: &Path,
+    args: &[String],
+    env: &HashMap<String, String>,
+    cwd: &str,
+    auth_hint: Option<&str>,
+    is_antigravity: bool,
+    wait_for_more: bool,
+) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
+    let workdir = if !cwd.is_empty() && Path::new(cwd).is_dir() {
+        PathBuf::from(cwd)
+    } else {
+        loft_config::private_temp_dir("agentloft-ask")?
+    };
+    let mut probe = AcpProbe::spawn(binary, args, env, &workdir, auth_hint)?;
+    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let mut pre_commands = Vec::new();
+    let session = probe.call(
+        1,
+        "session/new",
+        serde_json::json!({ "cwd": workdir.to_string_lossy(), "mcpServers": [] }),
+        |v| {
+            if commands_update(v).is_some() {
+                pre_commands.push(v.clone());
+            }
+        },
+    )?;
+    let id = session.get("sessionId").cloned().unwrap_or_default();
+    let mut latest = None;
+    let mut saw_non_empty = false;
+    for message in pre_commands {
+        if message.pointer("/params/sessionId") == Some(&id)
+            && let Some(update) = commands_update(&message)
+        {
+            saw_non_empty |= has_raw_commands(update);
+            latest = Some(translate::available_commands(update, is_antigravity));
+        }
+    }
+    let overall = std::time::Instant::now() + COMMANDS_WAIT;
+    let mut last_at = latest.is_some().then(std::time::Instant::now);
+    loop {
+        if saw_non_empty && !wait_for_more {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let target = match last_at {
+            Some(at) => overall.min(at + COMMANDS_SETTLE),
+            None => overall,
+        };
+        let left = target.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let Ok(message) = probe.rx.recv_timeout(left) else {
+            break;
+        };
+        if message.pointer("/params/sessionId") == Some(&id)
+            && let Some(update) = commands_update(&message)
+        {
+            saw_non_empty |= has_raw_commands(update);
+            latest = Some(translate::available_commands(update, is_antigravity));
+            last_at = Some(std::time::Instant::now());
+        }
     }
-    loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    probe.close_session(2, &init, &id);
+    Ok(latest
+        .unwrap_or_else(|| translate::available_commands(&serde_json::Value::Null, is_antigravity)))
+}
+
+fn commands_update(message: &serde_json::Value) -> Option<&serde_json::Value> {
+    let update = message.pointer("/params/update")?;
+    (message["method"] == "session/update"
+        && update["sessionUpdate"] == "available_commands_update")
+        .then_some(update)
+}
+
+fn has_raw_commands(update: &serde_json::Value) -> bool {
+    update
+        .get("availableCommands")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|a| !a.is_empty())
 }
 
 fn model_update(message: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -407,6 +551,27 @@ impl Harness for AcpHarness {
             &self.agent_args(&binary, env),
             env,
             self.auth_hint,
+            self.id == HarnessId::KIRO,
+        )
+    }
+
+    fn list_commands(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+        cwd: &str,
+    ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
+        let binary = match binary {
+            Some(b) => b,
+            None => self.which(env)?,
+        };
+        probe_commands(
+            &binary,
+            &self.agent_args(&binary, env),
+            env,
+            cwd,
+            self.auth_hint,
+            self.id == HarnessId::ANTIGRAVITY,
             self.id == HarnessId::KIRO,
         )
     }
@@ -648,6 +813,13 @@ const AUTONOMOUS_SETTLE: Duration = Duration::from_secs(2);
 
 /// Kiro V3 can advertise models in a config update just after opening a session.
 const MODEL_OPTIONS_WAIT: Duration = Duration::from_secs(3);
+
+/// How long `list_commands` waits for an ACP `available_commands_update`.
+const COMMANDS_WAIT: Duration = Duration::from_secs(3);
+
+/// Quiet window after a Kiro `available_commands_update` so progressive-context
+/// skills sent in a follow-up notification arrive before the probe closes.
+const COMMANDS_SETTLE: Duration = Duration::from_millis(600);
 
 async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -1340,5 +1512,163 @@ read l
         );
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_commands_probes_opencode_and_deletes_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-acp-cmds-oc-{}", std::process::id()))
+                .unwrap();
+        let log = dir.join("calls.log");
+        let binary = dir.join("opencode");
+        let script = format!(
+            r#"#!/bin/sh
+[ "$1" = acp ] || exit 1
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"delete":{{}}}}}}}}}}'
+      ;;
+    *'"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"sessionId":"s1"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"init","description":"Create AGENTS.md"}},{{"name":"compact","description":"Compact session"}}]}}}}}}'
+      ;;
+    *'"session/delete"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log = log.display()
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HashMap::new();
+        let cmds = AcpHarness::opencode()
+            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .unwrap();
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["init", "compact"]);
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("\"session/delete\""), "{recorded}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_commands_probes_antigravity_adds_usage_and_closes_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = loft_config::private_temp_dir(&format!(
+            "agentloft-acp-cmds-agy-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        let log = dir.join("calls.log");
+        let binary = dir.join("agy");
+        let script = format!(
+            r#"#!/bin/sh
+[ "$1" = acp ] || exit 1
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"close":{{}}}}}}}}}}'
+      ;;
+    *'"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"sessionId":"a1"}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"a1","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"plan","description":"Plan first"}}]}}}}}}'
+      ;;
+    *'"session/close"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log = log.display()
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HashMap::new();
+        let cmds = AcpHarness::antigravity()
+            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .unwrap();
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["plan", "usage"]);
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("\"session/close\""), "{recorded}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_commands_waits_for_kiro_followup_skill_update() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = loft_config::private_temp_dir(&format!(
+            "agentloft-acp-cmds-kiro-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        let binary = dir.join("kiro-cli");
+        let script = r#"#!/bin/sh
+[ "$1" = acp ] || exit 1
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"delete":{}}}}}'
+      ;;
+    *'"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"k1"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"k1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"context-gatherer","description":"Explore code","input":{"hint":"task"},"_meta":{"kiro":{"type":"custom-agent"}}}]}}}'
+      sleep 0.2
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"k1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"context-gatherer","description":"Explore code","input":{"hint":"task"},"_meta":{"kiro":{"type":"custom-agent"}}},{"name":"my-skill","description":"Custom skill","input":{"hint":"optional"},"_meta":{"kiro":{"type":"skill"}}}]}}}'
+      ;;
+    *'"session/delete"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = HashMap::new();
+        let cmds = AcpHarness::kiro()
+            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .unwrap();
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["context-gatherer", "my-skill"]);
+        assert!(cmds[0].builtin);
+        assert_eq!(cmds[0].argument_hint, "task");
+        assert!(!cmds[1].builtin);
+        assert_eq!(cmds[1].argument_hint, "optional");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "runs the real opencode, agy, and kiro-cli binaries"]
+    fn live_list_commands() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for harness in [
+            AcpHarness::opencode(),
+            AcpHarness::antigravity(),
+            AcpHarness::kiro(),
+        ] {
+            let cmds = harness.list_commands(&env, None, &cwd).unwrap();
+            let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+            eprintln!("{} ({}): {:?}", harness.id, cmds.len(), names);
+            assert!(!cmds.is_empty(), "{} returned no commands", harness.id);
+        }
     }
 }

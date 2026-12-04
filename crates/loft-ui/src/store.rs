@@ -142,6 +142,223 @@ mod steer_tests {
         ];
         assert!(!is_steer(&items, 0) && !is_steer(&items, 1));
     }
+
+    fn thought(turn: &TurnId, text: &str, status: ItemStatus) -> Item {
+        let mut it = item(turn, ItemBody::Reasoning { text: text.into() });
+        it.status = status;
+        it
+    }
+
+    fn tool(turn: &TurnId, kind: loft_protocol::ToolKind, status: ItemStatus) -> Item {
+        let mut it = item(
+            turn,
+            ItemBody::ToolCall {
+                tool: "Shell".into(),
+                tool_kind: kind,
+                title: "Shell".into(),
+                input: serde_json::Value::Null,
+                output: None,
+                is_error: false,
+            },
+        );
+        it.status = status;
+        it
+    }
+
+    #[test]
+    fn rolling_window_pairs_steps_and_folds_older_work() {
+        use loft_protocol::ToolKind;
+        let turn = TurnId::new();
+        // 6 paired steps: 5 completed (thought + tool) + 1 active thought.
+        let mut items = Vec::new();
+        for i in 0..5 {
+            items.push(thought(&turn, &format!("Step {i}"), ItemStatus::Completed));
+            items.push(tool(&turn, ToolKind::FileRead, ItemStatus::Completed));
+        }
+        items.push(thought(&turn, "Step 5", ItemStatus::InProgress));
+        let work: Vec<usize> = (0..items.len()).collect();
+
+        let units = build_work_units(&items, &work);
+        assert_eq!(units.len(), 6);
+        let stats = work_stats(&items, &work, &units);
+        assert_eq!(stats.steps, 6);
+        assert_eq!(stats.reads, 5);
+        assert_eq!(stats.label().as_deref(), Some("6 steps · 5 reads"));
+
+        let mut rows = Vec::new();
+        let mut expanded = HashMap::new();
+        push_work_rows(
+            &mut rows,
+            &items,
+            &turn,
+            units,
+            true,
+            false,
+            &expanded,
+            |_| false,
+        );
+        // 3 earlier steps folded into 1 WorkRollup + 3 recent WorkSteps.
+        assert_eq!(rows.len(), 4);
+        let rollup_key = match &rows[0] {
+            Row::WorkRollup {
+                key,
+                steps,
+                tools,
+                expanded: exp,
+            } => {
+                assert_eq!(*steps, 3);
+                assert_eq!(tools.len(), 3);
+                assert!(!exp);
+                key.clone()
+            }
+            other => panic!("expected WorkRollup, got {other:?}"),
+        };
+        assert!(matches!(
+            rows[1],
+            Row::WorkStep {
+                reasoning: Some(6),
+                active: false,
+                first: true,
+                last: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rows[2],
+            Row::WorkStep {
+                reasoning: Some(8),
+                active: false,
+                first: false,
+                last: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rows[3],
+            Row::WorkStep {
+                reasoning: Some(10),
+                active: true,
+                first: false,
+                last: true,
+                ..
+            }
+        ));
+
+        // Expanding the rollup puts all 6 steps on one continuous rail.
+        expanded.insert(rollup_key, true);
+        let mut open_rows = Vec::new();
+        let units = build_work_units(&items, &work);
+        push_work_rows(
+            &mut open_rows,
+            &items,
+            &turn,
+            units,
+            true,
+            false,
+            &expanded,
+            |_| false,
+        );
+        assert_eq!(open_rows.len(), 7);
+        assert!(matches!(
+            open_rows[0],
+            Row::WorkRollup { expanded: true, .. }
+        ));
+        assert!(matches!(
+            open_rows[1],
+            Row::WorkStep {
+                first: true,
+                last: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            open_rows[4],
+            Row::WorkStep {
+                first: false,
+                last: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            open_rows[6],
+            Row::WorkStep {
+                active: true,
+                first: false,
+                last: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rolling_window_never_hides_steers_or_open_approvals() {
+        use loft_protocol::ToolKind;
+        let turn = TurnId::new();
+        // [S0, S1, Steer, S2(approval), S3, S4, S5(live)]
+        let items = vec![
+            thought(&turn, "s0", ItemStatus::Completed),
+            tool(&turn, ToolKind::Command, ItemStatus::Completed),
+            thought(&turn, "s1", ItemStatus::Completed),
+            said(&turn, "check this too"),
+            thought(&turn, "s2", ItemStatus::Completed),
+            tool(&turn, ToolKind::Command, ItemStatus::Completed), // index 5: open approval
+            thought(&turn, "s3", ItemStatus::Completed),
+            thought(&turn, "s4", ItemStatus::Completed),
+            thought(&turn, "s5", ItemStatus::InProgress),
+        ];
+        let work: Vec<usize> = (0..items.len()).collect();
+        let units = build_work_units(&items, &work);
+        let mut rows = Vec::new();
+        push_work_rows(
+            &mut rows,
+            &items,
+            &turn,
+            units,
+            true,
+            false,
+            &HashMap::new(),
+            |i| i == 5,
+        );
+        // S0+S1 roll up, Steer stays in place, S2 stays visible (open approval), then S3..S5.
+        assert!(matches!(rows[0], Row::WorkRollup { steps: 2, .. }));
+        assert!(matches!(rows[1], Row::Item(3)));
+        assert!(matches!(
+            rows[2],
+            Row::WorkStep {
+                reasoning: Some(4),
+                first: true,
+                last: false,
+                ..
+            }
+        ));
+        assert_eq!(rows.len(), 6);
+    }
+
+    #[test]
+    fn finished_turn_does_not_add_rollup_when_opened() {
+        let turn = TurnId::new();
+        let items: Vec<Item> = (0..6)
+            .map(|i| thought(&turn, &format!("s{i}"), ItemStatus::Completed))
+            .collect();
+        let work: Vec<usize> = (0..items.len()).collect();
+        let units = build_work_units(&items, &work);
+        let mut rows = Vec::new();
+        push_work_rows(
+            &mut rows,
+            &items,
+            &turn,
+            units,
+            false,
+            false,
+            &HashMap::new(),
+            |_| false,
+        );
+        assert_eq!(rows.len(), 6);
+        assert!(
+            rows.iter()
+                .all(|r| matches!(r, Row::WorkStep { active: false, .. }))
+        );
+    }
 }
 
 /// App-wide UI events (e.g. a timeline row asking the panel to open a file).
@@ -199,6 +416,8 @@ pub enum StoreEvent {
     /// A message couldn't be handed to the daemon: it is back in
     /// `AppStore::unsent` for the composer to take.
     Unsent { thread_id: ThreadId },
+    /// Slash commands for an agent or thread arrived (refresh open `/` menu).
+    CommandsUpdated,
 }
 
 impl gpui_kit::EventEmitter<StoreEvent> for AppStore {}
@@ -299,6 +518,9 @@ pub struct AppStore {
     pub models: HashMap<HarnessId, Vec<loft_protocol::ModelInfo>>,
     /// Why the last `ListModels` for a harness failed.
     model_errors: HashMap<HarnessId, String>,
+    /// Harnesses with an in-flight `ListModels` request (value = generation).
+    models_loading: HashMap<HarnessId, u64>,
+    models_req_gen: u64,
     /// Installed CLIs (`ProbeHarness`).
     pub harness_status: HashMap<HarnessId, loft_protocol::HarnessStatus>,
     /// Agents whose CLI is being updated now (`UpdateHarness`).
@@ -404,6 +626,8 @@ impl AppStore {
             unread: Default::default(),
             models: HashMap::new(),
             model_errors: HashMap::new(),
+            models_loading: HashMap::new(),
+            models_req_gen: 0,
             harness_status: HashMap::new(),
             updating_harnesses: Default::default(),
             worktree_leftovers: None,
@@ -565,6 +789,7 @@ impl AppStore {
         self.client = Some(client);
         self.probe_harnesses(cx);
         // Model pickers (Codex asks its CLI; answers are cached daemon-side).
+        self.models_loading.clear();
         for harness in [
             HarnessId::CLAUDE,
             HarnessId::CODEX,
@@ -629,6 +854,11 @@ impl AppStore {
             .unwrap_or_else(|| crate::workspace::pretty_model(model))
     }
 
+    /// Whether `harness`'s models are currently being fetched.
+    pub fn is_models_loading(&self, harness: &HarnessId) -> bool {
+        self.models_loading.contains_key(harness)
+    }
+
     /// Fetch `harness`'s models unless they're already here.
     pub fn ensure_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         if !self.models.get(&harness).is_some_and(|m| !m.is_empty()) {
@@ -636,19 +866,51 @@ impl AppStore {
         }
     }
 
+    /// Ask the daemon to re-query `harness`'s CLI for its current models,
+    /// bypassing its cache.
+    pub fn refresh_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        self.fetch_models_inner(harness, true, cx);
+    }
+
     fn fetch_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        self.fetch_models_inner(harness, false, cx);
+    }
+
+    fn fetch_models_inner(&mut self, harness: HarnessId, refresh: bool, cx: &mut Context<Self>) {
+        if !refresh && self.models_loading.contains_key(&harness) {
+            return;
+        }
+        self.models_req_gen += 1;
+        let seq = self.models_req_gen;
+        self.models_loading.insert(harness.clone(), seq);
+        cx.notify();
         let body = Request::ListModels {
             harness: harness.clone(),
+            refresh,
         };
         self.request_result(body, cx, move |store, result, cx| {
+            if store.models_loading.get(&harness) != Some(&seq) {
+                return;
+            }
+            store.models_loading.remove(&harness);
             match result {
                 Ok(Response::Models { models }) => {
                     store.model_errors.remove(&harness);
                     store.models.insert(harness, models);
                 }
-                Ok(_) => return,
+                Ok(_) => {}
                 Err(err) => {
-                    store.model_errors.insert(harness, err.message);
+                    let had_models = store.models.get(&harness).is_some_and(|m| !m.is_empty());
+                    store
+                        .model_errors
+                        .insert(harness.clone(), err.message.clone());
+                    if refresh && had_models {
+                        let name = crate::workspace::harness_name(&harness);
+                        store.fail(
+                            format!("Couldn't refresh {name}'s models: {}", err.message),
+                            cx,
+                        );
+                    }
                 }
             }
             cx.notify();
@@ -658,6 +920,9 @@ impl AppStore {
     /// What a model list shows while `harness` has no models: still
     /// asking, why asking failed, or that it offered none.
     pub fn models_note(&self, harness: &HarnessId) -> String {
+        if self.models_loading.contains_key(harness) {
+            return "Asking the agent for its models…".into();
+        }
         if let Some(err) = self.model_errors.get(harness) {
             return format!("Couldn't get the agent's models: {err}");
         }
@@ -819,7 +1084,8 @@ impl AppStore {
                         ),
                         None => format!("{name} updated"),
                     };
-                    store.harness_status.insert(harness, status);
+                    store.harness_status.insert(harness.clone(), status);
+                    store.refresh_models(harness, cx);
                     cx.emit(StoreEvent::Notify {
                         message,
                         error: false,
@@ -1062,6 +1328,19 @@ impl AppStore {
                             .is_some_and(|t| t.native_session_id.is_some()),
                         _ => true,
                     };
+                    let commands_changed = match &event.event {
+                        Event::ThreadUpdated { thread } => self
+                            .workspace
+                            .threads
+                            .iter()
+                            .find(|t| t.id == thread.id)
+                            .is_some_and(|t| {
+                                t.command_info != thread.command_info
+                                    || t.slash_commands != thread.slash_commands
+                                    || t.harness != thread.harness
+                            }),
+                        _ => false,
+                    };
                     if self.workspace.apply_event(&event) {
                         if matches!(
                             event.event,
@@ -1082,6 +1361,9 @@ impl AppStore {
                                 && self.models.get(&thread.harness).is_none_or(Vec::is_empty)
                             {
                                 self.fetch_models(thread.harness.clone(), cx);
+                            }
+                            if commands_changed {
+                                cx.emit(StoreEvent::CommandsUpdated);
                             }
                         }
                         // Deleted (here or from another window or agent).
@@ -1403,9 +1685,12 @@ impl AppStore {
             harness: HarnessId(harness.to_owned()),
             cwd: cwd.to_owned(),
         };
-        self.request(body, cx, move |s, response, cx| {
-            if let Response::Commands { commands } = response {
+        // Background discovery: don't flash an error toast if an agent isn't
+        // installed or signed in yet.
+        self.request_result(body, cx, move |s, result, cx| {
+            if let Ok(Response::Commands { commands }) = result {
                 s.commands.insert(key, Some(commands));
+                cx.emit(StoreEvent::CommandsUpdated);
                 cx.notify();
             }
         });
@@ -2683,6 +2968,49 @@ pub enum DropZone {
     Center,
 }
 
+/// Compact counts for a turn's work header ("12 steps · 28 reads · 14 cmds").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkStats {
+    pub steps: usize,
+    pub reads: usize,
+    pub edits: usize,
+    pub commands: usize,
+    pub searches: usize,
+    pub fetches: usize,
+    pub mcp: usize,
+    pub agents: usize,
+    pub other: usize,
+}
+
+impl WorkStats {
+    /// Compact label for the right side of a turn's work header.
+    pub fn label(&self) -> Option<String> {
+        if self.steps == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        parts.push(format!(
+            "{} {}",
+            self.steps,
+            if self.steps == 1 { "step" } else { "steps" }
+        ));
+        let kinds = [
+            (self.edits, "edit", "edits"),
+            (self.reads, "read", "reads"),
+            (self.commands, "cmd", "cmds"),
+            (self.searches, "search", "searches"),
+            (self.agents, "agent", "agents"),
+            (self.fetches, "page", "pages"),
+            (self.mcp, "MCP", "MCP"),
+            (self.other, "tool", "tools"),
+        ];
+        for (n, one, many) in kinds.into_iter().filter(|(n, _, _)| *n > 0).take(3) {
+            parts.push(format!("{n} {}", if n == 1 { one } else { many }));
+        }
+        Some(parts.join(" · "))
+    }
+}
+
 /// A display row in the timeline. Consecutive tool calls fold into one
 /// group row; each finished turn gets a footer row.
 #[derive(Debug, Clone, PartialEq)]
@@ -2697,7 +3025,23 @@ pub enum Row {
     Work {
         turn_ix: usize,
         open: bool,
+        stats: WorkStats,
+    },
+    /// Older completed steps folded into one expandable bar during a running turn.
+    WorkRollup {
+        key: ItemId,
         steps: usize,
+        tools: Vec<usize>,
+        expanded: bool,
+    },
+    /// One step of a turn's work on the timeline rail: an optional thought
+    /// paired with the tool calls it immediately led to.
+    WorkStep {
+        reasoning: Option<usize>,
+        tools: Vec<usize>,
+        active: bool,
+        first: bool,
+        last: bool,
     },
     /// The agent is between steps (or hasn't answered yet).
     Pending,
@@ -3047,7 +3391,11 @@ impl ThreadState {
         self.rows.iter().position(|r| match r {
             Row::Item(i) => *i == ix,
             Row::ToolGroup { members } => members.contains(&ix),
+            Row::WorkStep {
+                reasoning, tools, ..
+            } => *reasoning == Some(ix) || tools.contains(&ix),
             Row::Work { .. }
+            | Row::WorkRollup { .. }
             | Row::Pending
             | Row::Waiting
             | Row::TurnFooter { .. }
@@ -3121,30 +3469,8 @@ impl ThreadState {
                 .collect();
             // A finished turn that only drew views has nothing to unfold.
             let only_views = done && work.iter().all(|&i| crate::view::is_view(&items[i]));
-            if only_views {
-                push_runs(&mut rows, items, &work);
-            } else if !done || !work.is_empty() {
-                let key = ItemId(format!("work:{}", turn.id.0));
-                let open = !done || self.expanded.get(&key).copied().unwrap_or(false);
-                rows.push(Row::Work {
-                    turn_ix,
-                    open,
-                    // What you said along the way isn't one of its steps,
-                    // nor is a view it drew (that stays in sight).
-                    steps: work
-                        .iter()
-                        .filter(|&&i| !is_said(&items[i]) && !crate::view::is_view(&items[i]))
-                        .count(),
-                });
-                if open {
-                    push_runs(&mut rows, items, &work);
-                } else {
-                    let shown = shown_when_folded(items, &work, |i| {
-                        is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned)
-                    });
-                    push_runs(&mut rows, items, &shown);
-                }
-            }
+            let mut turn_open = true;
+            let mut will_pend = false;
             if !done {
                 // Between steps: say so, instead of looking stuck.
                 // An agent working in the background isn't a step the
@@ -3159,7 +3485,46 @@ impl ThreadState {
                     || self
                         .last_activity
                         .is_none_or(|t| t.elapsed() >= PENDING_AFTER);
-                if !busy && settled {
+                will_pend = !busy && settled;
+            }
+            if only_views {
+                push_runs(&mut rows, items, &work);
+            } else if !done || !work.is_empty() {
+                let key = if done {
+                    ItemId(format!("work:{}", turn.id.0))
+                } else {
+                    ItemId(format!("work-live:{}", turn.id.0))
+                };
+                let open = self.expanded.get(&key).copied().unwrap_or(!done);
+                turn_open = open;
+                let units = build_work_units(items, &work);
+                let stats = work_stats(items, &work, &units);
+                rows.push(Row::Work {
+                    turn_ix,
+                    open,
+                    stats,
+                });
+                if open {
+                    push_work_rows(
+                        &mut rows,
+                        items,
+                        &turn.id,
+                        units,
+                        !done,
+                        will_pend,
+                        &self.expanded,
+                        |i| has_open_approval(model, &items[i]),
+                    );
+                } else {
+                    let shown = shown_when_folded(items, &work, |i| {
+                        (is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned))
+                            || has_open_approval(model, &items[i])
+                    });
+                    push_runs(&mut rows, items, &shown);
+                }
+            }
+            if !done {
+                if turn_open && will_pend {
                     rows.push(Row::Pending);
                 }
                 continue;
@@ -3184,6 +3549,17 @@ impl ThreadState {
                 .position(|r| match r {
                     Row::Item(i) => *i >= card.after,
                     Row::ToolGroup { members } => members.first().is_some_and(|i| *i >= card.after),
+                    Row::WorkStep {
+                        reasoning, tools, ..
+                    } => reasoning
+                        .iter()
+                        .chain(tools.iter())
+                        .copied()
+                        .min()
+                        .is_some_and(|i| i >= card.after),
+                    Row::WorkRollup { tools, .. } => {
+                        tools.first().is_some_and(|i| *i >= card.after)
+                    }
                     _ => false,
                 })
                 .unwrap_or(rows.len());
@@ -3307,9 +3683,26 @@ impl ThreadState {
         }
     }
 
-    /// Fold or unfold a finished turn's work.
+    /// Fold or unfold a turn's work (finished or currently running).
     pub fn toggle_work(&mut self, turn: &loft_protocol::TurnId, cx: &mut Context<Self>) {
-        let key = ItemId(format!("work:{}", turn.0));
+        let done = self
+            .model
+            .as_ref()
+            .and_then(|m| m.turns.iter().find(|t| &t.id == turn))
+            .is_none_or(|t| t.status.is_terminal());
+        let key = if done {
+            ItemId(format!("work:{}", turn.0))
+        } else {
+            ItemId(format!("work-live:{}", turn.0))
+        };
+        let open = self.expanded.get(&key).copied().unwrap_or(!done);
+        self.expanded.insert(key, !open);
+        self.sync_rows(None, cx);
+        cx.notify();
+    }
+
+    /// Expand or collapse a rolling-window rollup of earlier steps.
+    pub fn toggle_rollup(&mut self, key: ItemId, cx: &mut Context<Self>) {
         let open = self.expanded.get(&key).copied().unwrap_or(false);
         self.expanded.insert(key, !open);
         self.sync_rows(None, cx);
@@ -3804,17 +4197,252 @@ pub(crate) fn is_noise(item: &loft_protocol::Item) -> bool {
     }
 }
 
+/// Recent steps kept visible in the rolling window while a turn runs.
+const ROLLING_WINDOW: usize = 3;
+/// Minimum older completed steps before folding them into a rollup bar.
+const MIN_ROLLUP_STEPS: usize = 2;
+
+enum WorkUnit {
+    Step {
+        reasoning: Option<usize>,
+        tools: Vec<usize>,
+    },
+    Other(Row),
+}
+
+fn is_step_tool(item: &loft_protocol::Item) -> bool {
+    matches!(item.body, ItemBody::ToolCall { .. })
+        && !is_agent(item)
+        && !crate::ask::is_record(item)
+        && !crate::view::is_view(item)
+}
+
+fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
+    model
+        .request_for_item(&item.id)
+        .is_some_and(|r| r.status == loft_protocol::RequestStatus::Open && !crate::ask::is_form(r))
+}
+
+/// Pair each thought with the tool calls it immediately triggers; leave steers,
+/// interim notes, subagents, views and questions as standalone rows.
+fn build_work_units(items: &[loft_protocol::Item], work: &[usize]) -> Vec<WorkUnit> {
+    let mut units = Vec::new();
+    let mut k = 0;
+    while k < work.len() {
+        let ix = work[k];
+        if matches!(items[ix].body, ItemBody::Reasoning { .. }) {
+            k += 1;
+            let mut tools = Vec::new();
+            while k < work.len() && is_step_tool(&items[work[k]]) {
+                tools.push(work[k]);
+                k += 1;
+            }
+            units.push(WorkUnit::Step {
+                reasoning: Some(ix),
+                tools,
+            });
+        } else if is_step_tool(&items[ix]) {
+            let mut tools = Vec::new();
+            while k < work.len() && is_step_tool(&items[work[k]]) {
+                tools.push(work[k]);
+                k += 1;
+            }
+            units.push(WorkUnit::Step {
+                reasoning: None,
+                tools,
+            });
+        } else if is_agent(&items[ix]) {
+            let mut members = Vec::new();
+            while k < work.len() && is_agent(&items[work[k]]) {
+                members.push(work[k]);
+                k += 1;
+            }
+            units.push(WorkUnit::Other(Row::ToolGroup { members }));
+        } else {
+            units.push(WorkUnit::Other(Row::Item(ix)));
+            k += 1;
+        }
+    }
+    units
+}
+
+fn work_stats(items: &[loft_protocol::Item], work: &[usize], units: &[WorkUnit]) -> WorkStats {
+    use loft_protocol::ToolKind;
+    let mut stats = WorkStats::default();
+    for unit in units {
+        match unit {
+            WorkUnit::Step { .. } => stats.steps += 1,
+            WorkUnit::Other(Row::Item(i))
+                if !is_said(&items[*i]) && !crate::view::is_view(&items[*i]) =>
+            {
+                stats.steps += 1;
+            }
+            WorkUnit::Other(Row::ToolGroup { .. }) => stats.steps += 1,
+            WorkUnit::Other(_) => {}
+        }
+    }
+    for &i in work {
+        if crate::ask::is_record(&items[i]) || crate::view::is_view(&items[i]) {
+            continue;
+        }
+        if let ItemBody::ToolCall { tool_kind, .. } = &items[i].body {
+            match tool_kind {
+                ToolKind::FileRead => stats.reads += 1,
+                ToolKind::FileChange => stats.edits += 1,
+                ToolKind::Command => stats.commands += 1,
+                ToolKind::Search => stats.searches += 1,
+                ToolKind::WebFetch => stats.fetches += 1,
+                ToolKind::Mcp => stats.mcp += 1,
+                ToolKind::Subagent => stats.agents += 1,
+                ToolKind::Todo | ToolKind::Other => stats.other += 1,
+            }
+        }
+    }
+    stats
+}
+
+/// Emit rows for a turn's `work`: paired `WorkStep`s on a timeline rail, with
+/// older completed steps folded into a `WorkRollup` while the turn is running.
+#[allow(clippy::too_many_arguments)]
+fn push_work_rows(
+    rows: &mut Vec<Row>,
+    items: &[loft_protocol::Item],
+    turn_id: &loft_protocol::TurnId,
+    units: Vec<WorkUnit>,
+    running: bool,
+    pending: bool,
+    expanded: &HashMap<ItemId, bool>,
+    open_approval: impl Fn(usize) -> bool,
+) {
+    let step_in_progress = |reasoning: Option<usize>, tools: &[usize]| -> bool {
+        reasoning.is_some_and(|i| items[i].status == ItemStatus::InProgress)
+            || tools
+                .iter()
+                .any(|&i| items[i].status == ItemStatus::InProgress)
+    };
+    let step_has_approval = |tools: &[usize]| -> bool { tools.iter().any(|&i| open_approval(i)) };
+
+    let any_in_progress = units.iter().any(|u| match u {
+        WorkUnit::Step { reasoning, tools } => step_in_progress(*reasoning, tools),
+        WorkUnit::Other(_) => false,
+    });
+    let last_step_ix = units
+        .iter()
+        .rposition(|u| matches!(u, WorkUnit::Step { .. }));
+
+    let total_steps = units
+        .iter()
+        .filter(|u| matches!(u, WorkUnit::Step { .. }))
+        .count();
+    let keep_from = if running && total_steps >= ROLLING_WINDOW + MIN_ROLLUP_STEPS {
+        let mut seen = 0usize;
+        let target = total_steps - ROLLING_WINDOW;
+        units
+            .iter()
+            .position(|u| {
+                if matches!(u, WorkUnit::Step { .. }) {
+                    if seen == target {
+                        return true;
+                    }
+                    seen += 1;
+                }
+                false
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let make_step = |unit_ix: usize, reasoning: Option<usize>, tools: Vec<usize>| -> Row {
+        let active = running
+            && (step_in_progress(reasoning, &tools)
+                || (!any_in_progress && !pending && last_step_ix == Some(unit_ix)));
+        Row::WorkStep {
+            reasoning,
+            tools,
+            active,
+            first: false,
+            last: false,
+        }
+    };
+
+    let mut work_rows: Vec<Row> = Vec::with_capacity(units.len());
+    let mut folded_run: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+
+    let flush_run = |run: &mut Vec<(usize, Option<usize>, Vec<usize>)>, out: &mut Vec<Row>| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() >= MIN_ROLLUP_STEPS {
+            let first_item = run[0]
+                .1
+                .or_else(|| run[0].2.first().copied())
+                .map(|i| items[i].id.0.as_str())
+                .unwrap_or("0");
+            let key = ItemId(format!("rollup:{}:{first_item}", turn_id.0));
+            let is_open = expanded.get(&key).copied().unwrap_or(false);
+            let rollup_tools: Vec<usize> = run
+                .iter()
+                .flat_map(|(_, _, tools)| tools.iter().copied())
+                .collect();
+            out.push(Row::WorkRollup {
+                key,
+                steps: run.len(),
+                tools: rollup_tools,
+                expanded: is_open,
+            });
+            if is_open {
+                for (ix, reasoning, tools) in run.drain(..) {
+                    out.push(make_step(ix, reasoning, tools));
+                }
+            } else {
+                run.clear();
+            }
+        } else {
+            for (ix, reasoning, tools) in run.drain(..) {
+                out.push(make_step(ix, reasoning, tools));
+            }
+        }
+    };
+
+    for (unit_ix, unit) in units.into_iter().enumerate() {
+        match unit {
+            WorkUnit::Step { reasoning, tools }
+                if unit_ix < keep_from
+                    && !step_in_progress(reasoning, &tools)
+                    && !step_has_approval(&tools) =>
+            {
+                folded_run.push((unit_ix, reasoning, tools));
+            }
+            WorkUnit::Step { reasoning, tools } => {
+                flush_run(&mut folded_run, &mut work_rows);
+                work_rows.push(make_step(unit_ix, reasoning, tools));
+            }
+            WorkUnit::Other(row) => {
+                flush_run(&mut folded_run, &mut work_rows);
+                work_rows.push(row);
+            }
+        }
+    }
+    flush_run(&mut folded_run, &mut work_rows);
+
+    for i in 0..work_rows.len() {
+        let prev_step = i > 0 && matches!(work_rows[i - 1], Row::WorkStep { .. });
+        let next_step = i + 1 < work_rows.len() && matches!(work_rows[i + 1], Row::WorkStep { .. });
+        if let Row::WorkStep { first, last, .. } = &mut work_rows[i] {
+            *first = !prev_step;
+            *last = !next_step;
+        }
+    }
+    rows.extend(work_rows);
+}
+
 /// Rows for a list of top-level items: consecutive tool calls fold into
 /// one group row; consecutive agents share an agents card.
 pub(crate) fn push_runs(rows: &mut Vec<Row>, items: &[loft_protocol::Item], ixs: &[usize]) {
     let is_subagent = |i: usize| is_agent(&items[i]);
     // Questions, plans and views stand on their own, not in a tool group.
-    let is_tool = |i: usize| {
-        matches!(items[i].body, ItemBody::ToolCall { .. })
-            && !is_subagent(i)
-            && !crate::ask::is_record(&items[i])
-            && !crate::view::is_view(&items[i])
-    };
+    let is_tool = |i: usize| is_step_tool(&items[i]);
     let mut k = 0;
     while k < ixs.len() {
         if is_tool(ixs[k]) {

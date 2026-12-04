@@ -275,6 +275,7 @@ impl SettingsView {
             .get(&HarnessId(id.into()))
             .cloned()
             .unwrap_or_default();
+        let models_loading = store.is_models_loading(&HarnessId(id.into()));
         let models_note = store.models_note(&HarnessId(id.into()));
 
         // The list.
@@ -440,7 +441,11 @@ impl SettingsView {
                         gpui_kit::component::tooltip::Tooltip::new("Check again").build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.store.update(cx, |s, cx| s.probe_harnesses(cx));
+                        let h = HarnessId(this.agents.selected.into());
+                        this.store.update(cx, |s, cx| {
+                            s.probe_harnesses(cx);
+                            s.refresh_models(h, cx);
+                        });
                     })),
             )
             .child(
@@ -803,10 +808,47 @@ impl SettingsView {
                             .child(env),
                     )
             })
-            .child(section(
-                "Models",
-                "Switch off the ones you don't want in the pickers.",
-            ))
+            .child(
+                h_flex()
+                    .items_end()
+                    .justify_between()
+                    .child(section(
+                        "Models",
+                        "Switch off the ones you don't want in the pickers.",
+                    ))
+                    .child(
+                        h_flex()
+                            .id("agent-refresh-models")
+                            .gap_1()
+                            .items_center()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .when(!models_loading, |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let h = HarnessId(this.agents.selected.into());
+                                        this.store.update(cx, |s, cx| s.refresh_models(h, cx));
+                                    }))
+                            })
+                            .child(if models_loading {
+                                crate::spinner::Spinner::new()
+                                    .xsmall()
+                                    .color(p.muted_foreground)
+                                    .into_any_element()
+                            } else {
+                                Icon::new(IconName::RefreshCw).xsmall().into_any_element()
+                            })
+                            .child(if models_loading {
+                                "Refreshing…"
+                            } else {
+                                "Refresh"
+                            }),
+                    ),
+            )
             .child(model_rows);
 
         h_flex()

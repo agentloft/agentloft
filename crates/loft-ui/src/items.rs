@@ -2,7 +2,7 @@
 //! grouped tool activity with first-class approval prompts, turn footers.
 
 use crate::spinner::Spinner;
-use crate::store::{AppStore, Row, ThreadState};
+use crate::store::{AppStore, Row, ThreadState, WorkStats};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -534,8 +534,23 @@ pub fn render_row(
         Row::Work {
             turn_ix,
             open,
+            stats,
+        } => render_work_header(thread, model, *turn_ix, *open, stats, p),
+        Row::WorkRollup {
+            key,
             steps,
-        } => render_work_header(thread, model, *turn_ix, *open, *steps, p),
+            tools,
+            expanded,
+        } => render_work_rollup(thread, model, key, *steps, tools, *expanded, p),
+        Row::WorkStep {
+            reasoning,
+            tools,
+            active,
+            first,
+            last,
+        } => render_work_step(
+            thread, store, state, model, *reasoning, tools, *active, *first, *last, p, cx,
+        ),
         Row::Pending => render_pending(p),
         Row::Waiting => render_waiting(&model.thread.waiting_on, p),
         Row::Card(ix) => crate::info_cards::render(thread, store, state, *ix, p),
@@ -560,6 +575,7 @@ pub fn render_row(
         }
     };
     let footer = matches!(row, Row::TurnFooter { .. });
+    let step = matches!(row, Row::WorkStep { .. });
     // Under a reply, absorb the Markdown view's trailing paragraph gap.
     let after_prose = footer
         && ix > 0
@@ -576,9 +592,11 @@ pub fn render_row(
                 .px_6()
                 // The footer sits right under the reply it belongs to (the
                 // Markdown view already ends with paragraph spacing).
+                // Connected timeline steps keep their padding inside so the
+                // vertical rail joins seamlessly across rows.
                 .when(footer, |d| d.pt_0().pb(p.row_gap))
                 .when(after_prose, |d| d.mt(px(-2.)))
-                .when(!footer, |d| d.py(p.row_gap / 2.))
+                .when(!footer && !step, |d| d.py(p.row_gap / 2.))
                 .child(content),
         )
         .into_any_element()
@@ -1084,13 +1102,29 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// A small pulsing accent dot for live work indicators.
+fn pulsing_dot(size: f32, p: &Palette) -> AnyElement {
+    let accent = p.accent;
+    crate::spinner::looping(std::time::Duration::from_millis(1500), move |at| {
+        div()
+            .flex_none()
+            .size(px(size))
+            .rounded_full()
+            .bg(accent)
+            .opacity(gpui_kit::pulsating_between(0.35, 1.0)(at))
+            .into_any_element()
+    })
+    .into_any_element()
+}
+
 /// The header over a turn's work: live while it runs, a fold once done.
+/// Collapsible in both states once the turn has at least one step.
 fn render_work_header(
     thread: &Entity<ThreadState>,
     model: &ThreadModel,
     turn_ix: usize,
     open: bool,
-    steps: usize,
+    stats: &WorkStats,
     p: &Palette,
 ) -> AnyElement {
     let Some(turn) = model.turns.get(turn_ix) else {
@@ -1105,19 +1139,24 @@ fn render_work_header(
     };
     let turn_id = turn.id.clone();
     let thread = thread.clone();
-    // The words (and the chevron) are the whole of it: what you click.
+    let clickable = stats.steps > 0;
     h_flex()
+        .w_full()
         .pt_1()
+        .gap_2()
+        .items_center()
+        .justify_between()
         .text_sm()
         .text_color(p.muted_foreground)
         .child(
             h_flex()
                 .id(SharedString::from(format!("work-{}", turn.id.0)))
                 .flex_none()
-                .gap_1()
+                .gap_1p5()
                 .items_center()
+                .when(running, |d| d.child(pulsing_dot(7., p)))
                 .child(label)
-                .when(!running && steps > 0, |d| {
+                .when(clickable, |d| {
                     d.child(chevron(open))
                         .cursor_pointer()
                         .hover(|d| d.text_color(p.foreground))
@@ -1126,6 +1165,288 @@ fn render_work_header(
                         })
                 }),
         )
+        .when_some(stats.label(), |d, summary| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(p.faint_foreground)
+                    .child(summary),
+            )
+        })
+        .into_any_element()
+}
+
+/// Compact bar folding older completed steps in a running turn's rolling window.
+fn render_work_rollup(
+    thread: &Entity<ThreadState>,
+    model: &ThreadModel,
+    key: &loft_protocol::ItemId,
+    steps: usize,
+    tools: &[usize],
+    expanded: bool,
+    p: &Palette,
+) -> AnyElement {
+    let tool_items: Vec<&Item> = tools.iter().filter_map(|&i| model.items.get(i)).collect();
+    let tool_summary = (!tool_items.is_empty()).then(|| summarize(&tool_items));
+    let label = format!(
+        "{} {} earlier {}",
+        if expanded { "Hide" } else { "Show" },
+        steps,
+        if steps == 1 { "step" } else { "steps" }
+    );
+    let toggle_key = key.clone();
+    let thread = thread.clone();
+    h_flex()
+        .id(SharedString::from(format!("rollup-{}", key.0)))
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_2p5()
+        .py(px(5.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.muted.opacity(0.45))
+        .text_xs()
+        .text_color(p.muted_foreground)
+        .cursor_pointer()
+        .hover(|d| d.bg(p.hover).text_color(p.foreground))
+        .child(
+            h_flex()
+                .flex_none()
+                .gap_1p5()
+                .items_center()
+                .child(chevron(expanded))
+                .child(label),
+        )
+        .when_some(tool_summary, |d, summary| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.faint_foreground)
+                    .child(summary),
+            )
+        })
+        .on_click(move |_, _, cx| {
+            let key = toggle_key.clone();
+            thread.update(cx, |t, cx| t.toggle_rollup(key, cx));
+        })
+        .into_any_element()
+}
+
+/// One paired step on a turn's vertical timeline rail: an optional thought
+/// coupled with the tool call(s) it immediately triggered.
+#[allow(clippy::too_many_arguments)]
+fn render_work_step(
+    thread: &Entity<ThreadState>,
+    store: &Entity<AppStore>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    reasoning: Option<usize>,
+    tools: &[usize],
+    active: bool,
+    first: bool,
+    last: bool,
+    p: &Palette,
+    cx: &App,
+) -> AnyElement {
+    let tool_items: Vec<&Item> = tools.iter().filter_map(|&i| model.items.get(i)).collect();
+    let tools_running = tool_items
+        .iter()
+        .any(|i| i.status == ItemStatus::InProgress);
+    let tools_failed = tool_items.iter().any(|i| {
+        matches!(i.status, ItemStatus::Failed)
+            || matches!(&i.body, ItemBody::ToolCall { is_error: true, .. })
+    });
+    let open_requests: Vec<&RuntimeRequest> = tool_items
+        .iter()
+        .filter_map(|i| model.request_for_item(&i.id))
+        .filter(|r| r.status == RequestStatus::Open && !crate::ask::is_form(r))
+        .collect();
+
+    // Vertical timeline rail with dot aligned to the first line of content.
+    let dot_center_y = 14.0_f32;
+    let rail = div()
+        .w(px(16.))
+        .flex_none()
+        .relative()
+        .when(!first, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(5.))
+                    .top_0()
+                    .w(px(1.))
+                    .h(px(dot_center_y))
+                    .bg(p.border),
+            )
+        })
+        .when(!last, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(5.))
+                    .top(px(dot_center_y))
+                    .bottom_0()
+                    .w(px(1.))
+                    .bg(p.border),
+            )
+        })
+        .child(if active {
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(dot_center_y - 3.5))
+                .child(pulsing_dot(7., p))
+        } else if tools_failed {
+            div()
+                .absolute()
+                .left(px(2.5))
+                .top(px(dot_center_y - 3.))
+                .size(px(6.))
+                .rounded_full()
+                .bg(p.danger)
+        } else {
+            div()
+                .absolute()
+                .left(px(2.5))
+                .top(px(dot_center_y - 3.))
+                .size(px(6.))
+                .rounded_full()
+                .bg(p.background)
+                .border_1()
+                .border_color(p.muted_foreground.opacity(0.55))
+        });
+
+    let mut body = v_flex().flex_1().min_w_0().pt(px(4.)).pb(px(6.)).gap_1p5();
+
+    if let Some(r_ix) = reasoning
+        && let Some(item) = model.items.get(r_ix)
+        && let ItemBody::Reasoning { text } = &item.body
+    {
+        let thinking = item.status == ItemStatus::InProgress;
+        let open = state.is_expanded(&item.id, false);
+        let key = item.id.clone();
+        let thread_h = thread.clone();
+        let text = text.trim();
+        let summary = if thinking && text.is_empty() {
+            "Thinking…".to_string()
+        } else {
+            reasoning_summary(text).unwrap_or_else(|| "Thought".into())
+        };
+        let expandable = !text.is_empty();
+        body = body.child(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("reason-{}", item.id)))
+                        .gap_1p5()
+                        .items_start()
+                        .text_sm()
+                        .text_color(if active {
+                            p.foreground
+                        } else {
+                            p.muted_foreground
+                        })
+                        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                        .when(expandable, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.text_color(p.foreground))
+                                .on_click(move |_, _, cx| {
+                                    let key = key.clone();
+                                    thread_h.update(cx, |t, cx| t.toggle(key, false, cx));
+                                })
+                        })
+                        .child(div().flex_1().min_w_0().child(summary))
+                        .when(expandable, |d| {
+                            d.child(div().pt(px(3.)).flex_none().child(chevron(open)))
+                        }),
+                )
+                .when(open && !text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .pl_3()
+                            .border_l_1()
+                            .border_color(p.border)
+                            .text_sm()
+                            .text_color(p.muted_foreground)
+                            .child(text.to_string()),
+                    )
+                }),
+        );
+    }
+
+    if tool_items.len() == 1 {
+        body = body.child(tool_line(thread, store, state, model, tool_items[0], p, cx));
+    } else if tool_items.len() > 1 {
+        let key = loft_protocol::ItemId(format!("group:{}", tool_items[0].id.0));
+        let open = state.is_expanded(&key, false);
+        let toggle_key = key.clone();
+        let thread_h = thread.clone();
+        let pill = h_flex().child(
+            h_flex()
+                .id(SharedString::from(format!("group-{key}")))
+                .flex_none()
+                .gap_1p5()
+                .items_center()
+                .px_2()
+                .py(px(2.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if tools_running {
+                    p.accent.opacity(0.45)
+                } else if tools_failed {
+                    p.danger.opacity(0.4)
+                } else {
+                    p.border
+                })
+                .bg(p.muted.opacity(0.45))
+                .text_xs()
+                .text_color(if tools_running {
+                    p.foreground
+                } else {
+                    p.muted_foreground
+                })
+                .cursor_pointer()
+                .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                .child(status_icon(tools_running, tools_failed, false, p))
+                .child(summarize(&tool_items))
+                .child(chevron(open))
+                .on_click(move |_, _, cx| {
+                    let key = toggle_key.clone();
+                    thread_h.update(cx, |t, cx| t.toggle(key, false, cx));
+                }),
+        );
+        body = body.child(pill);
+        if open {
+            let mut list = v_flex()
+                .gap_1()
+                .pl_2()
+                .ml(px(4.))
+                .border_l_1()
+                .border_color(p.border);
+            for item in &tool_items {
+                list = list.child(tool_line(thread, store, state, model, item, p, cx));
+            }
+            body = body.child(list);
+        }
+    }
+
+    let cwd = model.thread.cwd.as_str();
+    for request in open_requests {
+        body = body.child(approval_card(request, store, p, cwd, &model.thread.harness));
+    }
+
+    h_flex()
+        .w_full()
+        .items_stretch()
+        .child(rail)
+        .child(body)
         .into_any_element()
 }
 
@@ -1521,18 +1842,71 @@ fn render_waiting(tasks: &[String], p: &Palette) -> AnyElement {
     .into_any_element()
 }
 
-/// A thought's first line, as its label ("Checking the parser").
+/// A thought's first line as a clean label ("Checking the parser"): prefers a
+/// complete first sentence, otherwise breaks on a word boundary without leaving
+/// dangling backticks or mid-word cuts.
 fn reasoning_summary(text: &str) -> Option<String> {
+    const MAX_CHARS: usize = 110;
+    const MIN_SENTENCE_CHARS: usize = 24;
+    const MIN_WORD_BREAK_CHARS: usize = 30;
+
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let line = line.trim_matches(|c: char| c == '*' || c == '#' || c == '_' || c.is_whitespace());
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("• "))
+        .unwrap_or(line);
+    let line = line.trim_matches(|c: char| matches!(c, '*' | '#' | '_' | '>') || c.is_whitespace());
     if line.is_empty() {
         return None;
     }
-    let mut out: String = line.chars().take(90).collect();
-    if line.chars().count() > 90 {
-        out.push('…');
+    if line.chars().count() <= MAX_CHARS {
+        return Some(line.to_string());
     }
-    Some(out)
+
+    // Take up to MAX_CHARS as a byte prefix.
+    let cap_byte = line
+        .char_indices()
+        .nth(MAX_CHARS)
+        .map(|(idx, _)| idx)
+        .unwrap_or(line.len());
+    let head = &line[..cap_byte];
+
+    // Prefer ending cleanly at the first sentence if one completes inside the cap.
+    let mut sentence_end = None;
+    let mut chars_seen = 0usize;
+    let mut iter = head.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        chars_seen += 1;
+        if chars_seen >= MIN_SENTENCE_CHARS
+            && matches!(ch, '.' | '!' | '?')
+            && iter.peek().is_none_or(|&(_, next)| next.is_whitespace())
+        {
+            sentence_end = Some(idx + ch.len_utf8());
+            break;
+        }
+    }
+    if let Some(end) = sentence_end {
+        return Some(head[..end].trim_end().to_string());
+    }
+
+    // Otherwise cut on a word boundary so words aren't sliced in half.
+    let mut cut = match head.rfind(char::is_whitespace) {
+        Some(ws) if head[..ws].chars().count() >= MIN_WORD_BREAK_CHARS => ws,
+        _ => cap_byte,
+    };
+    let mut trimmed = head[..cut].trim_end();
+    // Don't leave an unclosed inline-code backtick at the cut edge.
+    if trimmed.matches('`').count() % 2 == 1
+        && let Some(bt) = trimmed.rfind('`')
+        && trimmed[..bt].chars().count() >= MIN_WORD_BREAK_CHARS
+    {
+        cut = bt;
+        trimmed = head[..cut].trim_end();
+    }
+    let trimmed = trimmed.trim_end_matches(|c: char| {
+        matches!(c, ',' | ';' | ':' | '-' | '(' | '[' | '`') || c.is_whitespace()
+    });
+    Some(format!("{trimmed}…"))
 }
 
 // -- tool activity -----------------------------------------------------------
@@ -3171,5 +3545,25 @@ mod tests {
         assert_eq!(single_line("hello!", 5), "hello…");
         assert_eq!(single_line("hello world", 6), "hello…");
         assert_eq!(single_line("hello world", 7), "hello w…");
+    }
+
+    #[test]
+    fn reasoning_summary_avoids_mid_word_and_backtick_cuts() {
+        assert_eq!(
+            reasoning_summary("**Checking the parser**\nMore details"),
+            Some("Checking the parser".into())
+        );
+        // Prefers a complete first sentence inside the cap.
+        let s = "Initial assumption targets command registration limits in the selector. Next I will inspect the fixtures and compare payloads across harnesses.";
+        assert_eq!(
+            reasoning_summary(s),
+            Some("Initial assumption targets command registration limits in the selector.".into())
+        );
+        // Without an early sentence end, breaks on a word boundary and drops unclosed backticks.
+        let bt = "Session update fixture payload reveals available commands schema across all harnesses, specifically exposing `input_schema_definition` and metadata";
+        let out = reasoning_summary(bt).unwrap();
+        assert!(out.ends_with('…'));
+        assert_eq!(out.matches('`').count() % 2, 0);
+        assert!(!out.contains("exposing `i"));
     }
 }

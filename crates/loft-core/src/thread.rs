@@ -2089,6 +2089,8 @@ impl ThreadActor {
                 }
             }
             HarnessEvent::CommandsAvailable(commands) => {
+                self.core
+                    .set_commands(&self.thread.harness, &self.thread.cwd, commands.clone());
                 if self.thread.command_info != commands {
                     self.thread.command_info = commands;
                     // Not activity: keep `updated_at_ms` (sidebar order).

@@ -3950,6 +3950,102 @@ async fn plan_limits_caches_until_refreshed() {
     assert_eq!(err.code, ErrorCode::Unsupported);
 }
 
+#[tokio::test]
+async fn list_models_caches_until_refreshed() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    struct CountingModelsHarness {
+        calls: Arc<AtomicU32>,
+        fail_next: Arc<AtomicBool>,
+    }
+
+    impl Harness for CountingModelsHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId("counting-models".into())
+        }
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            Default::default()
+        }
+        fn open_session(
+            &self,
+            _cfg: loft_harness::SessionConfig,
+        ) -> anyhow::Result<loft_harness::SessionHandle> {
+            anyhow::bail!("unused")
+        }
+        fn list_models(
+            &self,
+            _env: &HashMap<String, String>,
+            _binary: Option<PathBuf>,
+        ) -> anyhow::Result<Vec<loft_protocol::ModelInfo>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("cli unreachable");
+            }
+            Ok(vec![loft_protocol::ModelInfo {
+                id: format!("model-v{n}"),
+                display_name: format!("Model v{n}"),
+                is_default: true,
+                ..Default::default()
+            }])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicU32::new(0));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![
+            Arc::new(FakeHarness),
+            Arc::new(CountingModelsHarness {
+                calls: calls.clone(),
+                fail_next: fail_next.clone(),
+            }),
+        ],
+        CoreOptions::default(),
+    );
+    let ask = |refresh| Request::ListModels {
+        harness: HarnessId("counting-models".into()),
+        refresh,
+    };
+
+    let Response::Models { models: first } = core.handle(ask(false)).await.unwrap() else {
+        panic!()
+    };
+    let Response::Models { models: second } = core.handle(ask(false)).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(first[0].id, "model-v1");
+    assert_eq!(second[0].id, "model-v1", "cached models reused");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Explicit refresh bypasses the cache and updates it for later callers.
+    let Response::Models { models: third } = core.handle(ask(true)).await.unwrap() else {
+        panic!()
+    };
+    let Response::Models { models: fourth } = core.handle(ask(false)).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(third[0].id, "model-v2", "refresh picks up new models");
+    assert_eq!(
+        fourth[0].id, "model-v2",
+        "cache updated with refreshed models"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // A failing explicit refresh reports the error and keeps the cached list.
+    fail_next.store(true, Ordering::SeqCst);
+    let err = core.handle(ask(true)).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Harness);
+    let Response::Models { models: fifth } = core.handle(ask(false)).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        fifth[0].id, "model-v2",
+        "cached models survive a failed refresh"
+    );
+}
+
 /// A non-subagent background tool (such as Antigravity's backgrounded
 /// `run_command`) stays `InProgress` past `TurnCompleted` while `waiting_on`
 /// names it, receives its real result when it finishes, and an unsolicited

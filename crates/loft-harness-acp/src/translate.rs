@@ -1241,9 +1241,6 @@ impl Translator {
     // -- session/update -----------------------------------------------------
 
     fn on_session_update(&mut self, p: &Value) -> Vec<Out> {
-        if self.replaying {
-            return vec![]; // history the thread already has
-        }
         if let (Some(ours), Some(theirs)) = (
             self.session_id.as_deref(),
             p.get("sessionId").and_then(Value::as_str),
@@ -1253,6 +1250,19 @@ impl Translator {
         }
         let u = p.get("update").unwrap_or(&Value::Null);
         let update_kind = u.get("sessionUpdate").and_then(Value::as_str);
+        // Slash commands arrive on new and resumed sessions alike (including
+        // while `session/load` is replaying history).
+        if update_kind == Some("available_commands_update") {
+            let commands = available_commands(u, self.is_antigravity);
+            return if commands.is_empty() {
+                vec![]
+            } else {
+                vec![Out::Event(HarnessEvent::CommandsAvailable(commands))]
+            };
+        }
+        if self.replaying {
+            return vec![]; // history the thread already has
+        }
         if self.is_antigravity
             && matches!(update_kind, Some("tool_call" | "tool_call_update"))
             && let Some(id) = u.get("toolCallId").and_then(Value::as_str)
@@ -1375,8 +1385,8 @@ impl Translator {
                 };
                 out.push(Self::notice(level, text));
             }
-            // user_message_chunk (replay only), available_commands_update,
-            // session_info_update, compaction…: nothing to show.
+            // user_message_chunk (replay only), session_info_update,
+            // compaction…: nothing to show.
             _ => {}
         }
         out
@@ -2835,6 +2845,68 @@ pub fn offered_models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
             Some(info(id, m.get("name").and_then(Value::as_str), current))
         })
         .collect()
+}
+
+/// Slash commands advertised in an ACP `available_commands_update` payload.
+///
+/// When `include_usage` is set (Antigravity), `/usage` is added if the agent
+/// didn't list it: Agentloft renders `/usage` as a plan-quota card for it.
+pub fn available_commands(
+    update: &Value,
+    include_usage: bool,
+) -> Vec<loft_protocol::SlashCommandInfo> {
+    let mut commands: Vec<loft_protocol::SlashCommandInfo> = update
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)?
+                .trim()
+                .trim_start_matches('/');
+            if name.is_empty() {
+                return None;
+            }
+            let description = c
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let argument_hint = c
+                .pointer("/input/hint")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let builtin = c
+                .get("builtin")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    c.pointer("/_meta/kiro/type").and_then(Value::as_str) != Some("skill")
+                        && c.pointer("/_meta/kiro/resource/resourceType")
+                            .and_then(Value::as_str)
+                            != Some("skill")
+                });
+            Some(loft_protocol::SlashCommandInfo {
+                name: name.to_owned(),
+                description,
+                argument_hint,
+                builtin,
+                insert: String::new(),
+            })
+        })
+        .collect();
+    if include_usage && !commands.iter().any(|c| c.name == "usage") {
+        commands.push(loft_protocol::SlashCommandInfo {
+            name: "usage".into(),
+            description: "Show plan usage and quota limits".into(),
+            argument_hint: String::new(),
+            builtin: true,
+            insert: String::new(),
+        });
+    }
+    commands
 }
 
 #[cfg(test)]
@@ -4675,5 +4747,124 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn opencode_fixture_emits_available_commands() {
+        let mut t = translator(None);
+        t.initialize();
+        let all: Vec<_> = FIXTURE.lines().flat_map(|l| t.on_line(l)).collect();
+        let cmds = events(&all)
+            .into_iter()
+            .find_map(|e| match e {
+                HarnessEvent::CommandsAvailable(cmds) => Some(cmds),
+                _ => None,
+            })
+            .expect("CommandsAvailable from opencode fixture");
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["init", "review", "goal", "compact"]);
+        assert!(cmds.iter().all(|c| c.builtin));
+        assert_eq!(cmds[0].description, "guided AGENTS.md setup");
+    }
+
+    #[test]
+    fn antigravity_available_commands_includes_usage_once() {
+        let mut t = ready();
+        t.is_antigravity = true;
+        let out = t.on_line(&update(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "goal", "description": "Run until done." },
+                { "name": "/compact", "description": "Compact history." }
+            ]
+        })));
+        let cmds = match events(&out)[..] {
+            [HarnessEvent::CommandsAvailable(cmds)] => cmds,
+            ref other => panic!("expected CommandsAvailable, got {other:?}"),
+        };
+        let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["goal", "compact", "usage"]);
+        assert!(cmds[2].builtin);
+
+        // If the agent already lists `usage`, don't duplicate it.
+        let out = t.on_line(&update(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "usage", "description": "Custom usage" }
+            ]
+        })));
+        let cmds = match events(&out)[..] {
+            [HarnessEvent::CommandsAvailable(cmds)] => cmds,
+            ref other => panic!("expected CommandsAvailable, got {other:?}"),
+        };
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].description, "Custom usage");
+    }
+
+    #[test]
+    fn kiro_available_commands_keep_hints_and_distinguish_skills() {
+        let mut t = ready();
+        t.is_kiro = true;
+        let out = t.on_line(&update(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                {
+                    "name": "general-task-execution",
+                    "description": "Delegate a task",
+                    "input": { "hint": "task to delegate" },
+                    "_meta": { "kiro": { "type": "custom-agent", "resource": { "resourceType": "agent", "source": { "origin": "bundled" } } } }
+                },
+                {
+                    "name": "my-skill",
+                    "description": "A user skill",
+                    "input": { "hint": "optional context" },
+                    "_meta": { "kiro": { "type": "skill", "resource": { "resourceType": "skill", "source": { "origin": "user" } } } }
+                }
+            ]
+        })));
+        let cmds = match events(&out)[..] {
+            [HarnessEvent::CommandsAvailable(cmds)] => cmds,
+            ref other => panic!("expected CommandsAvailable, got {other:?}"),
+        };
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].argument_hint, "task to delegate");
+        assert!(cmds[0].builtin);
+        assert_eq!(cmds[1].argument_hint, "optional context");
+        assert!(!cmds[1].builtin);
+    }
+
+    #[test]
+    fn available_commands_kept_during_session_load_replay_and_filtered_by_session() {
+        let mut t = translator(Some("S"));
+        t.initialize();
+        t.on_line(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#,
+        );
+        // `replaying` is now true until `session/load` completes.
+        assert!(t.replaying);
+        let out = t.on_line(&update(json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{ "name": "compact", "description": "Compact" }]
+        })));
+        assert!(matches!(
+            events(&out)[..],
+            [HarnessEvent::CommandsAvailable(_)]
+        ));
+
+        // Once session `S` is active, a child session's update is ignored.
+        t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
+        let child = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "child-session",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{ "name": "other", "description": "Ignored" }]
+                }
+            }
+        })
+        .to_string();
+        assert!(events(&t.on_line(&child)).is_empty());
     }
 }

@@ -467,6 +467,9 @@ pub enum Request {
     /// The models a harness offers (cached by the daemon).
     ListModels {
         harness: HarnessId,
+        /// Skip the daemon's cache and ask the agent again.
+        #[serde(default)]
+        refresh: bool,
     },
     /// The slash commands (and skills) `harness` offers in `cwd`, asked of
     /// the agent without a session (answers `Response::Commands`).

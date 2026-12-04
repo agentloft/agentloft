@@ -628,6 +628,23 @@ impl WorkspaceView {
                     cx,
                 );
             }
+            StoreEvent::CommandsUpdated => {
+                if let Some(tid) = self.store.read(cx).selected.clone()
+                    && let Some(composer) = self.composers.get(&tid).cloned()
+                    && gpui_kit::Focusable::focus_handle(composer.read(cx), cx).is_focused(window)
+                {
+                    let (text, cursor) = {
+                        let c = composer.read(cx);
+                        (c.value().to_string(), c.cursor())
+                    };
+                    if matches!(
+                        crate::completion::trigger(&text, cursor),
+                        Some((crate::completion::Kind::Slash, _, _))
+                    ) {
+                        self.refresh_completion(&tid, &composer, cx);
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -4944,10 +4961,8 @@ impl WorkspaceView {
         // before the thread's session has started.
         if self.rendering_focused {
             let ask = thread.read(cx).model.as_ref().and_then(|m| {
-                (matches!(
-                    m.thread.harness.as_str(),
-                    loft_protocol::HarnessId::CODEX | loft_protocol::HarnessId::CLAUDE
-                ) && m.thread.command_info.is_empty())
+                (m.thread.harness.as_str() != loft_protocol::HarnessId::FAKE
+                    && m.thread.command_info.is_empty())
                 .then(|| (m.thread.harness.as_str().to_owned(), m.thread.cwd.clone()))
             });
             if let Some((harness, cwd)) = ask {
@@ -5061,6 +5076,13 @@ impl WorkspaceView {
             .flat_map(|r| match r {
                 crate::store::Row::Item(i) => vec![*i],
                 crate::store::Row::ToolGroup { members } => members.clone(),
+                crate::store::Row::WorkStep {
+                    reasoning, tools, ..
+                } => reasoning
+                    .iter()
+                    .copied()
+                    .chain(tools.iter().copied())
+                    .collect(),
                 _ => vec![],
             })
             .collect();

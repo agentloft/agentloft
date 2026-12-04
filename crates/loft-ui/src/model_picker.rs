@@ -48,6 +48,7 @@ struct Snapshot {
     current_effort: Option<String>,
     current_mode: Option<PermissionMode>,
     models: Vec<ModelInfo>,
+    models_loading: bool,
     agents: Vec<(&'static str, &'static str)>,
 }
 
@@ -147,6 +148,7 @@ impl ModelPicker {
                         .is_some_and(|d| d.to_lowercase().contains(&self.query))
             })
             .collect();
+        let models_loading = store.is_models_loading(&harness);
         Snapshot {
             harness,
             started,
@@ -156,6 +158,7 @@ impl ModelPicker {
             current_effort,
             current_mode,
             models,
+            models_loading,
             agents: store.available_harnesses(),
         }
     }
@@ -344,11 +347,62 @@ impl ModelPicker {
     }
 
     fn render_models(&self, snap: &Snapshot, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let loading = snap.models_loading;
+        let harness = snap.harness.clone();
+        let heading = h_flex()
+            .h(px(26.))
+            .flex_none()
+            .justify_between()
+            .items_center()
+            .px_2()
+            .text_xs()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.muted_foreground)
+                    .child("Models"),
+            )
+            .child(
+                h_flex()
+                    .id("picker-refresh-models")
+                    .gap_1()
+                    .items_center()
+                    .px_1p5()
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .text_color(p.muted_foreground)
+                    .when(!loading, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let harness = harness.clone();
+                                this.store.update(cx, |s, cx| s.refresh_models(harness, cx));
+                            }))
+                    })
+                    .child(if loading {
+                        crate::spinner::Spinner::new()
+                            .xsmall()
+                            .color(p.muted_foreground)
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::RefreshCw).xsmall().into_any_element()
+                    })
+                    .child(if loading { "Refreshing…" } else { "Refresh" })
+                    .tooltip(move |window, cx| {
+                        let text = if loading {
+                            "Asking the agent for its latest models…"
+                        } else {
+                            "Ask the agent for its latest models"
+                        };
+                        gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                    }),
+            );
+        let column = v_flex().flex_1().min_w_0().min_h_0().p_1().child(heading);
         let mut list = v_flex()
             .id("picker-models")
             .flex_1()
             .min_w_0()
-            .p_1()
+            .min_h_0()
             .gap_px()
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
@@ -358,13 +412,15 @@ impl ModelPicker {
             } else {
                 "No models match.".into()
             };
-            return list
+            return column
                 .child(
-                    div()
-                        .p_3()
-                        .text_sm()
-                        .text_color(p.faint_foreground)
-                        .child(text),
+                    list.child(
+                        div()
+                            .p_3()
+                            .text_sm()
+                            .text_color(p.faint_foreground)
+                            .child(text),
+                    ),
                 )
                 .into_any_element();
         }
@@ -432,7 +488,7 @@ impl ModelPicker {
             // Keep one child per model so `scroll_to_item` lines up.
             list = list.child(v_flex().children(header).child(row));
         }
-        list.into_any_element()
+        column.child(list).into_any_element()
     }
 
     /// The effort ladder: a column beside the models, or (`narrow`, on a
@@ -455,11 +511,11 @@ impl ModelPicker {
             return column.into_any_element();
         };
         let heading = h_flex()
+            .h(px(26.))
+            .flex_none()
             .justify_between()
             .items_center()
             .px_2()
-            .pt_1p5()
-            .pb_1()
             .text_xs()
             .child(
                 h_flex()
@@ -734,12 +790,13 @@ impl Render for ModelPicker {
                 div()
                     .flex()
                     .when(narrow, |d| d.flex_col())
-                    .when(!narrow, |d| d.h(px(250.)).items_stretch())
+                    .when(!narrow, |d| d.h(px(270.)).items_stretch())
                     .child(
                         div()
                             .flex()
                             .min_w_0()
-                            .map(|d| if narrow { d.h(px(200.)) } else { d.flex_1() })
+                            .min_h_0()
+                            .map(|d| if narrow { d.h(px(220.)) } else { d.flex_1() })
                             .child(self.render_models(&snap, &p, cx)),
                     )
                     .child(self.render_efforts(&snap, narrow, &p, cx)),

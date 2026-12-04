@@ -773,6 +773,9 @@ impl Core {
                 install.command_line().unwrap_or_default()
             )));
         }
+        // A newer CLI may offer different models.
+        lock(&self.models).remove(harness.as_str());
+        lock(&self.models_listed).remove(harness.as_str());
         self.probe_harness(harness).await
     }
 
@@ -794,6 +797,21 @@ impl Core {
             }
         }
         all.insert(harness.as_str().to_owned(), models);
+    }
+
+    /// Slash commands a live session reported for `(harness, cwd)`.
+    pub(crate) fn set_commands(
+        &self,
+        harness: &HarnessId,
+        cwd: &str,
+        commands: Vec<loft_protocol::SlashCommandInfo>,
+    ) {
+        if !commands.is_empty() {
+            lock(&self.commands).insert(
+                (harness.as_str().to_owned(), cwd.to_owned()),
+                (std::time::Instant::now(), commands),
+            );
+        }
     }
 
     /// Ask `harness` directly for its account plan limits (no thread session),
@@ -833,9 +851,10 @@ impl Core {
         Ok(Response::AgentInfo { info })
     }
 
-    async fn list_models(&self, harness: &HarnessId) -> CoreResult<Response> {
+    async fn list_models(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
         let cached = lock(&self.models).get(harness.as_str()).cloned();
-        if let Some(models) = &cached
+        if !refresh
+            && let Some(models) = &cached
             && lock(&self.models_listed).contains(harness.as_str())
         {
             return Ok(Response::Models {
@@ -856,8 +875,9 @@ impl Core {
             .map_err(internal)?
         {
             Ok(models) => models,
-            // What a session reported is better than nothing.
-            Err(_) if cached.is_some() => {
+            // What a session reported is better than nothing when loading
+            // passively; an explicit refresh surfaces the error.
+            Err(_) if !refresh && cached.is_some() => {
                 return Ok(Response::Models {
                     models: cached.unwrap_or_default(),
                 });
@@ -918,6 +938,8 @@ impl Core {
         self.config_rev.send_modify(|rev| *rev += 1);
         // Binary paths may have changed.
         lock(&self.models).clear();
+        lock(&self.models_listed).clear();
+        lock(&self.commands).clear();
         tracing::info!("config reloaded");
         Ok(Response::Ok)
     }
@@ -1988,7 +2010,7 @@ impl Core {
                     .await
             }
             Request::ReloadConfig => self.reload_config(),
-            Request::ListModels { harness } => self.list_models(&harness).await,
+            Request::ListModels { harness, refresh } => self.list_models(&harness, refresh).await,
             Request::ListCommands { harness, cwd } => self.list_commands(&harness, cwd).await,
             Request::ProbeHarness { harness } => self.probe_harness(&harness).await,
             Request::UpdateHarness { harness } => self.update_harness(&harness).await,

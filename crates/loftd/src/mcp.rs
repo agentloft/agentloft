@@ -1509,7 +1509,13 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
                     _ => continue,
                 };
                 let models = if status.installed {
-                    match client.request(Request::ListModels { harness }).await {
+                    match client
+                        .request(Request::ListModels {
+                            harness,
+                            refresh: false,
+                        })
+                        .await
+                    {
                         Ok(Response::Models { models }) => models
                             .into_iter()
                             .map(|m| {
