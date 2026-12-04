@@ -36,6 +36,8 @@ enum Pending {
     Compact,
     /// Kiro's `_kiro/session/context` extension RPC.
     ContextQuery,
+    /// Kiro's `_session/steer` extension RPC.
+    Steer,
     /// A model switch can replace the advertised effort options.
     SetModel,
     Setting,
@@ -618,6 +620,31 @@ impl Translator {
         if (self.active_prompt.is_some() || self.autonomous_turn)
             && let Some(session) = self.session_id.clone()
         {
+            if self.is_kiro {
+                let mut out = Vec::new();
+                if text.trim().is_empty() {
+                    if !images.is_empty() {
+                        out.push(Self::notice(
+                            NoticeLevel::Warning,
+                            "Kiro doesn't accept images mid-turn; send them when the turn ends.",
+                        ));
+                    }
+                    return out;
+                }
+                if !images.is_empty() {
+                    out.push(Self::notice(
+                        NoticeLevel::Warning,
+                        "Kiro doesn't accept images mid-turn; only the text was sent.",
+                    ));
+                }
+                let request = self.request(
+                    Pending::Steer,
+                    "_session/steer",
+                    json!({ "sessionId": session, "message": text }),
+                );
+                out.push(Out::Send(request));
+                return out;
+            }
             self.autonomous_turn = false;
             self.autonomous_spoke = false;
             self.autonomous_settle = false;
@@ -1012,6 +1039,15 @@ impl Translator {
                 }
                 vec![]
             }
+            Pending::Steer => {
+                if result.get("queued").and_then(Value::as_bool) == Some(false) {
+                    return vec![Self::notice(
+                        NoticeLevel::Warning,
+                        format!("{} didn't accept the steering message.", self.agent),
+                    )];
+                }
+                vec![]
+            }
             Pending::SetModel | Pending::Setting => {
                 self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
                 let mut out = Vec::new();
@@ -1088,6 +1124,10 @@ impl Translator {
                 }
                 vec![]
             }
+            Pending::Steer => vec![Self::notice(
+                NoticeLevel::Warning,
+                format!("{} couldn't steer the turn: {msg}", self.agent),
+            )],
             Pending::Prompt => {
                 if !self.interrupted
                     && let Some(previous) = self
@@ -1377,6 +1417,12 @@ impl Translator {
                     out.push(Out::QueryReply(Ok(info)));
                 }
                 return out;
+            }
+            if !self.replaying
+                && u.pointer("/_meta/kiro/kind").and_then(Value::as_str)
+                    == Some("steering_injected")
+            {
+                return self.close_stream();
             }
             return vec![];
         }
@@ -5307,5 +5353,171 @@ mod tests {
         })
         .to_string();
         assert!(events(&t.on_line(&child)).is_empty());
+    }
+
+    #[test]
+    fn kiro_steering_uses_extension_rpc_and_replays_fixture() {
+        let mut t = Translator::new("Kiro", "/tmp/probe".into(), None, None, None, vec![]);
+        t.is_kiro = true;
+        t.initialize();
+        let turn_fixture = include_str!("../fixtures/kiro-3.6.0-turn.jsonl");
+        let mut setup = turn_fixture.lines();
+        t.on_line(setup.next().unwrap());
+        t.on_line(setup.next().unwrap());
+
+        let start = t.start_turn("Run `sleep 3 && echo done`");
+        assert_eq!(sends(&start)[0]["method"], "session/prompt");
+        assert_eq!(sends(&start)[0]["id"], 3);
+
+        let fixture = include_str!("../fixtures/kiro-3.8.1-steering.jsonl");
+        let lines: Vec<&str> = fixture.lines().collect();
+        // Pre-steer text and tool call arrive while prompt 3 is active.
+        t.on_line(lines[0]);
+        t.on_line(lines[1]);
+
+        let steered = t.steer_with("Reply with the exact word PINEAPPLE.", Vec::new());
+        let sent = sends(&steered);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "_session/steer");
+        assert_eq!(sent[0]["id"], 4);
+        assert_eq!(sent[0]["params"]["sessionId"], "S");
+        assert_eq!(
+            sent[0]["params"]["message"],
+            "Reply with the exact word PINEAPPLE."
+        );
+        // Original `session/prompt` stays active; `_session/steer` does not replace it.
+        assert_eq!(t.active_prompt, Some(3));
+
+        // Replay `steering_queued`, the `_session/steer` ack, tool completion,
+        // `steering_injected`, the steered reply, `steering_cleared`, and the
+        // original prompt completion.
+        let mut all_out = Vec::new();
+        for line in &lines[2..] {
+            all_out.extend(t.on_line(line));
+        }
+        let all_events = events(&all_out);
+        assert!(all_events.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemDelta {
+                channel: DeltaChannel::Text,
+                text,
+                ..
+            } if text == "PINEAPPLE"
+        )));
+        let completed: Vec<_> = all_events
+            .iter()
+            .filter(|e| matches!(e, HarnessEvent::TurnCompleted { .. }))
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert!(matches!(
+            completed[0],
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn kiro_steering_splits_open_text_stream_on_injection() {
+        let mut t = Translator::new("Kiro", "/tmp/probe".into(), None, None, None, vec![]);
+        t.is_kiro = true;
+        t.initialize();
+        let turn_fixture = include_str!("../fixtures/kiro-3.6.0-turn.jsonl");
+        let mut setup = turn_fixture.lines();
+        t.on_line(setup.next().unwrap());
+        t.on_line(setup.next().unwrap());
+        t.start_turn("explain something");
+
+        let pre = t.on_line(&update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Before steer." }
+        })));
+        let pre_id = events(&pre)
+            .into_iter()
+            .find_map(|e| match e {
+                HarnessEvent::ItemStarted { native_id, .. } => Some(native_id),
+                _ => None,
+            })
+            .expect("initial message item");
+
+        t.steer_with("Change direction.", Vec::new());
+        t.on_line(r#"{"jsonrpc":"2.0","id":4,"result":{"queued":true,"messageId":"steer-1"}}"#);
+
+        let injected = t.on_line(&update(json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": { "kiro": { "kind": "steering_injected", "messageId": "steer-1" } }
+        })));
+        assert!(events(&injected).iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemCompleted { native_id, .. } if native_id == pre_id
+        )));
+
+        let post = t.on_line(&update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "After steer." }
+        })));
+        let post_id = events(&post)
+            .into_iter()
+            .find_map(|e| match e {
+                HarnessEvent::ItemStarted { native_id, .. } => Some(native_id),
+                _ => None,
+            })
+            .expect("new message item after steer injection");
+        assert_ne!(pre_id, post_id);
+    }
+
+    #[test]
+    fn kiro_steering_error_and_images_leave_turn_running() {
+        let mut t = Translator::new("Kiro", "/tmp/probe".into(), None, None, None, vec![]);
+        t.is_kiro = true;
+        t.initialize();
+        let turn_fixture = include_str!("../fixtures/kiro-3.6.0-turn.jsonl");
+        let mut setup = turn_fixture.lines();
+        t.on_line(setup.next().unwrap());
+        t.on_line(setup.next().unwrap());
+        t.start_turn("work");
+
+        // Image-only steer warns and does not send an empty `_session/steer`.
+        let img_only = t.steer_with("  ", vec![("image/png".into(), "AA==".into())]);
+        assert!(sends(&img_only).is_empty());
+        assert!(matches!(
+            events(&img_only)[..],
+            [HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            }]
+        ));
+
+        // Text + image warns about the image and still sends the text.
+        let both = t.steer_with("focus on tests", vec![("image/png".into(), "AA==".into())]);
+        assert_eq!(sends(&both).len(), 1);
+        assert_eq!(sends(&both)[0]["method"], "_session/steer");
+        assert_eq!(sends(&both)[0]["params"]["message"], "focus on tests");
+        assert!(events(&both).iter().any(|e| matches!(
+            e,
+            HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                ..
+            }
+        )));
+
+        // An error reply to `_session/steer` emits a warning without ending the turn.
+        let err = t.on_line(
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"steer rejected"}}"#,
+        );
+        assert!(events(&err).iter().any(|e| matches!(
+            e,
+            HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                text,
+            } if text.contains("couldn't steer")
+        )));
+        assert!(
+            !events(&err)
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::TurnCompleted { .. }))
+        );
+        assert_eq!(t.active_prompt, Some(3));
     }
 }

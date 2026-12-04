@@ -514,8 +514,9 @@ impl Harness for AcpHarness {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             client_session_id: false,
-            // Antigravity handles a second ACP prompt while one is running.
-            steer: self.id == HarnessId::ANTIGRAVITY,
+            // Antigravity handles a second ACP prompt while one is running;
+            // Kiro accepts mid-turn steering through `_session/steer`.
+            steer: matches!(self.id.as_str(), HarnessId::ANTIGRAVITY | HarnessId::KIRO),
             native_fork: false,
             // Effort is a session config option (`thought_level`) where the
             // agent offers one, set on the live session.
@@ -1017,6 +1018,7 @@ mod tests {
     fn presets() {
         let oc = AcpHarness::opencode();
         assert_eq!(oc.id().as_str(), "opencode");
+        assert!(!oc.capabilities().steer);
         let args = oc.build_args(Path::new("/nonexistent/opencode"), &cfg(vec!["-x".into()]));
         assert_eq!(args, vec!["acp", "-x"]);
         let gem = AcpHarness::gemini();
@@ -1049,6 +1051,7 @@ mod tests {
         let kiro = AcpHarness::kiro();
         assert_eq!(kiro.id().as_str(), "kiro");
         assert_eq!(kiro.binary_name, "kiro-cli");
+        assert!(kiro.capabilities().steer);
         assert!(kiro.permission_mode_requires_restart(None, full.permission_mode));
         assert!(kiro.permission_mode_requires_restart(full.permission_mode, None));
         assert!(!kiro.permission_mode_requires_restart(full.permission_mode, full.permission_mode));

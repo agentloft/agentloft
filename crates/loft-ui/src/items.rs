@@ -1645,16 +1645,21 @@ fn render_queued(
                             )),
                     )
                 })
-                .child(
-                    action("queued-send", Some(IconName::ArrowUp), Some("Send now"))
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(steer_tip.clone())
-                                .build(window, cx)
-                        })
-                        .on_click(on(
-                            |s, thread, id, _, cx| s.send_queued_now(thread, id, cx),
-                            0,
-                        )),
+                .when(
+                    !running || crate::model_picker::can_steer(&model.thread.harness),
+                    |d| {
+                        d.child(
+                            action("queued-send", Some(IconName::ArrowUp), Some("Send now"))
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(steer_tip.clone())
+                                        .build(window, cx)
+                                })
+                                .on_click(on(
+                                    |s, thread, id, _, cx| s.send_queued_now(thread, id, cx),
+                                    0,
+                                )),
+                        )
+                    },
                 )
                 .child(
                     action("queued-edit", Some(IconName::SquarePen), None)

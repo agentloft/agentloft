@@ -813,6 +813,18 @@ pub fn can_compact(harness: &HarnessId) -> bool {
     matches!(harness.as_str(), HarnessId::CLAUDE | HarnessId::CODEX)
 }
 
+/// Whether the agent accepts a message mid-turn without waiting for it to end.
+pub fn can_steer(harness: &HarnessId) -> bool {
+    matches!(
+        harness.as_str(),
+        HarnessId::CLAUDE
+            | HarnessId::CODEX
+            | HarnessId::ANTIGRAVITY
+            | HarnessId::KIRO
+            | HarnessId::FAKE
+    )
+}
+
 /// When an idle thread compacts first, in a few words ("1 h+ idle · 100K+
 /// tokens").
 pub fn compaction_rule(c: &loft_config::ThreadsConfig) -> String {
