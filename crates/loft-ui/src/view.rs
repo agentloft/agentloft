@@ -68,8 +68,9 @@ fn html_of(item: &Item) -> (&str, bool) {
 /// (or is still being written). One that was turned down stays an ordinary
 /// failed tool line, so what the agent got wrong can be read.
 pub(crate) fn is_view(item: &Item) -> bool {
-    matches!(&item.body, ItemBody::ToolCall { tool, is_error, .. }
-        if loft_view::is_tool(tool)
+    matches!(&item.body, ItemBody::ToolCall { tool, title, is_error, .. }
+        if (loft_view::is_tool(tool)
+            || crate::store::agentloft_mcp_op(tool, title) == Some(loft_view::TOOL))
             && !is_error
             && matches!(item.status, ItemStatus::InProgress | ItemStatus::Completed))
 }

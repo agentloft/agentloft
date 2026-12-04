@@ -4138,12 +4138,40 @@ pub enum CardState {
     Failed(String),
 }
 
+/// The operation name when a tool call is one of Agentloft's own MCP tools
+/// (e.g. `mcp__agentloft__spawn_thread` → `Some("spawn_thread")`), including
+/// legacy Kiro (`Other` / `@agentloft/<op>`) and Antigravity
+/// (`Mcp_agentloft_<op>`) items recorded before ACP normalized them.
+pub(crate) fn agentloft_mcp_op<'a>(tool: &'a str, title: &'a str) -> Option<&'a str> {
+    let valid = |op: &'a str| (!op.is_empty() && !op.contains(' ')).then_some(op);
+    if let Some((_, op)) = tool.split_once("agentloft__") {
+        return valid(op);
+    }
+    if let Some(op) = tool
+        .strip_prefix("mcp_agentloft_")
+        .or_else(|| tool.strip_prefix("Mcp_agentloft_"))
+    {
+        return valid(op);
+    }
+    if tool == "Other"
+        && let Some(op) = title.strip_prefix("@agentloft/")
+    {
+        return valid(op);
+    }
+    None
+}
+
+/// Whether a tool call is Agentloft's `spawn_thread` MCP tool.
+pub(crate) fn is_spawn_thread(tool: &str, title: &str) -> bool {
+    agentloft_mcp_op(tool, title) == Some("spawn_thread")
+}
+
 /// A subagent (Task/Agent call) or a thread the agent started
 /// (`spawn_thread`): shown as an agent card.
 pub(crate) fn is_agent(item: &loft_protocol::Item) -> bool {
-    matches!(&item.body, ItemBody::ToolCall { tool_kind, tool, .. }
+    matches!(&item.body, ItemBody::ToolCall { tool_kind, tool, title, .. }
         if *tool_kind == loft_protocol::ToolKind::Subagent
-            || tool.ends_with("agentloft__spawn_thread"))
+            || is_spawn_thread(tool, title))
 }
 
 /// The thread id in a `spawn_thread` result (its JSON, or the text around it).

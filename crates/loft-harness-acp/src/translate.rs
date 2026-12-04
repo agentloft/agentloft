@@ -99,6 +99,11 @@ struct ToolState {
     title: String,
     kind: Option<String>,
     status: Option<String>,
+    /// MCP server name from Kiro's `_meta.kiro.serverName` on `tool_call` /
+    /// `tool_call_update`. Used for display/normalization when Kiro skips
+    /// `session/request_permission` (e.g. Full Access), never to auto-approve
+    /// a permission request (which requires `_meta.kiro.mcpTool`).
+    kiro_server: Option<String>,
     raw_input: Value,
     raw_output: Value,
     content: Vec<Value>,
@@ -122,6 +127,13 @@ impl ToolState {
         }
         if let Some(v) = s("status") {
             self.status = Some(v);
+        }
+        if let Some(v) = u
+            .pointer("/_meta/kiro/serverName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.kiro_server = Some(v.to_owned());
         }
         if let Some(v) = u.get("rawInput").filter(|v| !is_empty(v)) {
             self.raw_input = v.clone();
@@ -1256,11 +1268,17 @@ impl Translator {
                 }
             }
             if !tool.started {
-                out.extend(self.start_tool(&id, &mut tool));
+                out.extend(self.start_tool(&id, &mut tool, true));
             }
             out.push(Out::Event(HarnessEvent::ItemCompleted {
                 native_id: id,
-                body: Some(tool_body(&tool, &self.cwd, &self.mcp_names())),
+                body: Some(tool_body(
+                    &tool,
+                    &self.cwd,
+                    &self.mcp_names(),
+                    true,
+                    self.is_kiro,
+                )),
                 tool_result: None,
                 status: item_status,
             }));
@@ -1274,7 +1292,13 @@ impl Translator {
                 self.retired_tools.insert(id.clone());
                 out.push(Out::Event(HarnessEvent::ItemCompleted {
                     native_id: id,
-                    body: Some(tool_body(&tool, &self.cwd, &self.mcp_names())),
+                    body: Some(tool_body(
+                        &tool,
+                        &self.cwd,
+                        &self.mcp_names(),
+                        true,
+                        self.is_kiro,
+                    )),
                     tool_result: None,
                     status: ItemStatus::Declined,
                 }));
@@ -1552,12 +1576,18 @@ impl Translator {
         out
     }
 
-    fn start_tool(&mut self, id: &str, tool: &mut ToolState) -> Vec<Out> {
+    fn start_tool(&mut self, id: &str, tool: &mut ToolState, allow_kiro_display: bool) -> Vec<Out> {
         let mut out = self.close_stream();
         tool.started = true;
         out.push(Out::Event(HarnessEvent::ItemStarted {
             native_id: id.to_owned(),
-            body: tool_body(tool, &self.cwd, &self.mcp_names()),
+            body: tool_body(
+                tool,
+                &self.cwd,
+                &self.mcp_names(),
+                allow_kiro_display,
+                self.is_kiro,
+            ),
             parent: None,
         }));
         out
@@ -1587,7 +1617,7 @@ impl Translator {
         // Agents announce calls as `pending` before their input is known;
         // show them once they run (or ask for approval).
         if !tool.started && (!tool.is_pending() || tool.is_finished()) {
-            out.extend(self.start_tool(&id, &mut tool));
+            out.extend(self.start_tool(&id, &mut tool, true));
         }
         if tool.started && !tool.is_finished() {
             // Stream growing text output (content replaces on each update).
@@ -1625,7 +1655,13 @@ impl Translator {
             }
             out.push(Out::Event(HarnessEvent::ItemCompleted {
                 native_id: id.clone(),
-                body: Some(tool_body(&tool, &self.cwd, &self.mcp_names())),
+                body: Some(tool_body(
+                    &tool,
+                    &self.cwd,
+                    &self.mcp_names(),
+                    true,
+                    self.is_kiro,
+                )),
                 tool_result: Some(ToolResult {
                     output: tool_output(&tool, &self.cwd),
                     is_error: failed,
@@ -1667,7 +1703,13 @@ impl Translator {
         self.background_order.retain(|existing| existing != id);
         out.push(Out::Event(HarnessEvent::ItemCompleted {
             native_id: id.to_owned(),
-            body: Some(tool_body(&tool, &self.cwd, &self.mcp_names())),
+            body: Some(tool_body(
+                &tool,
+                &self.cwd,
+                &self.mcp_names(),
+                true,
+                self.is_kiro,
+            )),
             tool_result: Some(ToolResult {
                 output: tool_output(&tool, &self.cwd),
                 is_error: failed,
@@ -1790,7 +1832,7 @@ impl Translator {
             && let Some(mut tool) = self.tools.remove(id)
         {
             if !tool.started {
-                out.extend(self.start_tool(id, &mut tool));
+                out.extend(self.start_tool(id, &mut tool, true));
             }
             self.tools.insert(id.clone(), tool);
         }
@@ -1885,7 +1927,7 @@ impl Translator {
             self.tool_order.push(id.clone());
         }
         let mcp_names = self.mcp_names();
-        let body = tool_body(&tool, &self.cwd, &mcp_names);
+        let body = tool_body(&tool, &self.cwd, &mcp_names, false, self.is_kiro);
 
         // Our own MCP server's tools (browser, thread reading) are pre-approved.
         if let ItemBody::ToolCall { tool: name, .. } = &body
@@ -1907,7 +1949,7 @@ impl Translator {
 
         if let Some(id) = &tool_id {
             if !tool.started {
-                out.extend(self.start_tool(id, &mut tool));
+                out.extend(self.start_tool(id, &mut tool, false));
             }
             self.tools.insert(id.clone(), tool);
         }
@@ -2556,8 +2598,18 @@ fn tool_output(tool: &ToolState, cwd: &str) -> String {
 
 /// `mcp__<server>__<tool>` for MCP tools of servers we attached. Agents name
 /// them differently: Claude-style `mcp__server__tool`, OpenCode
-/// `server_tool`, Gemini `tool (server MCP Server)`.
-fn mcp_tool_name(tool: &ToolState, servers: &[String]) -> Option<String> {
+/// `server_tool`, Antigravity `mcp_server_tool`, Gemini
+/// `tool (server MCP Server)`, and Kiro `@server/tool` (with
+/// `_meta.kiro.serverName`).
+///
+/// `allow_kiro_display` must be `false` for `session/request_permission`:
+/// Kiro permission auto-approval requires `_meta.kiro.mcpTool` identity.
+fn mcp_tool_name(
+    tool: &ToolState,
+    servers: &[String],
+    allow_kiro_display: bool,
+    is_kiro: bool,
+) -> Option<String> {
     let name = tool.name.as_deref().unwrap_or_default();
     for candidate in [name, tool.title.as_str()] {
         if let Some(rest) = candidate.strip_prefix("mcp__")
@@ -2568,7 +2620,9 @@ fn mcp_tool_name(tool: &ToolState, servers: &[String]) -> Option<String> {
     }
     for server in servers {
         for candidate in [name, tool.title.as_str()] {
-            if let Some(t) = candidate.strip_prefix(&format!("{server}_"))
+            if let Some(t) = candidate
+                .strip_prefix(&format!("mcp_{server}_"))
+                .or_else(|| candidate.strip_prefix(&format!("{server}_")))
                 && !t.is_empty()
                 && !t.contains(' ')
             {
@@ -2578,6 +2632,26 @@ fn mcp_tool_name(tool: &ToolState, servers: &[String]) -> Option<String> {
         let suffix = format!(" ({server} MCP Server)");
         if let Some(t) = tool.title.strip_suffix(&suffix) {
             return Some(format!("mcp__{server}__{t}"));
+        }
+    }
+    if allow_kiro_display {
+        if let Some(server) = tool.kiro_server.as_deref()
+            && servers.iter().any(|s| s == server)
+            && let Some(t) = tool.title.strip_prefix(&format!("@{server}/"))
+            && !t.is_empty()
+            && !t.contains(' ')
+        {
+            return Some(format!("mcp__{server}__{t}"));
+        }
+        if is_kiro && tool.kind.as_deref().unwrap_or("other") == "other" {
+            for server in servers {
+                if let Some(t) = tool.title.strip_prefix(&format!("@{server}/"))
+                    && !t.is_empty()
+                    && !t.contains(' ')
+                {
+                    return Some(format!("mcp__{server}__{t}"));
+                }
+            }
         }
     }
     None
@@ -2592,7 +2666,13 @@ fn capitalize(s: &str) -> String {
 }
 
 /// Canonical tool-call body from the merged ACP state.
-fn tool_body(tool: &ToolState, cwd: &str, mcp_servers: &[String]) -> ItemBody {
+fn tool_body(
+    tool: &ToolState,
+    cwd: &str,
+    mcp_servers: &[String],
+    allow_kiro_display: bool,
+    is_kiro: bool,
+) -> ItemBody {
     let kind = tool.kind.as_deref().unwrap_or("other");
     let raw = &tool.raw_input;
     let mut input = match raw {
@@ -2616,7 +2696,7 @@ fn tool_body(tool: &ToolState, cwd: &str, mcp_servers: &[String]) -> ItemBody {
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    if let Some(full) = mcp_tool_name(tool, mcp_servers) {
+    if let Some(full) = mcp_tool_name(tool, mcp_servers, allow_kiro_display, is_kiro) {
         return ItemBody::ToolCall {
             tool: full.clone(),
             tool_kind: ToolKind::Mcp,
@@ -3639,6 +3719,50 @@ mod tests {
     }
 
     #[test]
+    fn kiro_mcp_without_permission_request_normalizes_tool_name() {
+        // In Full Access (`allow-all`) or when already allowed, Kiro skips
+        // `session/request_permission` and only sends `tool_call` +
+        // `tool_call_update` with `@<server>/<tool>` and `_meta.kiro.serverName`.
+        let mut t = ready();
+        t.is_kiro = true;
+        t.mcp_servers = vec![agentloft_mcp()];
+        t.start_turn("Spawn threads");
+        let out = t.on_line(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "spawn-1",
+            "title": "@agentloft/spawn_thread",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {"title": "Child", "prompt": "hi"},
+            "_meta": {"kiro": {"serverName": "agentloft", "toolOrigin": "default"}}
+        })));
+        assert!(events(&out).is_empty());
+        let out = t.on_line(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "spawn-1",
+            "status": "completed",
+            "title": "@agentloft/spawn_thread",
+            "rawInput": {"title": "Child", "prompt": "hi"},
+            "content": [{"type": "content", "content": {"type": "text", "text": "{\"thread_id\":\"t2\"}"}}],
+            "_meta": {"kiro": {"serverName": "agentloft", "toolOrigin": "default"}}
+        })));
+        assert!(events(&out).iter().any(|event| matches!(
+            event,
+            HarnessEvent::ItemStarted {
+                body: ItemBody::ToolCall { tool, tool_kind: ToolKind::Mcp, .. }, ..
+            } if tool == "mcp__agentloft__spawn_thread"
+        )));
+        assert!(events(&out).iter().any(|event| matches!(
+            event,
+            HarnessEvent::ItemCompleted {
+                body: Some(ItemBody::ToolCall { tool, tool_kind: ToolKind::Mcp, .. }),
+                status: ItemStatus::Completed,
+                ..
+            } if tool == "mcp__agentloft__spawn_thread"
+        )));
+    }
+
+    #[test]
     fn load_suppresses_history_replay() {
         let mut t = translator(Some("ses_old"));
         t.initialize();
@@ -3810,12 +3934,13 @@ mod tests {
         t.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}"#);
         t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
         t.start_turn("go");
-        // OpenCode `server_tool`, Claude-style `mcp__server__tool`, Gemini's
-        // display title.
+        // OpenCode `server_tool`, Claude-style `mcp__server__tool`, Antigravity
+        // `mcp_server_tool`, Gemini's display title.
         for (i, call) in [
             json!({"toolCallId":"m1","name":"agentloft_list_threads","title":"agentloft_list_threads","kind":"other"}),
             json!({"toolCallId":"m2","title":"mcp__agentloft__read_thread","kind":"other"}),
             json!({"toolCallId":"m3","title":"browser_open (agentloft MCP Server)","kind":"other"}),
+            json!({"toolCallId":"m4","name":"mcp_agentloft_spawn_thread","title":"Run mcp_agentloft_spawn_thread","kind":"other"}),
         ]
         .into_iter()
         .enumerate()

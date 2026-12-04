@@ -2108,22 +2108,23 @@ fn agents_group(
         .map(|item| {
             let running = crate::store::agent_running(item, &live);
             let spawned = match &item.body {
-                ItemBody::ToolCall { tool, output, .. }
-                    if tool.ends_with("agentloft__spawn_thread") =>
-                {
-                    output
-                        .as_deref()
-                        .and_then(crate::store::spawned_thread_id)
-                        .and_then(|id| {
-                            store
-                                .read(cx)
-                                .workspace
-                                .threads
-                                .iter()
-                                .find(|t| t.id == id)
-                                .map(loft_protocol::Thread::without_commands)
-                        })
-                }
+                ItemBody::ToolCall {
+                    tool,
+                    title,
+                    output,
+                    ..
+                } if crate::store::is_spawn_thread(tool, title) => output
+                    .as_deref()
+                    .and_then(crate::store::spawned_thread_id)
+                    .and_then(|id| {
+                        store
+                            .read(cx)
+                            .workspace
+                            .threads
+                            .iter()
+                            .find(|t| t.id == id)
+                            .map(loft_protocol::Thread::without_commands)
+                    }),
                 _ => None,
             };
             let harness = spawned
@@ -2144,7 +2145,8 @@ fn agents_group(
     let failed = looks.iter().filter(|l| !l.1 && l.2).count();
     let done = looks.len() - running - failed;
     let all_threads = items.iter().all(|i| {
-        matches!(&i.body, ItemBody::ToolCall { tool, .. } if tool.ends_with("agentloft__spawn_thread"))
+        matches!(&i.body, ItemBody::ToolCall { tool, title, .. }
+            if crate::store::is_spawn_thread(tool, title))
     });
     let noun = if all_threads { "threads" } else { "agents" };
     let summary = [(running, "running"), (done, "done"), (failed, "failed")]
@@ -2283,7 +2285,7 @@ pub(crate) fn tool_line(
         return agent_card(store, model, item, title, p);
     }
     // An agent this one started in its own thread (orchestration).
-    if tool.ends_with("agentloft__spawn_thread") && !*is_error && item.status != ItemStatus::Failed
+    if crate::store::is_spawn_thread(tool, title) && !*is_error && item.status != ItemStatus::Failed
     {
         return spawned_card(store, model, item, input, output.as_deref(), p, cx);
     }
@@ -2353,7 +2355,7 @@ pub(crate) fn tool_line(
     // Orchestration tools name the threads they touch, not their ids.
     let mut label = tool_label(tool);
     let mut plain = false;
-    if let Some(op) = tool.strip_prefix("mcp__agentloft__") {
+    if let Some(op) = crate::store::agentloft_mcp_op(tool, title) {
         let title_of = |id: &str| {
             store
                 .read(cx)
@@ -2400,6 +2402,8 @@ pub(crate) fn tool_line(
             label = verb.to_owned();
             detail = what;
             plain = true;
+        } else if tool == "Other" || tool.starts_with("Mcp_agentloft_") {
+            label = format!("agentloft·{op}");
         }
     }
     let detail = single_line(&detail, 240);
@@ -3708,6 +3712,31 @@ mod tests {
         assert_eq!(
             (&plain[spans[2].0.clone()], spans[2].1),
             ("review", InlineStyle::Code)
+        );
+    }
+
+    #[test]
+    fn agentloft_mcp_op_matches_canonical_and_legacy_acp_names() {
+        use crate::store::{agentloft_mcp_op, is_spawn_thread};
+
+        assert!(is_spawn_thread(
+            "mcp__agentloft__spawn_thread",
+            "mcp__agentloft__spawn_thread"
+        ));
+        assert!(is_spawn_thread("Other", "@agentloft/spawn_thread"));
+        assert!(is_spawn_thread(
+            "Mcp_agentloft_spawn_thread",
+            "Run mcp_agentloft_spawn_thread"
+        ));
+        assert!(!is_spawn_thread("Shell", "@agentloft/spawn_thread"));
+        assert!(!is_spawn_thread("Other", "@other/spawn_thread"));
+        assert_eq!(
+            agentloft_mcp_op("Other", "@agentloft/wait_for_threads"),
+            Some("wait_for_threads")
+        );
+        assert_eq!(
+            agentloft_mcp_op("Mcp_agentloft_show_ui", "Run mcp_agentloft_show_ui"),
+            Some("show_ui")
         );
     }
 }
