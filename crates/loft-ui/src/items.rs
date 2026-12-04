@@ -1333,50 +1333,40 @@ fn render_work_step(
         let key = item.id.clone();
         let thread_h = thread.clone();
         let text = text.trim();
-        let summary = if thinking && text.is_empty() {
-            "Thinking…".to_string()
+        let (preview, truncated) = if thinking && text.is_empty() {
+            ("Thinking…".to_string(), false)
         } else {
-            reasoning_summary(text).unwrap_or_else(|| "Thought".into())
+            reasoning_preview(text).unwrap_or_else(|| ("Thought".into(), false))
         };
-        let expandable = !text.is_empty();
+        let shown = if open && truncated { text } else { &preview };
         body = body.child(
-            v_flex()
-                .gap_1()
+            h_flex()
+                .id(SharedString::from(format!("reason-{}", item.id)))
+                .gap_1p5()
+                .items_start()
+                .text_sm()
+                .text_color(if active {
+                    p.foreground
+                } else {
+                    p.muted_foreground
+                })
+                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                .when(truncated, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.text_color(p.foreground))
+                        .on_click(move |_, _, cx| {
+                            let key = key.clone();
+                            thread_h.update(cx, |t, cx| t.toggle(key, false, cx));
+                        })
+                })
                 .child(
-                    h_flex()
-                        .id(SharedString::from(format!("reason-{}", item.id)))
-                        .gap_1p5()
-                        .items_start()
-                        .text_sm()
-                        .text_color(if active {
-                            p.foreground
-                        } else {
-                            p.muted_foreground
-                        })
-                        .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                        .when(expandable, |d| {
-                            d.cursor_pointer()
-                                .hover(|d| d.text_color(p.foreground))
-                                .on_click(move |_, _, cx| {
-                                    let key = key.clone();
-                                    thread_h.update(cx, |t, cx| t.toggle(key, false, cx));
-                                })
-                        })
-                        .child(div().flex_1().min_w_0().child(summary))
-                        .when(expandable, |d| {
-                            d.child(div().pt(px(3.)).flex_none().child(chevron(open)))
-                        }),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(styled_reasoning(shown, active, p)),
                 )
-                .when(open && !text.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .pl_3()
-                            .border_l_1()
-                            .border_color(p.border)
-                            .text_sm()
-                            .text_color(p.muted_foreground)
-                            .child(text.to_string()),
-                    )
+                .when(truncated, |d| {
+                    d.child(div().pt(px(3.)).flex_none().child(chevron(open)))
                 }),
         );
     }
@@ -1842,36 +1832,138 @@ fn render_waiting(tasks: &[String], p: &Palette) -> AnyElement {
     .into_any_element()
 }
 
-/// A thought's first line as a clean label ("Checking the parser"): prefers a
-/// complete first sentence, otherwise breaks on a word boundary without leaving
-/// dangling backticks or mid-word cuts.
-fn reasoning_summary(text: &str) -> Option<String> {
-    const MAX_CHARS: usize = 110;
-    const MIN_SENTENCE_CHARS: usize = 24;
-    const MIN_WORD_BREAK_CHARS: usize = 30;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineStyle {
+    Code,
+    Bold,
+}
 
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let line = line
-        .strip_prefix("- ")
-        .or_else(|| line.strip_prefix("• "))
-        .unwrap_or(line);
-    let line = line.trim_matches(|c: char| matches!(c, '*' | '#' | '_' | '>') || c.is_whitespace());
-    if line.is_empty() {
+/// Strip light inline Markdown (`**bold**`, `` `code` ``, leading `# ` headers)
+/// from reasoning text and return non-overlapping highlight spans.
+fn parse_inline_reasoning(text: &str) -> (String, Vec<(std::ops::Range<usize>, InlineStyle)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut spans = Vec::new();
+    for (line_ix, raw_line) in text.split('\n').enumerate() {
+        if line_ix > 0 {
+            out.push('\n');
+        }
+        let trimmed = raw_line.trim_start();
+        let (line, is_heading) = {
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+                (&trimmed[hashes + 1..], true)
+            } else {
+                (raw_line, false)
+            }
+        };
+        let line_start = out.len();
+        let mut rest = line;
+        while !rest.is_empty() {
+            if let Some(after_open) = rest.strip_prefix('`')
+                && let Some(close) = after_open.find('`')
+                && close > 0
+            {
+                let start = out.len();
+                out.push_str(&after_open[..close]);
+                spans.push((start..out.len(), InlineStyle::Code));
+                rest = &after_open[close + 1..];
+                continue;
+            }
+            if let Some(after_open) = rest.strip_prefix("**")
+                && let Some(close) = after_open.find("**")
+                && close > 0
+            {
+                let start = out.len();
+                out.push_str(&after_open[..close]);
+                spans.push((start..out.len(), InlineStyle::Bold));
+                rest = &after_open[close + 2..];
+                continue;
+            }
+            let ch = rest.chars().next().expect("non-empty");
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+        if is_heading
+            && out.len() > line_start
+            && spans.last().is_none_or(|(r, _)| r.end <= line_start)
+        {
+            spans.push((line_start..out.len(), InlineStyle::Bold));
+        }
+    }
+    (out, spans)
+}
+
+fn styled_reasoning(text: &str, active: bool, p: &Palette) -> gpui_kit::StyledText {
+    let (plain, spans) = parse_inline_reasoning(text);
+    let highlights = spans.into_iter().map(|(range, kind)| {
+        let style = match kind {
+            InlineStyle::Code => gpui_kit::HighlightStyle {
+                color: Some(if active {
+                    p.foreground
+                } else {
+                    p.foreground.opacity(0.85)
+                }),
+                background_color: Some(p.foreground.opacity(0.08)),
+                ..Default::default()
+            },
+            InlineStyle::Bold => gpui_kit::HighlightStyle {
+                font_weight: Some(FontWeight::SEMIBOLD),
+                color: Some(p.foreground),
+                ..Default::default()
+            },
+        };
+        (range, style)
+    });
+    gpui_kit::StyledText::new(plain).with_highlights(highlights)
+}
+
+/// Show short thoughts in full (no ellipsis, no chevron); fold genuinely long
+/// or multi-paragraph thoughts to a clean preview (`truncated = true`).
+fn reasoning_preview(text: &str) -> Option<(String, bool)> {
+    const INLINE_MAX_CHARS: usize = 320;
+    const INLINE_MULTI_PARA_MAX_CHARS: usize = 220;
+    const INLINE_MAX_LINES: usize = 3;
+    const PREVIEW_MAX_CHARS: usize = 240;
+
+    let text = text.trim();
+    if text.is_empty() {
         return None;
     }
-    if line.chars().count() <= MAX_CHARS {
-        return Some(line.to_string());
+    let non_empty_lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+    let total_chars = text.chars().count();
+    let multi_para = text.contains("\n\n");
+    let max_inline = if multi_para {
+        INLINE_MULTI_PARA_MAX_CHARS
+    } else {
+        INLINE_MAX_CHARS
+    };
+    if non_empty_lines <= INLINE_MAX_LINES && total_chars <= max_inline {
+        return Some((text.to_string(), false));
     }
 
-    // Take up to MAX_CHARS as a byte prefix.
-    let cap_byte = line
-        .char_indices()
-        .nth(MAX_CHARS)
-        .map(|(idx, _)| idx)
-        .unwrap_or(line.len());
-    let head = &line[..cap_byte];
+    let first_para = text.split("\n\n").next().unwrap_or(text).trim();
+    let first_lines = first_para.lines().filter(|l| !l.trim().is_empty()).count();
+    if first_lines <= 2 && first_para.chars().count() <= PREVIEW_MAX_CHARS {
+        return Some((first_para.to_string(), true));
+    }
+    let clipped = trim_reasoning_line(first_para, PREVIEW_MAX_CHARS);
+    Some((clipped, true))
+}
 
-    // Prefer ending cleanly at the first sentence if one completes inside the cap.
+fn trim_reasoning_line(text: &str, max_chars: usize) -> String {
+    const MIN_SENTENCE_CHARS: usize = 32;
+    const MIN_WORD_BREAK_CHARS: usize = 30;
+
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let cap_byte = text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let head = &text[..cap_byte];
+
     let mut sentence_end = None;
     let mut chars_seen = 0usize;
     let mut iter = head.char_indices().peekable();
@@ -1882,20 +1974,17 @@ fn reasoning_summary(text: &str) -> Option<String> {
             && iter.peek().is_none_or(|&(_, next)| next.is_whitespace())
         {
             sentence_end = Some(idx + ch.len_utf8());
-            break;
         }
     }
     if let Some(end) = sentence_end {
-        return Some(head[..end].trim_end().to_string());
+        return head[..end].trim_end().to_string();
     }
 
-    // Otherwise cut on a word boundary so words aren't sliced in half.
     let mut cut = match head.rfind(char::is_whitespace) {
         Some(ws) if head[..ws].chars().count() >= MIN_WORD_BREAK_CHARS => ws,
         _ => cap_byte,
     };
     let mut trimmed = head[..cut].trim_end();
-    // Don't leave an unclosed inline-code backtick at the cut edge.
     if trimmed.matches('`').count() % 2 == 1
         && let Some(bt) = trimmed.rfind('`')
         && trimmed[..bt].chars().count() >= MIN_WORD_BREAK_CHARS
@@ -1903,10 +1992,32 @@ fn reasoning_summary(text: &str) -> Option<String> {
         cut = bt;
         trimmed = head[..cut].trim_end();
     }
+    if trimmed.matches("**").count() % 2 == 1
+        && let Some(bold) = trimmed.rfind("**")
+        && trimmed[..bold].chars().count() >= MIN_WORD_BREAK_CHARS
+    {
+        cut = bold;
+        trimmed = head[..cut].trim_end();
+    }
     let trimmed = trimmed.trim_end_matches(|c: char| {
         matches!(c, ',' | ';' | ':' | '-' | '(' | '[' | '`') || c.is_whitespace()
     });
-    Some(format!("{trimmed}…"))
+    format!("{trimmed}…")
+}
+
+/// A thought's first line as a clean label ("Checking the parser"), used for
+/// standalone collapsed reasoning rows (e.g. in the subagent panel).
+fn reasoning_summary(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("• "))
+        .unwrap_or(line);
+    let line = line.trim_matches(|c: char| matches!(c, '*' | '#' | '_' | '>') || c.is_whitespace());
+    if line.is_empty() {
+        return None;
+    }
+    Some(trim_reasoning_line(line, 110))
 }
 
 // -- tool activity -----------------------------------------------------------
@@ -3565,5 +3676,38 @@ mod tests {
         assert!(out.ends_with('…'));
         assert_eq!(out.matches('`').count() % 2, 0);
         assert!(!out.contains("exposing `i"));
+    }
+
+    #[test]
+    fn reasoning_preview_shows_short_thoughts_in_full_and_folds_long_ones() {
+        let short = "Session update fixture payload reveals available commands schema, specifically exposing `init`, `review`, and `compact`.";
+        assert_eq!(reasoning_preview(short), Some((short.into(), false)));
+
+        let long = format!(
+            "First paragraph explains the overall approach.\n\n{}",
+            "More detailed chain of thought. ".repeat(15)
+        );
+        let (preview, truncated) = reasoning_preview(&long).unwrap();
+        assert!(truncated);
+        assert_eq!(preview, "First paragraph explains the overall approach.");
+    }
+
+    #[test]
+    fn inline_reasoning_formats_code_and_bold() {
+        let (plain, spans) = parse_inline_reasoning("**Commands**: exposing `init` and `review`.");
+        assert_eq!(plain, "Commands: exposing init and review.");
+        assert_eq!(spans.len(), 3);
+        assert_eq!(
+            (&plain[spans[0].0.clone()], spans[0].1),
+            ("Commands", InlineStyle::Bold)
+        );
+        assert_eq!(
+            (&plain[spans[1].0.clone()], spans[1].1),
+            ("init", InlineStyle::Code)
+        );
+        assert_eq!(
+            (&plain[spans[2].0.clone()], spans[2].1),
+            ("review", InlineStyle::Code)
+        );
     }
 }
