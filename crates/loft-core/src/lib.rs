@@ -626,14 +626,34 @@ impl Core {
     /// The harness's CLI: the configured path, or its name on the login
     /// shell's PATH. `Err` names the binary that wasn't found.
     fn harness_bin(&self, harness: &HarnessId) -> Result<PathBuf, String> {
-        let bin = match harness.as_str() {
-            HarnessId::ANTIGRAVITY => "agy",
-            HarnessId::KIRO => "kiro-cli",
-            other => other,
+        let cfg = self.config();
+        let custom_cmd = cfg
+            .harness
+            .acp
+            .iter()
+            .find(|a| a.id == harness.as_str())
+            .map(|a| a.command.clone())
+            .filter(|c| !c.trim().is_empty());
+        let bin = match custom_cmd.as_deref() {
+            Some(cmd) => cmd,
+            None => match harness.as_str() {
+                HarnessId::ANTIGRAVITY => "agy",
+                HarnessId::KIRO => "kiro-cli",
+                other => other,
+            },
         };
-        let hcfg = harness_config(&self.config(), harness);
+        let hcfg = harness_config(&cfg, harness);
         let path = if hcfg.path != "auto" {
-            Some(PathBuf::from(&hcfg.path)).filter(|p| p.exists())
+            let candidate = PathBuf::from(&hcfg.path);
+            if candidate.exists() {
+                Some(candidate)
+            } else {
+                let env = &self.opts.env;
+                loft_config::which(
+                    &hcfg.path,
+                    env.get("PATH").map(String::as_str).unwrap_or(""),
+                )
+            }
         } else {
             let env = &self.opts.env;
             loft_config::which(bin, env.get("PATH").map(String::as_str).unwrap_or(""))
@@ -646,7 +666,8 @@ impl Core {
     /// installed from.
     async fn probe_harness(&self, harness: &HarnessId) -> CoreResult<Response> {
         let path = self.harness_bin(harness);
-        let env = self.opts.env.clone();
+        let hcfg = harness_config(&self.config(), harness);
+        let env = agent_env(&self.opts.env, &hcfg);
         let fetch = self.opts.fetch.clone();
         let latest = self.latest_releases.clone();
         let id = harness.as_str().to_owned();
@@ -660,6 +681,7 @@ impl Core {
                         version: None,
                         error: Some(format!("`{bin}` was not found on your login shell's PATH")),
                         update: None,
+                        auth: None,
                     };
                 }
             };
@@ -696,17 +718,45 @@ impl Core {
                         }
                     })
                 });
+            let auth = probe_harness_auth(&id, &path, &env);
             loft_protocol::HarnessStatus {
                 installed: true,
                 path: Some(path.to_string_lossy().into_owned()),
                 version,
                 error,
                 update,
+                auth,
             }
         })
         .await
         .map_err(internal)?;
         Ok(Response::HarnessStatus { status })
+    }
+
+    /// Check GitHub Releases for a newer Agentloft desktop/daemon release.
+    async fn check_app_update(&self) -> CoreResult<loft_protocol::AppUpdateInfo> {
+        let current = env!("CARGO_PKG_VERSION").to_owned();
+        let Some(fetch) = self.opts.fetch.clone() else {
+            return Ok(loft_protocol::AppUpdateInfo {
+                current,
+                latest: None,
+                url: None,
+                update_available: false,
+            });
+        };
+        let info = tokio::task::spawn_blocking(move || {
+            let url = "https://api.github.com/repos/agentloft/agentloft/releases/latest";
+            let body = fetch(url).map_err(|e| {
+                ErrorBody::new(
+                    ErrorCode::Internal,
+                    format!("Couldn't check for updates: {e}"),
+                )
+            })?;
+            parse_app_update(&current, &body)
+        })
+        .await
+        .map_err(internal)??;
+        Ok(info)
     }
 
     /// Install the harness CLI's latest release with the package manager it
@@ -2279,6 +2329,25 @@ impl Core {
                 .map_err(internal)??;
                 Ok(Response::WorkspaceContext { context })
             }
+            Request::GitApplyPatch {
+                thread_id,
+                patch,
+                cached,
+                reverse,
+            } => {
+                self.git_apply_patch(&thread_id, &patch, cached, reverse)
+                    .await?;
+                Ok(Response::Ok)
+            }
+            Request::ListVerifyChecks { project_id } => Ok(Response::VerifyChecks {
+                checks: self.project_verify_checks(&project_id)?,
+            }),
+            Request::RunVerify { thread_id, check } => Ok(Response::VerifyResults {
+                results: self.run_verify(&thread_id, check.as_deref()).await?,
+            }),
+            Request::CheckAppUpdate => Ok(Response::AppUpdate {
+                update: self.check_app_update().await?,
+            }),
         }
     }
 
@@ -2844,7 +2913,252 @@ pub(crate) fn harness_config(
         HarnessId::GEMINI => config.harness.gemini.clone(),
         HarnessId::ANTIGRAVITY => config.harness.antigravity.clone(),
         HarnessId::KIRO => config.harness.kiro.clone(),
-        _ => loft_config::HarnessConfig::default(),
+        other => {
+            if let Some(custom) = config.harness.acp.iter().find(|a| a.id == other) {
+                loft_config::HarnessConfig {
+                    path: if custom.command.trim().is_empty() {
+                        "auto".into()
+                    } else {
+                        custom.command.clone()
+                    },
+                    env: custom.env.clone(),
+                    ..loft_config::HarnessConfig::default()
+                }
+            } else {
+                loft_config::HarnessConfig::default()
+            }
+        }
+    }
+}
+
+fn parse_app_update(current: &str, body: &str) -> CoreResult<loft_protocol::AppUpdateInfo> {
+    let json = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|_| ErrorBody::new(ErrorCode::Internal, "Couldn't read release metadata."))?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let latest = tag.map(|t| t.trim_start_matches('v').to_owned());
+    let update_available = latest
+        .as_deref()
+        .is_some_and(|l| agent_updates::is_newer(l, current));
+    Ok(loft_protocol::AppUpdateInfo {
+        current: current.to_owned(),
+        latest,
+        url,
+        update_available,
+    })
+}
+
+/// Run a fast, non-interactive CLI status command with a short timeout.
+fn quick_cli_output(
+    binary: &std::path::Path,
+    args: &[&str],
+    env: &std::collections::HashMap<String, String>,
+) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(args)
+        .env_clear()
+        .envs(env.iter())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Best-effort, fast local authentication check for an installed agent CLI.
+fn probe_harness_auth(
+    id: &str,
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+) -> Option<loft_protocol::HarnessAuth> {
+    let home = env
+        .get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir);
+    let has_env = |key: &str| env.get(key).is_some_and(|v| !v.trim().is_empty());
+
+    match id {
+        HarnessId::CLAUDE => {
+            if has_env("ANTHROPIC_API_KEY") || has_env("CLAUDE_CODE_OAUTH_TOKEN") {
+                return Some(loft_protocol::HarnessAuth {
+                    signed_in: true,
+                    account: Some("API key / token".into()),
+                    login_command: Some("claude auth login".into()),
+                    hint: None,
+                });
+            }
+            if let Some(out) = quick_cli_output(binary, &["auth", "status"], env)
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                    let logged_in = v.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let account = v
+                        .get("email")
+                        .and_then(|s| s.as_str())
+                        .or_else(|| v.get("authMethod").and_then(|s| s.as_str()))
+                        .map(str::to_owned);
+                    return Some(loft_protocol::HarnessAuth {
+                        signed_in: logged_in,
+                        account,
+                        login_command: Some("claude auth login".into()),
+                        hint: (!logged_in).then(|| "Run `claude auth login` to sign in.".into()),
+                    });
+                }
+            }
+            let claude_json = home.as_ref().map(|h| h.join(".claude.json"));
+            let email = claude_json
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| {
+                    v.pointer("/oauthAccount/emailAddress")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned)
+                });
+            let creds = home
+                .as_ref()
+                .is_some_and(|h| h.join(".claude").join(".credentials.json").is_file());
+            let signed_in = email.is_some() || creds;
+            Some(loft_protocol::HarnessAuth {
+                signed_in,
+                account: email,
+                login_command: Some("claude auth login".into()),
+                hint: (!signed_in).then(|| "Run `claude auth login` to sign in.".into()),
+            })
+        }
+        HarnessId::CODEX => {
+            if has_env("OPENAI_API_KEY") {
+                return Some(loft_protocol::HarnessAuth {
+                    signed_in: true,
+                    account: Some("OPENAI_API_KEY".into()),
+                    login_command: Some("codex login".into()),
+                    hint: None,
+                });
+            }
+            let codex_home = env
+                .get("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+            let auth_file = codex_home.map(|d| d.join("auth.json"));
+            let signed_in = auth_file
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .is_some_and(|v| {
+                    v.get("OPENAI_API_KEY")
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                        || v.get("tokens").is_some_and(|t| !t.is_null())
+                });
+            Some(loft_protocol::HarnessAuth {
+                signed_in,
+                account: signed_in.then(|| "ChatGPT / Codex account".into()),
+                login_command: Some("codex login".into()),
+                hint: (!signed_in).then(|| "Run `codex login` to sign in.".into()),
+            })
+        }
+        HarnessId::KIRO => {
+            if let Some(out) = quick_cli_output(binary, &["whoami"], env) {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                let signed_in = out.status.success() && !text.is_empty();
+                let account = signed_in
+                    .then(|| text.lines().next().map(|l| l.trim().to_owned()))
+                    .flatten();
+                return Some(loft_protocol::HarnessAuth {
+                    signed_in,
+                    account,
+                    login_command: Some("kiro-cli login".into()),
+                    hint: (!signed_in).then(|| "Run `kiro-cli login` to sign in.".into()),
+                });
+            }
+            Some(loft_protocol::HarnessAuth {
+                signed_in: false,
+                account: None,
+                login_command: Some("kiro-cli login".into()),
+                hint: Some("Run `kiro-cli login` to sign in.".into()),
+            })
+        }
+        HarnessId::ANTIGRAVITY => {
+            let has_creds = home.as_ref().is_some_and(|h| {
+                h.join(".gemini/antigravity-cli").is_dir()
+                    || h.join(".gemini/oauth_creds.json").is_file()
+                    || h.join(".config/antigravity").is_dir()
+            });
+            Some(loft_protocol::HarnessAuth {
+                signed_in: has_creds,
+                account: has_creds.then(|| "Google Antigravity".into()),
+                login_command: Some("agy acp --login".into()),
+                hint: (!has_creds).then(|| "Run `agy acp --login` to sign in.".into()),
+            })
+        }
+        HarnessId::GEMINI => {
+            if has_env("GEMINI_API_KEY") || has_env("GOOGLE_API_KEY") {
+                return Some(loft_protocol::HarnessAuth {
+                    signed_in: true,
+                    account: Some("API key".into()),
+                    login_command: Some("gemini".into()),
+                    hint: None,
+                });
+            }
+            let signed_in = home.as_ref().is_some_and(|h| {
+                h.join(".gemini/oauth_creds.json").is_file()
+                    || h.join(".gemini/google_accounts.json").is_file()
+            });
+            Some(loft_protocol::HarnessAuth {
+                signed_in,
+                account: signed_in.then(|| "Google account".into()),
+                login_command: Some("gemini".into()),
+                hint: (!signed_in).then(|| "Run `gemini` to sign in.".into()),
+            })
+        }
+        HarnessId::OPENCODE => {
+            let has_key = has_env("OPENAI_API_KEY")
+                || has_env("ANTHROPIC_API_KEY")
+                || has_env("OPENROUTER_API_KEY")
+                || has_env("GEMINI_API_KEY");
+            let auth_file = home
+                .as_ref()
+                .is_some_and(|h| h.join(".local/share/opencode/auth.json").is_file());
+            let signed_in = has_key || auth_file;
+            Some(loft_protocol::HarnessAuth {
+                signed_in,
+                account: signed_in.then(|| {
+                    if auth_file {
+                        "OpenCode auth".into()
+                    } else {
+                        "Provider API key".into()
+                    }
+                }),
+                login_command: Some("opencode auth login".into()),
+                hint: (!signed_in)
+                    .then(|| "Run `opencode auth login` to configure providers.".into()),
+            })
+        }
+        _ => None,
     }
 }
 

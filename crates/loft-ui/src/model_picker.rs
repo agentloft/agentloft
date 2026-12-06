@@ -49,7 +49,7 @@ struct Snapshot {
     current_mode: Option<PermissionMode>,
     models: Vec<ModelInfo>,
     models_loading: bool,
-    agents: Vec<(&'static str, &'static str)>,
+    agents: Vec<(String, String)>,
 }
 
 impl ModelPicker {
@@ -159,7 +159,7 @@ impl ModelPicker {
             current_mode,
             models,
             models_loading,
-            agents: store.available_harnesses(),
+            agents: store.available_harnesses_all(),
         }
     }
 
@@ -272,7 +272,7 @@ impl ModelPicker {
         }
     }
 
-    fn pick_agent(&mut self, harness: &'static str, snap: &Snapshot, cx: &mut Context<Self>) {
+    fn pick_agent(&mut self, harness: &str, snap: &Snapshot, cx: &mut Context<Self>) {
         if snap.running || snap.harness.as_str() == harness {
             return;
         }
@@ -287,11 +287,13 @@ impl ModelPicker {
 
     fn render_agents(&self, snap: &Snapshot, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut row = h_flex().gap(px(2.)).p(px(2.)).rounded(px(9.)).bg(p.muted);
-        for &(id, name) in &snap.agents {
-            let active = snap.harness.as_str() == id;
+        for (id, name) in &snap.agents {
+            let active = snap.harness.as_str() == id.as_str();
             let locked = snap.running && !active;
             let waiting_bg = snap.waiting_bg;
             let handoff_tip = !active && !locked && snap.started;
+            let tip_name = name.clone();
+            let click_id = id.clone();
             row = row.child(
                 h_flex()
                     .id(SharedString::from(format!("picker-agent-{id}")))
@@ -315,7 +317,7 @@ impl ModelPicker {
                     .when(handoff_tip, |d| {
                         d.tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(format!(
-                                "Switch to {name} (hands off conversation context)"
+                                "Switch to {tip_name} (hands off conversation context)"
                             ))
                             .build(window, cx)
                         })
@@ -333,11 +335,11 @@ impl ModelPicker {
                             })
                     })
                     .child(crate::brand::agent_logo(id, px(13.), p))
-                    .child(name)
+                    .child(name.clone())
                     .when(!locked, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {
                             let snap = this.snapshot(cx);
-                            this.pick_agent(id, &snap, cx);
+                            this.pick_agent(&click_id, &snap, cx);
                             cx.notify();
                         }))
                     }),

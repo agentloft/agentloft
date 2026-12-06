@@ -53,6 +53,18 @@ impl PendingImage {
         Self::new(name.to_owned(), ImageFormat::Png, data)
     }
 
+    /// Build a `PendingImage` from a MIME type or file name (e.g. browser file upload).
+    pub fn from_mime(name: String, mime: &str, data: Vec<u8>) -> Option<Self> {
+        let format = match mime.to_ascii_lowercase().as_str() {
+            "image/png" => ImageFormat::Png,
+            "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+            "image/gif" => ImageFormat::Gif,
+            "image/webp" => ImageFormat::Webp,
+            _ => format_for_path(Path::new(&name))?,
+        };
+        Self::new(name, format, data)
+    }
+
     pub fn to_attachment(&self) -> Attachment {
         Attachment {
             name: self.name.clone(),
@@ -183,6 +195,74 @@ pub fn strip(
         );
     }
     Some(row.into_any_element())
+}
+
+/// Browser / phone PWA image picker via `<input type="file" accept="image/*" multiple>`.
+#[cfg(target_arch = "wasm32")]
+pub async fn pick_images_web() -> Vec<PendingImage> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen::closure::Closure;
+
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return Vec::new();
+    };
+    let Ok(el) = doc.create_element("input") else {
+        return Vec::new();
+    };
+    let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else {
+        return Vec::new();
+    };
+    input.set_type("file");
+    input.set_accept("image/png,image/jpeg,image/gif,image/webp,image/*");
+    input.set_multiple(true);
+
+    let (tx, rx) = futures::channel::oneshot::channel::<Option<web_sys::FileList>>();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+
+    let tx_change = tx.clone();
+    let input_change = input.clone();
+    let on_change = Closure::once(move |_ev: web_sys::Event| {
+        if let Some(tx) = tx_change.borrow_mut().take() {
+            let _ = tx.send(input_change.files());
+        }
+    });
+    let tx_cancel = tx;
+    let on_cancel = Closure::once(move |_ev: web_sys::Event| {
+        if let Some(tx) = tx_cancel.borrow_mut().take() {
+            let _ = tx.send(None);
+        }
+    });
+
+    let _ = input.add_event_listener_with_callback("change", on_change.as_ref().unchecked_ref());
+    let _ = input.add_event_listener_with_callback("cancel", on_cancel.as_ref().unchecked_ref());
+    input.click();
+
+    let files = rx.await.ok().flatten();
+    let _ = input.remove_event_listener_with_callback("change", on_change.as_ref().unchecked_ref());
+    let _ = input.remove_event_listener_with_callback("cancel", on_cancel.as_ref().unchecked_ref());
+    drop(on_change);
+    drop(on_cancel);
+
+    let Some(files) = files else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let len = files.length().min(MAX_IMAGES as u32);
+    for i in 0..len {
+        let Some(file) = files.get(i) else {
+            continue;
+        };
+        let Ok(buf) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await else {
+            continue;
+        };
+        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+        if let Some(img) = PendingImage::from_mime(file.name(), &file.type_(), bytes) {
+            out.push(img);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

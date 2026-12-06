@@ -418,6 +418,8 @@ pub enum StoreEvent {
     Unsent { thread_id: ThreadId },
     /// Slash commands for an agent or thread arrived (refresh open `/` menu).
     CommandsUpdated,
+    /// Open a terminal and run a command (e.g. 1-click agent CLI login).
+    RunCommand(String),
 }
 
 impl gpui_kit::EventEmitter<StoreEvent> for AppStore {}
@@ -540,6 +542,11 @@ pub struct AppStore {
     branches_loading: std::collections::HashSet<ProjectId>,
     /// Agents switched off in Settings (hidden from pickers).
     pub disabled_agents: std::collections::HashSet<String>,
+    /// User-defined `[[harness.acp]]` agents from `config.toml`.
+    pub custom_acp: Vec<loft_config::CustomAcpConfig>,
+    /// Cached Prompt Library templates per project (for inline `/` completion).
+    pub prompts: HashMap<Option<ProjectId>, Vec<loft_protocol::PromptTemplate>>,
+    prompts_loading: std::collections::HashSet<Option<ProjectId>>,
     /// `[browser]` in the settings (search engine, home page), kept
     /// current as the settings change.
     pub browser: loft_config::BrowserConfig,
@@ -645,6 +652,9 @@ impl AppStore {
             branches: HashMap::new(),
             branches_loading: Default::default(),
             disabled_agents: Default::default(),
+            custom_acp: Vec::new(),
+            prompts: HashMap::new(),
+            prompts_loading: Default::default(),
             browser: Default::default(),
             threads_config: Default::default(),
             worktrees_config: Default::default(),
@@ -964,6 +974,7 @@ impl AppStore {
         }
         self.disabled_agents.clear();
         self.hidden_models.clear();
+        self.custom_acp = config.harness.acp.clone();
         for (id, h) in [
             (HarnessId::CLAUDE, &config.harness.claude),
             (HarnessId::CODEX, &config.harness.codex),
@@ -1007,9 +1018,37 @@ impl AppStore {
         out
     }
 
+    /// All available built-in agents plus any installed custom `[[harness.acp]]` agents.
+    pub fn available_harnesses_all(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .available_harnesses()
+            .into_iter()
+            .map(|(id, name)| (id.to_owned(), name.to_owned()))
+            .collect();
+        for custom in &self.custom_acp {
+            let id = custom.id.trim();
+            if id.is_empty() || out.iter().any(|(existing, _)| existing == id) {
+                continue;
+            }
+            if self
+                .harness_status
+                .get(&HarnessId(id.to_owned()))
+                .is_some_and(|s| s.installed)
+            {
+                let name = if custom.name.trim().is_empty() {
+                    id.to_owned()
+                } else {
+                    custom.name.trim().to_owned()
+                };
+                out.push((id.to_owned(), name));
+            }
+        }
+        out
+    }
+
     /// Refresh which agent CLIs are installed (also after settings change).
     pub fn probe_harnesses(&mut self, cx: &mut Context<Self>) {
-        for harness in [
+        let mut all: Vec<HarnessId> = [
             HarnessId::CLAUDE,
             HarnessId::CODEX,
             HarnessId::OPENCODE,
@@ -1017,8 +1056,16 @@ impl AppStore {
             HarnessId::ANTIGRAVITY,
             HarnessId::KIRO,
         ]
+        .into_iter()
         .map(|h| HarnessId(h.into()))
-        {
+        .collect();
+        for custom in &self.custom_acp {
+            let id = custom.id.trim();
+            if !id.is_empty() && !all.iter().any(|h| h.as_str() == id) {
+                all.push(HarnessId(id.to_owned()));
+            }
+        }
+        for harness in all {
             let body = Request::ProbeHarness {
                 harness: harness.clone(),
             };
@@ -1030,6 +1077,46 @@ impl AppStore {
                 }
             });
         }
+    }
+
+    /// Ensure saved prompts for `project_id` are cached for inline `/` completion.
+    pub fn ensure_prompts(&mut self, project_id: Option<ProjectId>, cx: &mut Context<Self>) {
+        if self.prompts.contains_key(&project_id)
+            || !self.prompts_loading.insert(project_id.clone())
+        {
+            return;
+        }
+        let key = project_id.clone();
+        self.request_result(
+            Request::ListPrompts { project_id },
+            cx,
+            move |store, res, cx| {
+                store.prompts_loading.remove(&key);
+                if let Ok(Response::Prompts { prompts }) = res {
+                    store.prompts.insert(key, prompts);
+                    cx.emit(StoreEvent::CommandsUpdated);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Update the cached prompts after Prompt Library loads, saves, or deletes.
+    pub fn set_prompts(
+        &mut self,
+        project_id: Option<ProjectId>,
+        prompts: Vec<loft_protocol::PromptTemplate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompts.insert(project_id, prompts);
+        cx.emit(StoreEvent::CommandsUpdated);
+        cx.notify();
+    }
+
+    /// Ask the active workspace window to run a shell command in a terminal
+    /// (used by 1-click agent login in Settings ▸ Agents).
+    pub fn run_login_command(&mut self, command: String, cx: &mut Context<Self>) {
+        cx.emit(StoreEvent::RunCommand(command));
     }
 
     /// The newer release of `harness`'s CLI, if one is out and the user

@@ -130,7 +130,10 @@ impl PromptLibraryView {
             this.loading = false;
             match res {
                 Ok(Response::Prompts { prompts }) => {
-                    this.prompts = prompts;
+                    let project_id = this.project_id.clone();
+                    this.prompts = prompts.clone();
+                    this.store
+                        .update(cx, |s, cx| s.set_prompts(project_id, prompts, cx));
                 }
                 Ok(other) => this.error = Some(format!("unexpected response: {other:?}")),
                 Err(err) => this.error = Some(err.message),
@@ -222,8 +225,11 @@ impl PromptLibraryView {
         cx.notify();
         request_in(&self.store, req, cx, |this, res, cx| match res {
             Ok(Response::Prompts { prompts }) => {
-                this.prompts = prompts;
+                let project_id = this.project_id.clone();
+                this.prompts = prompts.clone();
                 this.editor = None;
+                this.store
+                    .update(cx, |s, cx| s.set_prompts(project_id, prompts, cx));
                 cx.notify();
             }
             Ok(other) => {
@@ -251,7 +257,10 @@ impl PromptLibraryView {
         };
         request_in(&self.store, req, cx, |this, res, cx| {
             if let Ok(Response::Prompts { prompts }) = res {
-                this.prompts = prompts;
+                let project_id = this.project_id.clone();
+                this.prompts = prompts.clone();
+                this.store
+                    .update(cx, |s, cx| s.set_prompts(project_id, prompts, cx));
                 cx.notify();
             }
         });

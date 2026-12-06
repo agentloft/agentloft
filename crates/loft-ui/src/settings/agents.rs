@@ -351,6 +351,94 @@ impl SettingsView {
             );
         }
 
+        let custom_acp = self.config.harness.acp.clone();
+        if !custom_acp.is_empty() || !crate::host::IS_WEB {
+            list = list.child(
+                div()
+                    .mt_3()
+                    .pt_2()
+                    .px_3()
+                    .border_t_1()
+                    .border_color(p.border.opacity(0.6))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.faint_foreground)
+                    .child("Custom ACP"),
+            );
+            if custom_acp.is_empty() {
+                let config_path = self.store.read(cx).paths().config_file();
+                list = list.child(
+                    div()
+                        .id("custom-acp-hint")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .when(!crate::host::IS_WEB, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                .on_click(move |_, _, cx| cx.open_with_system(&config_path))
+                        })
+                        .child("Add [[harness.acp]] in config.toml"),
+                );
+            } else {
+                for custom in &custom_acp {
+                    let st = statuses.get(&HarnessId(custom.id.clone()));
+                    let ok = st.is_some_and(|s| s.installed);
+                    let display = if custom.name.trim().is_empty() {
+                        custom.id.clone()
+                    } else {
+                        custom.name.clone()
+                    };
+                    let sub = match st {
+                        None => "Checking…".to_owned(),
+                        Some(s) if s.installed => s
+                            .version
+                            .as_deref()
+                            .and_then(short_version)
+                            .map(|v| format!("v{v}"))
+                            .unwrap_or_else(|| custom.command.clone()),
+                        Some(_) => format!("`{}` not found", custom.command),
+                    };
+                    list = list.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.))
+                            .child(Icon::new(IconName::Bot).small())
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(display),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .text_xs()
+                                            .text_color(p.muted_foreground)
+                                            .child(div().size(px(6.)).rounded_full().bg(if ok {
+                                                p.success
+                                            } else {
+                                                p.warning
+                                            }))
+                                            .child(div().truncate().child(sub)),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+
         // The selected agent.
         let name = AGENTS.iter().find(|(a, _)| *a == id).map_or("", |(_, n)| n);
         let h = agent_config(&self.config, id);
@@ -707,6 +795,88 @@ impl SettingsView {
                 )
                 .child(div().text_xs().text_color(p.muted_foreground).child(hint))
         };
+        let auth_banner = status.as_ref().and_then(|s| s.auth.clone()).map(|auth| {
+            let signed_in = auth.signed_in;
+            let login_cmd = auth.login_command.clone();
+            let detail_text = if signed_in {
+                auth.account
+                    .map(|a| format!("Signed in · {a}"))
+                    .unwrap_or_else(|| "Signed in".into())
+            } else {
+                auth.hint
+                    .unwrap_or_else(|| "Sign in to use this agent.".into())
+            };
+            h_flex()
+                .mt_3()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(if signed_in {
+                    p.success.opacity(0.3)
+                } else {
+                    p.warning.opacity(0.4)
+                })
+                .bg(if signed_in {
+                    p.success.opacity(0.06)
+                } else {
+                    p.warning.opacity(0.08)
+                })
+                .child(
+                    div()
+                        .size(px(8.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(if signed_in { p.success } else { p.warning }),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.foreground)
+                                .child(if signed_in {
+                                    "Authenticated"
+                                } else {
+                                    "Not signed in"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.muted_foreground)
+                                .child(detail_text),
+                        ),
+                )
+                .when_some(login_cmd, |d, cmd| {
+                    let cmd_tip = cmd.clone();
+                    d.child(
+                        gpui_kit::component::button::Button::new("agent-sign-in")
+                            .small()
+                            .cursor_pointer()
+                            .when(!signed_in, |b| b.primary())
+                            .when(signed_in, |b| b.outline())
+                            .label(if signed_in {
+                                "Sign in again"
+                            } else {
+                                "Sign in"
+                            })
+                            .tooltip(format!("Runs `{cmd_tip}` in a terminal"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let cmd = cmd.clone();
+                                this.store.update(cx, |s, cx| s.run_login_command(cmd, cx));
+                            })),
+                    )
+                })
+                .into_any_element()
+        });
+
         let detail = v_flex()
             .flex_1()
             .min_w_0()
@@ -716,6 +886,7 @@ impl SettingsView {
             .border_color(p.border)
             .bg(p.muted.opacity(0.4))
             .child(header)
+            .children(auth_banner)
             .when(!enabled, |d| {
                 d.child(
                     div()

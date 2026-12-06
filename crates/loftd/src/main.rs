@@ -172,7 +172,7 @@ fn simulator(
 }
 
 async fn run(paths: Paths) -> Result<()> {
-    let harnesses: Vec<Arc<dyn Harness>> = vec![
+    let mut harnesses: Vec<Arc<dyn Harness>> = vec![
         Arc::new(loft_harness_claude::ClaudeHarness),
         Arc::new(loft_harness_codex::CodexHarness),
         Arc::new(loft_harness_acp::AcpHarness::opencode()),
@@ -181,6 +181,27 @@ async fn run(paths: Paths) -> Result<()> {
         Arc::new(loft_harness_acp::AcpHarness::kiro()),
         Arc::new(loft_harness::fake::FakeHarness),
     ];
+    if let Ok(cfg) = loft_config::Config::load(&paths) {
+        for custom in cfg.harness.acp {
+            let id = custom.id.trim().to_owned();
+            let cmd = custom.command.trim().to_owned();
+            if id.is_empty() || cmd.is_empty() || harnesses.iter().any(|h| h.id().as_str() == id) {
+                continue;
+            }
+            let name = if custom.name.trim().is_empty() {
+                id.clone()
+            } else {
+                custom.name.trim().to_owned()
+            };
+            tracing::info!(%id, %name, %cmd, "registering custom ACP harness");
+            harnesses.push(Arc::new(loft_harness_acp::AcpHarness::new(
+                id,
+                name,
+                cmd,
+                custom.args,
+            )));
+        }
+    }
     let mcp_bridge = std::env::current_exe()
         .ok()
         .map(|exe| loft_core::McpBridge {

@@ -480,7 +480,7 @@ fn build(
                 .keywords(["action".to_owned(), action.command.clone()]);
             items.push(e);
         }
-        for (h, name) in store.available_harnesses() {
+        for (h, name) in store.available_harnesses_all() {
             let id = t.id.clone();
             items.push(entry(
                 format!("Fork with {name}"),
@@ -488,8 +488,9 @@ fn build(
                 None,
                 move |v, _, cx| {
                     let id = id.clone();
+                    let h = h.clone();
                     v.store
-                        .update(cx, |s, cx| s.fork_thread(id, HarnessId(h.into()), None, cx));
+                        .update(cx, |s, cx| s.fork_thread(id, HarnessId(h), None, cx));
                 },
             ));
         }
@@ -620,6 +621,12 @@ fn build(
             IconName::BookmarkPlus,
             None,
             |v, window, cx| v.open_prompt_library(true, window, cx),
+        ),
+        entry(
+            "Run verification checks (/verify)",
+            IconName::Play,
+            None,
+            |v, window, cx| v.run_verify(window, cx),
         ),
         entry(
             "New thread",

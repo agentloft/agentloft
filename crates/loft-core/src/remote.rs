@@ -370,6 +370,9 @@ impl Core {
             | Request::PullRequestDetails { .. }
             | Request::ListIssues { .. }
             | Request::GitFileAction { .. }
+            | Request::GitApplyPatch { .. }
+            | Request::ListVerifyChecks { .. }
+            | Request::CheckAppUpdate
             | Request::ListPorts { .. }
             | Request::ListPrompts { .. }
             | Request::SavePrompt { .. }
@@ -474,7 +477,8 @@ impl Core {
             | Request::TerminalInput { .. }
             | Request::TerminalResize { .. }
             | Request::TerminalClose { .. }
-            | Request::ListTerminals { .. } => {
+            | Request::ListTerminals { .. }
+            | Request::RunVerify { .. } => {
                 if policy.allow_terminal {
                     Ok(())
                 } else {
@@ -661,7 +665,19 @@ pub fn redact_settings(mut value: serde_json::Value) -> serde_json::Value {
     if let Some(current) = value.get_mut("current").and_then(|c| c.as_object_mut()) {
         current.remove("web");
         if let Some(agents) = current.get_mut("harness").and_then(|h| h.as_object_mut()) {
-            for agent in agents.values_mut() {
+            for (key, agent) in agents.iter_mut() {
+                if key == "acp"
+                    && let Some(list) = agent.as_array_mut()
+                {
+                    for custom in list.iter_mut() {
+                        if let Some(env) = custom.get_mut("env").and_then(|e| e.as_object_mut()) {
+                            for v in env.values_mut() {
+                                *v = serde_json::Value::String("•••".into());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Some(env) = agent.get_mut("env").and_then(|e| e.as_object_mut()) {
                     for v in env.values_mut() {
                         *v = serde_json::Value::String("•••".into());

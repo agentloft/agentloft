@@ -5,6 +5,7 @@ use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     DiffFileStat, DiffResult, DiffScope, DirEntry, ErrorBody, ErrorCode, FileContent, FsRoot,
     GitFileActionKind, ItemBody, ItemStatus, ProjectId, ReadDetail, ThreadId, Turn, TurnStatus,
+    VerifyCheckResult, VerifyCheckSpec,
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -259,6 +260,107 @@ impl Core {
             .collect())
     }
 
+    /// A project's verification checks (`[[verify]]` in `.agentloft/config.toml`).
+    pub(crate) fn project_verify_checks(&self, id: &ProjectId) -> CoreResult<Vec<VerifyCheckSpec>> {
+        let project = self
+            .with_store(|s| s.project(id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+        let config = loft_config::ProjectConfig::load(Path::new(&project.root_path));
+        Ok(config
+            .verify
+            .into_iter()
+            .map(|v| VerifyCheckSpec {
+                name: v.name,
+                command: v.command,
+            })
+            .collect())
+    }
+
+    /// Run one or all `[[verify]]` checks in a thread's working directory.
+    pub(crate) async fn run_verify(
+        &self,
+        thread_id: &ThreadId,
+        check: Option<&str>,
+    ) -> CoreResult<Vec<VerifyCheckResult>> {
+        let thread = self
+            .with_store(|s| s.thread(thread_id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
+        let cwd = self.root_dir(&FsRoot::Thread(thread_id.clone()))?;
+        let project = self
+            .with_store(|s| s.project(&thread.project_id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+        // Prefer the thread's checkout `.agentloft/config.toml` so worktree edits
+        // to checks take effect immediately; fall back to the project root.
+        let mut checks = loft_config::ProjectConfig::load(&cwd).verify;
+        if checks.is_empty() && cwd != Path::new(&project.root_path) {
+            checks = loft_config::ProjectConfig::load(Path::new(&project.root_path)).verify;
+        }
+        if let Some(name) = check.map(str::trim).filter(|s| !s.is_empty()) {
+            checks.retain(|c| c.name == name);
+            if checks.is_empty() {
+                return Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    format!("verification check `{name}` not found"),
+                ));
+            }
+        }
+        let env = self.opts.env.clone();
+        let mut results = Vec::with_capacity(checks.len());
+        for spec in checks {
+            let started = std::time::Instant::now();
+            #[cfg(unix)]
+            let mut cmd = {
+                let mut c = tokio::process::Command::new("/bin/sh");
+                c.arg("-lc").arg(&spec.command);
+                c
+            };
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = tokio::process::Command::new("cmd");
+                c.arg("/C").arg(&spec.command);
+                c
+            };
+            cmd.current_dir(&cwd)
+                .env_clear()
+                .envs(env.iter())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let outcome =
+                tokio::time::timeout(std::time::Duration::from_secs(180), cmd.output()).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let (passed, exit_code, output) = match outcome {
+                Ok(Ok(out)) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    (
+                        out.status.success(),
+                        out.status.code(),
+                        tail_output(&combined, 6 * 1024),
+                    )
+                }
+                Ok(Err(e)) => (false, None, format!("Failed to start check: {e}")),
+                Err(_) => (false, None, "Check timed out after 180 seconds.".into()),
+            };
+            results.push(VerifyCheckResult {
+                name: spec.name,
+                command: spec.command,
+                passed,
+                exit_code,
+                duration_ms,
+                output,
+            });
+        }
+        Ok(results)
+    }
+
     /// Read `path` (already checked by the caller) from `offset` on, as much
     /// as one answer holds, reported under `name`.
     pub(crate) fn read_file_at(
@@ -422,6 +524,35 @@ impl Core {
                 GitFileActionKind::Unstage => loft_git::unstage_file(&repo, &rel),
                 GitFileActionKind::Discard => loft_git::discard_file(&repo, &rel),
             }
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|e| bad(e.to_string()))
+    }
+
+    /// Apply a unified diff patch (for single-hunk stage or discard) in a
+    /// thread's git repository.
+    pub(crate) async fn git_apply_patch(
+        &self,
+        thread_id: &ThreadId,
+        patch: &str,
+        cached: bool,
+        reverse: bool,
+    ) -> CoreResult<()> {
+        const MAX_PATCH: usize = 2 * 1024 * 1024;
+        if patch.trim().is_empty() {
+            return Err(bad("patch cannot be empty"));
+        }
+        if patch.len() > MAX_PATCH {
+            return Err(bad("patch is too large"));
+        }
+        validate_patch_paths(patch)?;
+        let dir = self.root_dir(&FsRoot::Thread(thread_id.clone()))?;
+        let patch = patch.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let repo = loft_git::repo_root(&dir)
+                .ok_or_else(|| anyhow::anyhow!("{} is not a git repository", dir.display()))?;
+            loft_git::apply_patch(&repo, &patch, cached, reverse)
         })
         .await
         .map_err(internal)?
@@ -892,6 +1023,54 @@ fn utc(ms: i64) -> String {
 /// `06:17:37` (UTC)
 fn clock(ms: i64) -> String {
     utc(ms)[11..19].to_owned()
+}
+
+/// Keep the trailing `max_bytes` of command output on a UTF-8 char boundary.
+fn tail_output(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let mut start = trimmed.len() - max_bytes;
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…\n{}", &trimmed[start..])
+}
+
+/// Ensure every file header path in a unified patch stays inside the repo.
+fn validate_patch_paths(patch: &str) -> CoreResult<()> {
+    for line in patch.lines() {
+        let raw = if let Some(rest) = line.strip_prefix("--- ") {
+            rest
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            rest
+        } else {
+            continue;
+        };
+        let path_part = raw.split('\t').next().unwrap_or(raw).trim();
+        let unquoted = path_part
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(path_part);
+        if unquoted == "/dev/null" {
+            continue;
+        }
+        let stripped = unquoted
+            .strip_prefix("a/")
+            .or_else(|| unquoted.strip_prefix("b/"))
+            .unwrap_or(unquoted);
+        let p = Path::new(stripped);
+        if p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(bad("patch path must stay inside the repository"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

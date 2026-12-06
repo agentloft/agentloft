@@ -974,6 +974,25 @@ pub struct HarnessConfigs {
     pub gemini: HarnessConfig,
     pub antigravity: HarnessConfig,
     pub kiro: HarnessConfig,
+    /// User-defined ACP agents (`[[harness.acp]]` in `config.toml`).
+    #[serde(default)]
+    pub acp: Vec<CustomAcpConfig>,
+}
+
+/// A custom ACP-compatible agent configured under `[[harness.acp]]`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomAcpConfig {
+    /// Unique harness id (e.g. `"goose"`, `"aider-acp"`).
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Executable name on PATH or absolute path.
+    pub command: String,
+    /// Arguments that launch the ACP stdio server.
+    pub args: Vec<String>,
+    /// Extra environment variables passed to this agent.
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -1038,6 +1057,19 @@ pub struct ProjectConfig {
     /// Commands the project runs often (`[[actions]]`), in the order
     /// written: buttons on a thread and command-palette entries.
     pub actions: Vec<ProjectAction>,
+    /// Verification gates (`[[verify]]`) run against a thread's working tree
+    /// (e.g. `cargo clippy`, `npm test`), with pass/fail reporting and 1-click
+    /// fix prompts.
+    #[serde(default)]
+    pub verify: Vec<VerifyCheck>,
+}
+
+/// One `[[verify]]` verification gate in `.agentloft/config.toml`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VerifyCheck {
+    pub name: String,
+    pub command: String,
 }
 
 /// One `[[actions]]` entry: a command run in a terminal tab in the
@@ -1113,6 +1145,21 @@ impl ProjectConfig {
                     command: command.to_owned(),
                     icon: filled(a.icon),
                     preview_url: filled(a.preview_url),
+                })
+            })
+            .collect();
+        let mut seen_verify = std::collections::HashSet::new();
+        cfg.verify = cfg
+            .verify
+            .into_iter()
+            .filter_map(|v| {
+                let (name, command) = (v.name.trim(), v.command.trim());
+                let keep = !name.is_empty()
+                    && !command.is_empty()
+                    && seen_verify.insert(name.to_lowercase());
+                keep.then(|| VerifyCheck {
+                    name: name.to_owned(),
+                    command: command.to_owned(),
                 })
             })
             .collect();
@@ -2088,5 +2135,50 @@ name = "No command"
         let cfg = Config::load(&Paths::new(dir.path())).unwrap();
         assert_eq!(cfg.harness.claude.path, "/x/claude");
         assert_eq!(cfg.harness.claude.idle_timeout_minutes, 15);
+    }
+
+    #[test]
+    fn custom_acp_and_verify_checks_parse() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[harness.acp]]
+id = "my-agent"
+name = "My Custom Agent"
+command = "my-agent-cli"
+args = ["--acp"]
+env = { MY_KEY = "secret" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.harness.acp.len(), 1);
+        assert_eq!(cfg.harness.acp[0].id, "my-agent");
+        assert_eq!(cfg.harness.acp[0].name, "My Custom Agent");
+        assert_eq!(cfg.harness.acp[0].command, "my-agent-cli");
+        assert_eq!(cfg.harness.acp[0].args, ["--acp"]);
+        assert_eq!(
+            cfg.harness.acp[0].env.get("MY_KEY").map(String::as_str),
+            Some("secret")
+        );
+
+        let proj = ProjectConfig::parse(
+            r#"
+[[verify]]
+name = "  Tests  "
+command = "cargo test"
+
+[[verify]]
+name = "Tests"
+command = "duplicate ignored"
+
+[[verify]]
+name = "Lint"
+command = "cargo clippy"
+"#,
+        )
+        .unwrap();
+        assert_eq!(proj.verify.len(), 2);
+        assert_eq!(proj.verify[0].name, "Tests");
+        assert_eq!(proj.verify[0].command, "cargo test");
+        assert_eq!(proj.verify[1].name, "Lint");
     }
 }

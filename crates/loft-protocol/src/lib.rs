@@ -1037,6 +1037,30 @@ pub enum Request {
         #[serde(default)]
         project_id: Option<ProjectId>,
     },
+    /// Apply a unified diff patch (for hunk-level staging or discarding;
+    /// `Response::Ok`).
+    GitApplyPatch {
+        thread_id: ThreadId,
+        patch: String,
+        #[serde(default)]
+        cached: bool,
+        #[serde(default)]
+        reverse: bool,
+    },
+    /// List `[[verify]]` verification gates configured in the project's
+    /// `.agentloft/config.toml` (`Response::VerifyChecks`).
+    ListVerifyChecks {
+        project_id: ProjectId,
+    },
+    /// Run one or all `[[verify]]` verification gates in `thread_id`'s working
+    /// directory (`Response::VerifyResults`).
+    RunVerify {
+        thread_id: ThreadId,
+        #[serde(default)]
+        check: Option<String>,
+    },
+    /// Check GitHub Releases for a newer Agentloft build (`Response::AppUpdate`).
+    CheckAppUpdate,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1356,6 +1380,15 @@ pub enum Response {
     },
     WorkspaceContext {
         context: WorkspaceContext,
+    },
+    VerifyChecks {
+        checks: Vec<VerifyCheckSpec>,
+    },
+    VerifyResults {
+        results: Vec<VerifyCheckResult>,
+    },
+    AppUpdate {
+        update: AppUpdateInfo,
     },
 }
 

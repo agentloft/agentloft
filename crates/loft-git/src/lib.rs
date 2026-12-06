@@ -1221,6 +1221,38 @@ pub fn discard_file(dir: &Path, rel_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Apply a unified diff patch against the index (`cached`) or working tree,
+/// optionally reversed (`reverse`) for hunk-level staging or discarding.
+pub fn apply_patch(dir: &Path, patch: &str, cached: bool, reverse: bool) -> Result<()> {
+    use std::io::Write as _;
+    let mut cmd = git(dir);
+    cmd.arg("apply")
+        .arg("--unidiff-zero")
+        .arg("--whitespace=nowarn");
+    if cached {
+        cmd.arg("--cached");
+    }
+    if reverse {
+        cmd.arg("-R");
+    }
+    cmd.arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("spawn git apply")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .context("write patch to git apply")?;
+    }
+    let out = child.wait_with_output().context("wait git apply")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git apply failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod source_tests {
     use super::CloneSource;
@@ -1296,5 +1328,52 @@ mod source_tests {
         std::fs::write(p.join("untracked.txt"), "temp\n").unwrap();
         super::discard_file(p, "untracked.txt").unwrap();
         assert!(!p.join("untracked.txt").exists());
+    }
+
+    #[test]
+    fn apply_patch_stages_and_discards_single_hunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        super::run(super::git(p).args(["init", "-q"])).unwrap();
+        super::run(super::git(p).args(["config", "user.email", "t@e.com"])).unwrap();
+        super::run(super::git(p).args(["config", "user.name", "Test"])).unwrap();
+
+        let orig = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+        std::fs::write(p.join("f.txt"), orig).unwrap();
+        super::stage_file(p, "f.txt").unwrap();
+        super::run(super::git(p).args(["commit", "-q", "-m", "init"])).unwrap();
+
+        let edited = "L1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nL10\n";
+        std::fs::write(p.join("f.txt"), edited).unwrap();
+
+        // Stage only the first hunk.
+        let hunk1 = concat!(
+            "diff --git a/f.txt b/f.txt\n",
+            "--- a/f.txt\n",
+            "+++ b/f.txt\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-l1\n",
+            "+L1\n",
+            " l2\n",
+        );
+        super::apply_patch(p, hunk1, true, false).unwrap();
+        let cached = super::run(super::git(p).args(["diff", "--cached"])).unwrap();
+        assert!(cached.contains("+L1"));
+        assert!(!cached.contains("+L10"));
+
+        // Discard only the second hunk in working tree.
+        let hunk2 = concat!(
+            "diff --git a/f.txt b/f.txt\n",
+            "--- a/f.txt\n",
+            "+++ b/f.txt\n",
+            "@@ -9,2 +9,2 @@\n",
+            " l9\n",
+            "-l10\n",
+            "+L10\n",
+        );
+        super::apply_patch(p, hunk2, false, true).unwrap();
+        let now = std::fs::read_to_string(p.join("f.txt")).unwrap();
+        assert!(now.starts_with("L1\n"));
+        assert!(now.ends_with("l10\n"));
     }
 }

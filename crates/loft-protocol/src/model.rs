@@ -89,6 +89,10 @@ pub fn app_builtin_commands() -> Vec<SlashCommandInfo> {
     vec![
         c("model", "Choose the model and reasoning effort"),
         c("diff", "Show this thread's changes"),
+        c(
+            "verify",
+            "Run project [[verify]] checks from .agentloft/config.toml",
+        ),
         c("pr", "Inspect pull request checks & review comments"),
         c(
             "btw",

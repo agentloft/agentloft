@@ -179,6 +179,8 @@ pub enum PanelEvent {
     SendDiffNotes(ThreadId),
     /// User clicked "Review" in `thread`'s Changes view.
     ReviewChanges(ThreadId, String, Vec<String>),
+    /// Send a prompt directly to `thread` (e.g. from Verification Gates).
+    SendPrompt(ThreadId, String),
 }
 
 pub struct WorkbenchPanel {
@@ -371,6 +373,9 @@ impl WorkbenchPanel {
                                 files.clone(),
                             ))
                         }
+                        changes::ChangesEvent::SendPrompt(prompt) => {
+                            cx.emit(PanelEvent::SendPrompt(id.clone(), prompt.clone()))
+                        }
                         changes::ChangesEvent::OpenFile(path) => {
                             this.open_file(&id, path.clone(), window, cx)
                         }
@@ -514,6 +519,20 @@ impl WorkbenchPanel {
     /// The Changes view for `thread_id`, if created.
     pub fn changes_view(&self, thread_id: &ThreadId) -> Option<Entity<ChangesView>> {
         self.threads.get(thread_id).map(|p| p.changes.clone())
+    }
+
+    /// Open the Changes tab for `thread_id` and run project verification gates.
+    pub fn run_verify(
+        &mut self,
+        thread_id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add(thread_id, Tab::Changes, window, cx);
+        cx.emit(PanelEvent::ShowPanel);
+        if let Some(changes) = self.changes_view(thread_id) {
+            changes.update(cx, |v, cx| v.trigger_verify(cx));
+        }
     }
 
     /// The preview of the document `path` open in `thread_id`'s panel.

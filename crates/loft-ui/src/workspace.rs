@@ -17,9 +17,8 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, actions, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{HarnessId, ProjectId, ThreadId, ThreadStatus, ThreadWorkspace};
 use std::collections::HashMap;
@@ -377,6 +376,12 @@ impl WorkspaceView {
                 crate::panel::PanelEvent::ReviewChanges(thread_id, scope_label, files) => {
                     this.send_diff_review(thread_id, scope_label, files, cx);
                 }
+                crate::panel::PanelEvent::SendPrompt(thread_id, prompt) => {
+                    let tid = thread_id.clone();
+                    let text = prompt.clone();
+                    this.store
+                        .update(cx, |s, cx| s.send_message(tid, text, Vec::new(), cx));
+                }
             }),
             cx.observe(&store, |_, _, cx| cx.notify()),
             // The window title is the native tab label; hidden tabs don't
@@ -680,6 +685,23 @@ impl WorkspaceView {
                     ) {
                         self.refresh_completion(&tid, &composer, cx);
                     }
+                }
+            }
+            StoreEvent::RunCommand(command) => {
+                if let Some(tid) = self.store.read(cx).selected.clone() {
+                    let cmd = command.clone();
+                    self.panel
+                        .update(cx, |p, cx| p.run_action(&tid, "Sign in", cmd, window, cx));
+                } else {
+                    use gpui_kit::component::WindowExt as _;
+                    use gpui_kit::component::notification::{Notification, NotificationType};
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command.clone()));
+                    window.push_notification(
+                        Notification::new()
+                            .message(format!("Copied login command: {command}"))
+                            .with_type(NotificationType::Info),
+                        cx,
+                    );
                 }
             }
         }
@@ -2543,6 +2565,7 @@ impl WorkspaceView {
         // App-level commands Agentloft runs itself across every agent.
         let no_notes = notes.is_empty() && doc_notes.is_empty() && diff_notes.is_empty();
         if pasted.is_empty() && no_notes {
+            crate::attention::request_browser_permission();
             let done = match typed.as_str() {
                 "/model" => {
                     let picker = self.model_picker_for(thread_id, window, cx);
@@ -2552,6 +2575,10 @@ impl WorkspaceView {
                 }
                 "/diff" => {
                     self.open_tab(Tab::Changes, window, cx);
+                    true
+                }
+                "/verify" => {
+                    self.run_verify(window, cx);
                     true
                 }
                 "/inbox" => {
@@ -3312,6 +3339,37 @@ impl WorkspaceView {
                         commands.push(cmd);
                     }
                 }
+                // Merge saved Prompt Library templates into inline `/` autocomplete.
+                let project_id = thread.map(|t| t.project_id.clone());
+                let saved_prompts = self.store.read(cx).prompts.get(&project_id).cloned();
+                match saved_prompts {
+                    Some(list) => {
+                        for p in list {
+                            if !commands.iter().any(|c| c.name == p.id) {
+                                let scope = match p.scope {
+                                    loft_protocol::PromptScope::Project => "Project prompt",
+                                    loft_protocol::PromptScope::User => "Saved prompt",
+                                };
+                                let desc = if p.description.trim().is_empty() {
+                                    format!("{} · {scope}", p.name)
+                                } else {
+                                    format!("{} — {} ({scope})", p.name, p.description.trim())
+                                };
+                                commands.push(loft_protocol::SlashCommandInfo {
+                                    name: p.id,
+                                    description: desc,
+                                    argument_hint: String::new(),
+                                    builtin: false,
+                                    insert: p.body,
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        self.store
+                            .update(cx, |s, cx| s.ensure_prompts(project_id, cx));
+                    }
+                }
                 let info = match_commands(&commands, &query);
                 let items: Vec<String> = info.iter().map(|c| c.name.clone()).collect();
                 // Keep the chosen row in view (a new list starts at the top).
@@ -3521,18 +3579,31 @@ impl WorkspaceView {
     }
 
     fn pick_images(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.attach_paths(thread_id, paths, cx));
-            }
-        })
-        .detach();
+        #[cfg(target_arch = "wasm32")]
+        {
+            cx.spawn(async move |this, cx| {
+                let images = crate::attachments::pick_images_web().await;
+                if !images.is_empty() {
+                    let _ = this.update(cx, |this, cx| this.add_images(&thread_id, images, cx));
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Attach".into()),
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = rx.await {
+                    let _ = this.update(cx, |this, cx| this.attach_paths(thread_id, paths, cx));
+                }
+            })
+            .detach();
+        }
     }
 
     pub(crate) fn new_thread(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
@@ -4929,6 +5000,16 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub fn run_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.read(cx).selected.clone() else {
+            return;
+        };
+        self.panel_open = true;
+        self.panel
+            .update(cx, |p, cx| p.run_verify(&tid, window, cx));
+        cx.notify();
+    }
+
     pub fn open_context_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_project(cx);
         let project_id = active.as_ref().map(|(id, _)| id.clone());
@@ -6070,18 +6151,16 @@ impl WorkspaceView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
-                                                    // Picking files uses this
-                                                    // computer's file dialog.
-                                                    .when(!crate::host::IS_WEB, |d| {
+                                                    .child({
                                                         let id = thread_id.clone();
-                                                        d.child(icon_button(
+                                                        icon_button(
                                                             "attach",
                                                             IconName::Paperclip,
                                                             p,
                                                             cx.listener(move |this, _, _, cx| {
                                                                 this.pick_images(id.clone(), cx)
                                                             }),
-                                                        ))
+                                                        )
                                                     })
                                                     .child(self.model_picker_button(
                                                         &thread_id,

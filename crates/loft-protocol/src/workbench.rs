@@ -280,6 +280,22 @@ pub struct HarnessStatus {
     /// when it's up to date or that can't be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<HarnessUpdate>,
+    /// Authentication / sign-in status for this agent CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<HarnessAuth>,
+}
+
+/// Sign-in state for an agent CLI (Settings → Agents).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HarnessAuth {
+    pub signed_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Shell command that signs the user in (run in a terminal when clicked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// A newer release of an agent's CLI (`Request::UpdateHarness` installs it).
@@ -447,4 +463,37 @@ pub struct WorkspaceContext {
     pub skills: Vec<ContextFile>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerSummary>,
+}
+
+/// A verification gate declared under `[[verify]]` in `.agentloft/config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyCheckSpec {
+    pub name: String,
+    pub command: String,
+}
+
+/// Outcome of running a single `[[verify]]` check on a thread's working tree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyCheckResult {
+    pub name: String,
+    pub command: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+/// Latest Agentloft release check (`Request::CheckAppUpdate`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateInfo {
+    pub current: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
 }

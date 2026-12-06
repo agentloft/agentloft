@@ -4902,12 +4902,23 @@ async fn automation_reuse_thread_appends_turns_to_same_thread() {
 #[tokio::test]
 async fn prompts_save_list_and_delete_round_trip() {
     use loft_protocol::PromptScope;
-    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            config_file: Some(home.join("config.toml")),
+            chats_dir: home.join("chats"),
+            flush_interval: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
     let work = tempfile::tempdir().unwrap();
-    let thread = new_thread(&f.core, work.path()).await;
+    let thread = new_thread(&core, work.path()).await;
 
-    let Response::Prompts { prompts } = f
-        .core
+    let Response::Prompts { prompts } = core
         .handle(Request::SavePrompt {
             project_id: Some(thread.project_id.clone()),
             scope: PromptScope::Project,
@@ -4925,8 +4936,7 @@ async fn prompts_save_list_and_delete_round_trip() {
     assert_eq!(prompts[0].id, "security-audit");
     assert_eq!(prompts[0].scope, PromptScope::Project);
 
-    let Response::Prompts { prompts } = f
-        .core
+    let Response::Prompts { prompts } = core
         .handle(Request::SavePrompt {
             project_id: Some(thread.project_id.clone()),
             scope: PromptScope::User,
@@ -4942,8 +4952,7 @@ async fn prompts_save_list_and_delete_round_trip() {
     };
     assert_eq!(prompts.len(), 2);
 
-    let Response::Prompts { prompts } = f
-        .core
+    let Response::Prompts { prompts } = core
         .handle(Request::DeletePrompt {
             project_id: Some(thread.project_id.clone()),
             scope: PromptScope::Project,
@@ -5021,4 +5030,113 @@ async fn git_file_action_stages_unstages_and_discards() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn verify_checks_and_hunk_patch_and_app_update() {
+    let f = fixture();
+    let work = tempfile::tempdir().unwrap();
+    let p = work.path();
+    std::fs::create_dir_all(p.join(".agentloft")).unwrap();
+    std::fs::write(
+        p.join(".agentloft/config.toml"),
+        "[[verify]]\nname = \"Pass\"\ncommand = \"echo ok\"\n\n[[verify]]\nname = \"Fail\"\ncommand = \"echo nope >&2; exit 2\"\n",
+    )
+    .unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(p)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "t@e.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(p.join("h.txt"), "a\nb\n").unwrap();
+    run_git(&["add", "h.txt"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let thread = new_thread(&f.core, p).await;
+    let Response::VerifyChecks { checks } = f
+        .core
+        .handle(Request::ListVerifyChecks {
+            project_id: thread.project_id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected VerifyChecks");
+    };
+    assert_eq!(checks.len(), 2);
+
+    let Response::VerifyResults { results } = f
+        .core
+        .handle(Request::RunVerify {
+            thread_id: thread.id.clone(),
+            check: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected VerifyResults");
+    };
+    assert_eq!(results.len(), 2);
+    assert!(results[0].passed);
+    assert_eq!(results[0].output, "ok");
+    assert!(!results[1].passed);
+    assert_eq!(results[1].exit_code, Some(2));
+    assert!(results[1].output.contains("nope"));
+
+    // Hunk patch apply & path traversal guard.
+    std::fs::write(p.join("h.txt"), "A\nb\n").unwrap();
+    let patch =
+        "diff --git a/h.txt b/h.txt\n--- a/h.txt\n+++ b/h.txt\n@@ -1,2 +1,2 @@\n-a\n+A\n b\n";
+    f.core
+        .handle(Request::GitApplyPatch {
+            thread_id: thread.id.clone(),
+            patch: patch.into(),
+            cached: false,
+            reverse: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(p.join("h.txt")).unwrap(), "a\nb\n");
+
+    let bad_patch = "--- a/../escape.txt\n+++ b/../escape.txt\n@@ -1 +1 @@\n-a\n+b\n";
+    let err = f
+        .core
+        .handle(Request::GitApplyPatch {
+            thread_id: thread.id.clone(),
+            patch: bad_patch.into(),
+            cached: false,
+            reverse: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+
+    // App update check with fake fetcher.
+    let dir = tempfile::tempdir().unwrap();
+    let core_with_fetch = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            fetch: Some(Arc::new(|_| {
+                Ok(r#"{"tag_name":"v99.0.0","html_url":"https://github.com/agentloft/agentloft/releases/tag/v99.0.0"}"#.into())
+            })),
+            ..Default::default()
+        },
+    );
+    let Response::AppUpdate { update } = core_with_fetch
+        .handle(Request::CheckAppUpdate)
+        .await
+        .unwrap()
+    else {
+        panic!("expected AppUpdate");
+    };
+    assert!(update.update_available);
+    assert_eq!(update.latest.as_deref(), Some("99.0.0"));
 }

@@ -698,6 +698,8 @@ pub struct SettingsView {
     /// "Custom" is picked for deleting archived threads (its days field
     /// shows even while the value is a preset or never).
     archive_custom: bool,
+    checking_update: bool,
+    app_update: Option<Result<loft_protocol::AppUpdateInfo, String>>,
     /// The worktree leftovers were asked for (once per opening).
     leftovers_asked: bool,
     /// The page's scroll position.
@@ -783,6 +785,8 @@ impl SettingsView {
             usage: usage::UsagePage::default(),
             voice: voice::VoicePage::default(),
             archive_custom: false,
+            checking_update: false,
+            app_update: None,
             leftovers_asked: false,
             scroll: gpui_kit::ScrollHandle::new(),
             _subs: subs,
@@ -976,9 +980,80 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn check_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        self.app_update = None;
+        cx.notify();
+        crate::store::request_in(
+            &self.store,
+            loft_protocol::Request::CheckAppUpdate,
+            cx,
+            |this, res, cx| {
+                this.checking_update = false;
+                this.app_update = Some(match res {
+                    Ok(loft_protocol::Response::AppUpdate { update }) => Ok(update),
+                    Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                    Err(err) => Err(err.message),
+                });
+                cx.notify();
+            },
+        );
+    }
+
     fn about(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::button::ButtonVariants as _;
         let paths = self.store.read(cx).paths().clone();
         let config_file = paths.config_file();
+        let update_hint = match &self.app_update {
+            None if self.checking_update => "Checking GitHub Releases…".to_owned(),
+            None => format!("Installed version v{}", crate::brand::VERSION),
+            Some(Ok(info)) if info.update_available => format!(
+                "Agentloft v{} is available (installed v{}).",
+                info.latest.as_deref().unwrap_or("latest"),
+                info.current
+            ),
+            Some(Ok(info)) => match &info.latest {
+                Some(latest) => format!("You're up to date (v{}, latest v{latest}).", info.current),
+                None => format!("Installed version v{}.", info.current),
+            },
+            Some(Err(err)) => err.clone(),
+        };
+        let download_url = self
+            .app_update
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .filter(|info| info.update_available)
+            .and_then(|info| info.url.clone());
+        let update_ctl = h_flex()
+            .gap_2()
+            .items_center()
+            .when_some(download_url, |d, url| {
+                d.child(
+                    gpui_kit::component::button::Button::new("download-app-update")
+                        .small()
+                        .primary()
+                        .cursor_pointer()
+                        .label("Download release")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+            })
+            .child(
+                gpui_kit::component::button::Button::new("check-app-update")
+                    .small()
+                    .outline()
+                    .cursor_pointer()
+                    .loading(self.checking_update)
+                    .label(if self.checking_update {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.check_app_update(cx))),
+            )
+            .into_any_element();
         v_flex()
             .child(
                 h_flex()
@@ -1003,6 +1078,7 @@ impl SettingsView {
                             ),
                     ),
             )
+            .child(row("Updates", &update_hint, update_ctl, p))
             .child(row(
                 "Settings file",
                 "Everything here is stored in config.toml; edit it directly if you prefer.",
