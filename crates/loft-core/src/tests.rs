@@ -5140,3 +5140,112 @@ async fn verify_checks_and_hunk_patch_and_app_update() {
     assert!(update.update_available);
     assert_eq!(update.latest.as_deref(), Some("99.0.0"));
 }
+
+#[tokio::test]
+async fn workspace_snapshot_dedupes_commands_and_indexed_item_pages_match() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let t1 = new_thread(&f.core, dir.path()).await;
+    let t2 = new_thread(&f.core, dir.path()).await;
+
+    // Attach slash commands to both threads of the same harness.
+    let mut t1_cmd = t1.clone();
+    t1_cmd.slash_commands = vec!["help".into(), "compact".into()];
+    t1_cmd.updated_at_ms = 100;
+    let mut t2_cmd = t2.clone();
+    t2_cmd.slash_commands = vec!["help".into(), "compact".into()];
+    t2_cmd.updated_at_ms = 200;
+    f.core
+        .commit(vec![
+            Event::ThreadUpdated { thread: t1_cmd },
+            Event::ThreadUpdated { thread: t2_cmd },
+        ])
+        .unwrap();
+
+    // Workspace snapshot keeps commands on only the newest thread per harness.
+    let Snapshot::Workspace { threads, .. } = f.core.snapshot(&Topic::Workspace).unwrap() else {
+        panic!("expected Workspace snapshot");
+    };
+    let with_cmds: Vec<&ThreadId> = threads
+        .iter()
+        .filter(|t| !t.slash_commands.is_empty())
+        .map(|t| &t.id)
+        .collect();
+    assert_eq!(with_cmds, vec![&t2.id]);
+
+    // Thread snapshot still carries the older thread's full commands.
+    let Snapshot::Thread { thread, .. } = f.core.snapshot(&Topic::Thread(t1.id.clone())).unwrap()
+    else {
+        panic!("expected Thread snapshot");
+    };
+    assert_eq!(thread.slash_commands, ["help", "compact"]);
+
+    // Verify `load_item_page` matches `item_pages::page` when total items > WHOLE_UP_TO.
+    let mut events = Vec::new();
+    let mut ord = 1u64;
+    let turn = loft_protocol::TurnId::new();
+    let parent = ItemId::new();
+    events.push(Event::ItemUpserted {
+        item: Item {
+            id: parent.clone(),
+            thread_id: t1.id.clone(),
+            turn_id: Some(turn.clone()),
+            ordinal: ord,
+            status: ItemStatus::Completed,
+            body: ItemBody::ToolCall {
+                tool: "Task".into(),
+                tool_kind: loft_protocol::ToolKind::Subagent,
+                title: "Subagent".into(),
+                input: serde_json::json!({}),
+                output: None,
+                is_error: false,
+            },
+            updated_at_ms: 10,
+            parent_id: None,
+            started_at_ms: None,
+        },
+    });
+    ord += 1;
+    for k in 0..1510 {
+        events.push(Event::ItemUpserted {
+            item: Item {
+                id: ItemId::new(),
+                thread_id: t1.id.clone(),
+                turn_id: None,
+                ordinal: ord,
+                status: ItemStatus::Completed,
+                body: ItemBody::AssistantMessage {
+                    text: format!("step {k}"),
+                },
+                updated_at_ms: 10 + k as i64,
+                parent_id: Some(parent.clone()),
+                started_at_ms: None,
+            },
+        });
+        ord += 1;
+    }
+    f.core.commit(events).unwrap();
+
+    let (fast, full) = f
+        .core
+        .with_store(|s| {
+            let fast = load_item_page(s, &t1.id, None)?;
+            let full = item_pages::page(s.items(&t1.id)?, None);
+            Ok((fast, full))
+        })
+        .unwrap();
+    assert_eq!(fast, full);
+    // Parent + last subagent message only (not all 1510 subagent items).
+    assert_eq!(fast.items.len(), 2);
+
+    // `ItemsPage::Steps` fetches all 1510 subagent items directly via index.
+    let Response::Items { items, older } = f
+        .core
+        .thread_items(&t1.id, loft_protocol::ItemsPage::Steps { of: parent })
+        .unwrap()
+    else {
+        panic!("expected Items");
+    };
+    assert!(!older);
+    assert_eq!(items.len(), 1510);
+}

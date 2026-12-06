@@ -93,6 +93,24 @@ const MIGRATIONS: &[&str] = &[
         data      TEXT NOT NULL
     );
     "#,
+    // 5: partial indexes for instant crash-recovery queries, subagent lookups,
+    // and sorted thread listing.
+    r#"
+    CREATE INDEX IF NOT EXISTS items_in_progress
+        ON items(id) WHERE json_extract(data, '$.status') = 'in_progress';
+    CREATE INDEX IF NOT EXISTS items_parent
+        ON items(thread_id, json_extract(data, '$.parent_id'), ordinal);
+    CREATE INDEX IF NOT EXISTS turns_running
+        ON turns(id) WHERE json_extract(data, '$.status') = 'running';
+    CREATE INDEX IF NOT EXISTS requests_open
+        ON requests(id) WHERE json_extract(data, '$.status') = 'open';
+    CREATE INDEX IF NOT EXISTS threads_updated
+        ON threads(updated_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS threads_active_recovery
+        ON threads(id) WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
+            OR json_array_length(data, '$.waiting_on') > 0
+            OR json_extract(data, '$.handover') IS NOT NULL;
+    "#,
 ];
 
 pub struct Store {
@@ -121,7 +139,10 @@ impl Store {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-64000;
+             PRAGMA mmap_size=268435456;",
         )?;
         let mut store = Self { conn };
         store.migrate()?;
@@ -252,7 +273,7 @@ impl Store {
     pub fn processes(&self) -> Result<Vec<(u32, String, i64)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT pid, kind, started_at_ms FROM processes")?;
+            .prepare_cached("SELECT pid, kind, started_at_ms FROM processes")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, u32>(0)?,
@@ -324,6 +345,60 @@ impl Store {
         self.query_data(
             "SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal",
             [thread.as_str()],
+        )
+    }
+
+    pub fn items_count(&self, thread: &ThreadId) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM items WHERE thread_id = ?1")?;
+        let n: i64 = stmt.query_row([thread.as_str()], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn top_level_items(&self, thread: &ThreadId) -> Result<Vec<Item>> {
+        self.query_data(
+            "SELECT data FROM items
+             WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') IS NULL
+             ORDER BY ordinal",
+            [thread.as_str()],
+        )
+    }
+
+    pub fn subagent_items(&self, thread: &ThreadId, parent: &ItemId) -> Result<Vec<Item>> {
+        self.query_data(
+            "SELECT data FROM items
+             WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') = ?2
+             ORDER BY ordinal",
+            [thread.as_str(), parent.as_str()],
+        )
+    }
+
+    /// Distinct `parent_id`s that have child subagent items in `thread`
+    /// (index-only scan on `items_parent`).
+    pub fn subagent_parents(&self, thread: &ThreadId) -> Result<Vec<ItemId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT json_extract(data, '$.parent_id') FROM items
+             WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([thread.as_str()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(ItemId(row?));
+        }
+        Ok(out)
+    }
+
+    /// Threads that were running, waiting for approval, waiting on background
+    /// work, or handed over at shutdown (used by `Core::recover` so startup
+    /// never deserializes every idle thread's commands).
+    pub fn threads_needing_recovery(&self) -> Result<Vec<Thread>> {
+        self.query_data(
+            "SELECT data FROM threads
+             WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
+                OR json_array_length(data, '$.waiting_on') > 0
+                OR json_extract(data, '$.handover') IS NOT NULL",
+            [],
         )
     }
 
@@ -539,7 +614,8 @@ impl Store {
         sql: &str,
         p: P,
     ) -> Result<Option<T>> {
-        let data: Option<String> = self.conn.query_row(sql, p, |r| r.get(0)).optional()?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let data: Option<String> = stmt.query_row(p, |r| r.get(0)).optional()?;
         data.map(|d| serde_json::from_str(&d).map_err(Into::into))
             .transpose()
     }

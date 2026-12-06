@@ -122,6 +122,11 @@ pub fn reload_if_changed(cx: &mut App) -> bool {
     let Some(state) = cx.try_global::<AppearanceState>() else {
         return false;
     };
+    // Stat before reading/parsing: this runs on a 1s timer on the UI thread.
+    let current_mtime = crate::host::modified(&state.paths.config_file());
+    if current_mtime == state.mtime {
+        return false;
+    }
     let (config, mtime) = load(&state.paths);
     if mtime == state.mtime && config == state.config {
         return false;

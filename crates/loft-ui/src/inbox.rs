@@ -116,13 +116,33 @@ pub fn classify(thread: &Thread, unread: &HashSet<ThreadId>) -> Option<(Kind, St
     None
 }
 
+/// Zero-allocation check used on every sidebar frame by [`attention_count`].
+fn needs_attention(thread: &Thread, unread: &HashSet<ThreadId>) -> bool {
+    if thread.status == ThreadStatus::Archived {
+        return false;
+    }
+    if thread.status == ThreadStatus::WaitingApproval
+        || thread.status == ThreadStatus::Error
+        || thread.limit.is_some()
+    {
+        return true;
+    }
+    if let Some(pr) = &thread.pull_request
+        && pr.is_open()
+        && (pr.checks.failing > 0 || pr.review == Some(ReviewDecision::ChangesRequested))
+    {
+        return true;
+    }
+    unread.contains(&thread.id)
+}
+
 /// Count of unread active threads currently needing attention across all projects.
 pub fn attention_count(store: &AppStore) -> usize {
     store
         .workspace
         .threads
         .iter()
-        .filter(|t| classify(t, &store.unread).is_some() && !is_marked_read(t, &store.inbox_read))
+        .filter(|t| needs_attention(t, &store.unread) && !is_marked_read(t, &store.inbox_read))
         .count()
 }
 

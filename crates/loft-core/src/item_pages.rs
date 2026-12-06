@@ -7,7 +7,7 @@ use loft_protocol::{Item, ItemBody, ItemId, TurnOutline};
 use std::collections::HashMap;
 
 /// A thread with no more items than this goes whole.
-const WHOLE_UP_TO: usize = 1500;
+pub(crate) const WHOLE_UP_TO: usize = 1500;
 /// Top-level items in a page: whole turns, newest first, until this many.
 const PAGE_ITEMS: usize = 300;
 /// How much of a left-out turn's reply its outline carries, in characters.
@@ -36,6 +36,12 @@ pub(crate) fn page(items: Vec<Item>, before: Option<u64>) -> Page {
             ..Page::default()
         };
     }
+    page_trimmed(items, before)
+}
+
+/// Trim `items` into a single page of whole turns (caller already confirmed
+/// total thread items exceed [`WHOLE_UP_TO`] or `before.is_some()`).
+pub(crate) fn page_trimmed(items: Vec<Item>, before: Option<u64>) -> Page {
     let first_page = before.is_none();
     let before = before.unwrap_or(u64::MAX);
     let top: Vec<&Item> = items
@@ -120,7 +126,33 @@ fn outline(top: &[&Item]) -> Vec<TurnOutline> {
         .collect()
 }
 
+/// Pick the latest tool call, last message, and most recently updated step from
+/// one subagent's items (same tail selection as [`page`]).
+pub(crate) fn subagent_tail(items: Vec<Item>) -> Vec<Item> {
+    let mut tail: [Option<usize>; 3] = [None; 3];
+    for (ix, item) in items.iter().enumerate() {
+        match item.body {
+            ItemBody::ToolCall { .. } => tail[0] = Some(ix),
+            ItemBody::AssistantMessage { .. } => tail[1] = Some(ix),
+            _ => {}
+        }
+        if tail[2].is_none_or(|t| items[t].updated_at_ms <= item.updated_at_ms) {
+            tail[2] = Some(ix);
+        }
+    }
+    let mut keep = vec![false; items.len()];
+    for ix in tail.into_iter().flatten() {
+        keep[ix] = true;
+    }
+    items
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(item, keep)| keep.then_some(item))
+        .collect()
+}
+
 /// One subagent's whole run: the steps of the call `of`.
+#[allow(dead_code)]
 pub(crate) fn steps(items: Vec<Item>, of: &ItemId) -> Vec<Item> {
     items
         .into_iter()

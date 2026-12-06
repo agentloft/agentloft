@@ -120,6 +120,20 @@ impl Render for AgentView {
             .unwrap_or("general-purpose")
             .to_owned();
 
+        let needs_md = {
+            let state = thread.read(cx);
+            state.model.as_ref().is_some_and(|m| {
+                m.items.iter().any(|i| {
+                    i.parent_id.as_ref() == Some(&self.item_id)
+                        && matches!(i.body, ItemBody::AssistantMessage { .. })
+                        && !state.markdown.contains_key(&i.id)
+                })
+            })
+        };
+        if needs_md {
+            let parent = self.item_id.clone();
+            thread.update(cx, |s, cx| s.ensure_markdown_for_parent(&parent, cx));
+        }
         let state = thread.read(cx);
         let model = state.model.as_ref().expect("checked above");
         let cwd = model.thread.cwd.clone();

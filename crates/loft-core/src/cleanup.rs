@@ -90,7 +90,7 @@ impl Core {
         };
         let repo = PathBuf::from(project.root_path);
         let head = merged_head(thread);
-        let env = fetch.then(|| self.opts().env.clone());
+        let env = fetch.then(|| self.env());
         blocking(move || {
             wt::worktree_landed(
                 &repo,
@@ -167,11 +167,7 @@ impl Core {
             let Ok(Some(project)) = self.with_store(|s| s.project(&thread.project_id)) else {
                 continue;
             };
-            let (repo, base, env) = (
-                PathBuf::from(project.root_path),
-                base.clone(),
-                self.opts().env.clone(),
-            );
+            let (repo, base, env) = (PathBuf::from(project.root_path), base.clone(), self.env());
             let _ = blocking(move || {
                 wt::base_revs(&repo, &base, Some(&env));
                 Ok(())
@@ -260,7 +256,7 @@ impl Core {
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         let cfg = self.config().worktrees.clone();
-        let env = self.opts().env.clone();
+        let env = self.env();
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""));
         let pr_merged = merged_head(&thread).is_some();
         let (repo, dir, b) = (
@@ -462,7 +458,7 @@ impl Core {
                 active_folders: HashSet::new(),
                 active_branches: HashSet::new(),
                 archived: HashMap::new(),
-                env: self.opts().env.clone(),
+                env: self.env(),
             };
             for t in mine {
                 let branch = match &t.workspace {

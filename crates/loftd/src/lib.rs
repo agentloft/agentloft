@@ -77,14 +77,16 @@ impl Daemon {
         let store = loft_store::Store::open(&paths.db_file())?;
         reaper::reap_orphans(&store);
 
-        let env = if opts.capture_login_env {
-            let env = tokio::task::spawn_blocking(|| {
-                loft_config::capture_login_env(Duration::from_secs(5))
-            })
-            .await?;
-            Arc::new(env)
+        let env_cache = paths.run_dir().join("login-env.json");
+        let (initial_env, env_ready_tx, env_ready_rx) = if opts.capture_login_env {
+            if let Some(cached) = load_env_cache(&env_cache) {
+                (Arc::new(cached), None, None)
+            } else {
+                let (tx, rx) = watch::channel(false);
+                (Arc::new(loft_config::process_env()), Some(tx), Some(rx))
+            }
         } else {
-            Arc::new(loft_config::process_env())
+            (Arc::new(loft_config::process_env()), None, None)
         };
         let config = loft_config::Config::load(&paths).unwrap_or_else(|err| {
             tracing::warn!(%err, "invalid config.toml; using defaults");
@@ -92,12 +94,12 @@ impl Daemon {
         });
         let device_backends = opts
             .device_backends
-            .unwrap_or_else(|| device_backends(&env));
+            .unwrap_or_else(|| device_backends(&initial_env));
         let core = Core::new(
             store,
             opts.harnesses,
             CoreOptions {
-                env,
+                env: initial_env,
                 config,
                 mcp_bridge: opts.mcp_bridge.clone(),
                 worktrees_dir: paths.worktrees_dir(),
@@ -116,6 +118,7 @@ impl Daemon {
                     std::sync::Arc::new(|url: &str| http::get_text(url, 1 << 20))
                         as loft_core::Fetcher
                 }),
+                env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },
         );
@@ -132,16 +135,34 @@ impl Daemon {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let web = web::Web::new(&paths, core.clone(), shutdown_tx.clone(), opts.web_bundle);
-        // Up (or refused, with the reason recorded) before we return, so a
-        // status asked at once is true; then it follows the config.
-        web.apply(&core.config().web).await;
-        let web_task = web.follow_config();
         let hub = conn::Hub {
             core: core.clone(),
             shutdown: shutdown_tx.clone(),
             web: Some(web.clone()),
         };
+        // Accept local UI clients immediately so the window connects without
+        // waiting on web access setup or the interactive login shell.
         let task = tokio::spawn(accept_loop(listener, hub, shutdown_rx, paths.clone()));
+        if opts.capture_login_env {
+            let core_env = core.clone();
+            tokio::spawn(async move {
+                if let Ok(fresh) = tokio::task::spawn_blocking(|| {
+                    loft_config::capture_login_env(Duration::from_secs(5))
+                })
+                .await
+                {
+                    save_env_cache(&env_cache, &fresh);
+                    core_env.update_env(Arc::new(fresh));
+                }
+                if let Some(tx) = env_ready_tx {
+                    let _ = tx.send(true);
+                }
+            });
+        }
+        // Up (or refused, with the reason recorded) before we return, so a
+        // status asked at once is true; then it follows the config.
+        web.apply(&core.config().web).await;
+        let web_task = web.follow_config();
         let cleanup_task = core.spawn_archive_cleanup();
         let prices_task = prices::spawn(core.clone(), paths.clone());
         let automations_task = core.spawn_automations();
@@ -276,4 +297,32 @@ fn device_backends(
         ];
     }
     loft_core::devices::system_backends(env)
+}
+
+fn load_env_cache(path: &std::path::Path) -> Option<std::collections::HashMap<String, String>> {
+    let bytes = std::fs::read(path).ok()?;
+    let map: std::collections::HashMap<String, String> = serde_json::from_slice(&bytes).ok()?;
+    (!map.is_empty()).then_some(map)
+}
+
+fn save_env_cache(path: &std::path::Path, env: &std::collections::HashMap<String, String>) {
+    let Ok(bytes) = serde_json::to_vec(env) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = File::options();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp) {
+        use std::io::Write as _;
+        if f.write_all(&bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }

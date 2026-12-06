@@ -167,7 +167,7 @@ impl Core {
             } => (None, Some((path, branch, base))),
             _ => return Ok(()),
         };
-        let env = self.opts().env.clone();
+        let env = self.env();
         let project = self
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
@@ -371,7 +371,7 @@ impl Core {
                 "wait for the turn to finish before opening a pull request",
             ));
         }
-        let env = self.opts().env.clone();
+        let env = self.env();
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""))
             .ok_or_else(|| {
                 ErrorBody::new(

@@ -164,6 +164,22 @@ const DAEMON_FILE: &str = if cfg!(windows) {
     "agentloftd"
 };
 
+/// Serialize stale-daemon restarts and cold daemon spawns per socket path so
+/// restoring multiple windows at launch never spawns duplicate `agentloftd`
+/// processes.
+fn spawn_lock(socket: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(socket.to_path_buf())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Connect, starting the daemon (detached) if nothing is listening.
 pub async fn connect_or_spawn(
     paths: &Paths,
@@ -173,6 +189,17 @@ pub async fn connect_or_spawn(
     capabilities: &[&str],
 ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)> {
     let socket = paths.socket_file();
+    // Fast lock-free path when a current daemon is already listening.
+    if let Ok(conn) = Client::connect_with(&socket, kind, build, capabilities).await
+        && !is_stale(conn.0.welcome(), daemon_bin)
+    {
+        return Ok(conn);
+    }
+
+    // Only one caller per socket restarts an outdated daemon or spawns a fresh one.
+    let lock = spawn_lock(&socket);
+    let _guard = lock.lock().await;
+
     if let Ok(conn) = Client::connect_with(&socket, kind, build, capabilities).await {
         if !is_stale(conn.0.welcome(), daemon_bin) {
             return Ok(conn);
@@ -195,22 +222,28 @@ pub async fn connect_or_spawn(
         // Wait for the old process itself to exit: it holds the home's lock
         // until it has stopped its agents, and the new daemon needs it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut wait_ms = 10u64;
         while process_alive(pid) {
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!("the outdated agentloftd (pid {pid}) didn't exit");
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            wait_ms = (wait_ms * 2).min(50);
         }
     }
     spawn_daemon(paths, daemon_bin)?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut wait_ms = 5u64;
     loop {
         match Client::connect_with(&socket, kind, build, capabilities).await {
             Ok(conn) => return Ok(conn),
             Err(err) if tokio::time::Instant::now() >= deadline => {
                 return Err(err).context("agentloftd did not come up within 10s");
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                wait_ms = (wait_ms * 2).min(40);
+            }
         }
     }
 }

@@ -214,6 +214,9 @@ pub struct CoreOptions {
     /// The program that runs voice models and its arguments
     /// (`agentloftd voice-engine`); `None`: no voice input (tests).
     pub voice_engine: Option<(PathBuf, Vec<String>)>,
+    /// Signals when background login-shell env capture has populated `Core`'s
+    /// live env (`None` when env is already ready at construction time).
+    pub env_ready: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 pub use agent_updates::Fetcher;
@@ -234,6 +237,7 @@ impl Default for CoreOptions {
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
+            env_ready: None,
         }
     }
 }
@@ -256,6 +260,13 @@ pub struct Core {
     pull_requests: pull_requests::PullRequests,
     /// Live config (starts as `opts.config`; replaced on reload).
     config: std::sync::RwLock<loft_config::Config>,
+    /// Live login environment (starts as `opts.env`; refreshed asynchronously
+    /// after cold daemon boot).
+    env: std::sync::RwLock<Arc<HashMap<String, String>>>,
+    /// `ProbeHarness` cache (short TTL, cleared on config reload/update/env refresh)
+    /// so multiple windows connecting at launch share one CLI probe.
+    harness_status_cache:
+        Mutex<HashMap<String, (std::time::Instant, loft_protocol::HarnessStatus)>>,
     /// `ListModels` answers per harness (probing Codex starts its CLI).
     models: Mutex<HashMap<String, Vec<loft_protocol::ModelInfo>>>,
     /// Harnesses whose `list_models` answered (with effort levels, which a
@@ -350,6 +361,8 @@ impl Core {
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
+            env: std::sync::RwLock::new(opts.env.clone()),
+            harness_status_cache: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
             commands: Mutex::new(HashMap::new()),
@@ -642,20 +655,19 @@ impl Core {
                 other => other,
             },
         };
+        let env = self.env();
         let hcfg = harness_config(&cfg, harness);
         let path = if hcfg.path != "auto" {
             let candidate = PathBuf::from(&hcfg.path);
             if candidate.exists() {
                 Some(candidate)
             } else {
-                let env = &self.opts.env;
                 loft_config::which(
                     &hcfg.path,
                     env.get("PATH").map(String::as_str).unwrap_or(""),
                 )
             }
         } else {
-            let env = &self.opts.env;
             loft_config::which(bin, env.get("PATH").map(String::as_str).unwrap_or(""))
         };
         path.ok_or_else(|| bin.to_owned())
@@ -665,9 +677,18 @@ impl Core {
     /// version, and whether a newer release is out on the channel it was
     /// installed from.
     async fn probe_harness(&self, harness: &HarnessId) -> CoreResult<Response> {
+        let base_env = self.env_async().await;
+        const PROBE_TTL: Duration = Duration::from_secs(60);
+        if let Some((at, status)) = lock(&self.harness_status_cache).get(harness.as_str())
+            && at.elapsed() < PROBE_TTL
+        {
+            return Ok(Response::HarnessStatus {
+                status: status.clone(),
+            });
+        }
         let path = self.harness_bin(harness);
         let hcfg = harness_config(&self.config(), harness);
-        let env = agent_env(&self.opts.env, &hcfg);
+        let env = agent_env(&base_env, &hcfg);
         let fetch = self.opts.fetch.clone();
         let latest = self.latest_releases.clone();
         let id = harness.as_str().to_owned();
@@ -730,6 +751,10 @@ impl Core {
         })
         .await
         .map_err(internal)?;
+        lock(&self.harness_status_cache).insert(
+            harness.as_str().to_owned(),
+            (std::time::Instant::now(), status.clone()),
+        );
         Ok(Response::HarnessStatus { status })
     }
 
@@ -763,10 +788,10 @@ impl Core {
     /// came from, then probe it again.
     async fn update_harness(&self, harness: &HarnessId) -> CoreResult<Response> {
         let failed = |msg: String| ErrorBody::new(ErrorCode::Internal, msg);
+        let env = self.env_async().await;
         let path = self
             .harness_bin(harness)
             .map_err(|bin| failed(format!("`{bin}` isn't installed")))?;
-        let env = self.opts.env.clone();
         let install = agent_updates::locate(harness.as_str(), &path, &env).ok_or_else(|| {
             failed("Agentloft can't tell how this agent was installed; update it the way you installed it.".into())
         })?;
@@ -829,6 +854,7 @@ impl Core {
         // A newer CLI may offer different models.
         lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
+        lock(&self.harness_status_cache).remove(harness.as_str());
         self.probe_harness(harness).await
     }
 
@@ -884,9 +910,10 @@ impl Core {
                 format!("unknown harness `{harness}`"),
             )
         })?;
+        let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), harness);
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&self.opts.env, &hcfg);
+        let env = agent_env(&base_env, &hcfg);
         let got = tokio::task::spawn_blocking(move || h.plan_limits(&env, binary))
             .await
             .map_err(internal)?
@@ -920,9 +947,10 @@ impl Core {
                 format!("unknown harness `{harness}`"),
             )
         })?;
+        let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), harness);
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&self.opts.env, &hcfg);
+        let env = agent_env(&base_env, &hcfg);
         let models = match tokio::task::spawn_blocking(move || h.list_models(&env, binary))
             .await
             .map_err(internal)?
@@ -967,9 +995,10 @@ impl Core {
                 format!("unknown harness `{harness}`"),
             )
         })?;
+        let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), harness);
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
-        let env = agent_env(&self.opts.env, &hcfg);
+        let env = agent_env(&base_env, &hcfg);
         let commands = tokio::task::spawn_blocking(move || h.list_commands(&env, binary, &cwd))
             .await
             .map_err(internal)?
@@ -993,13 +1022,41 @@ impl Core {
         lock(&self.models).clear();
         lock(&self.models_listed).clear();
         lock(&self.commands).clear();
+        lock(&self.harness_status_cache).clear();
         tracing::info!("config reloaded");
         Ok(Response::Ok)
     }
 
     /// The environment agents and tools run with (the login shell's).
     pub fn env(&self) -> Arc<HashMap<String, String>> {
-        self.opts().env.clone()
+        self.env.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Like [`Core::env`], waiting for first-run background login-shell capture
+    /// if no cached login env was available at daemon boot.
+    pub(crate) async fn env_async(&self) -> Arc<HashMap<String, String>> {
+        if let Some(mut rx) = self.opts.env_ready.clone()
+            && !*rx.borrow()
+        {
+            let _ = rx.wait_for(|ready| *ready).await;
+        }
+        self.env()
+    }
+
+    /// Atomically replace the live login environment (called when background
+    /// login-shell capture finishes after instant daemon boot).
+    pub fn update_env(&self, new_env: Arc<HashMap<String, String>>) {
+        let path_changed = {
+            let mut guard = self.env.write().unwrap_or_else(|e| e.into_inner());
+            let changed = guard.get("PATH") != new_env.get("PATH");
+            *guard = new_env;
+            changed
+        };
+        if path_changed {
+            lock(&self.harness_status_cache).clear();
+            lock(&self.models).clear();
+            lock(&self.models_listed).clear();
+        }
     }
 
     pub(crate) fn opts(&self) -> &CoreOptions {
@@ -1026,7 +1083,7 @@ impl Core {
                 s.running_turns()?,
                 s.open_requests()?,
                 s.in_progress_items()?,
-                s.threads()?,
+                s.threads_needing_recovery()?,
             ))
         })?;
         let now = now_ms();
@@ -1078,15 +1135,21 @@ impl Core {
         thread_id: &ThreadId,
         page: loft_protocol::ItemsPage,
     ) -> CoreResult<Response> {
-        let all = self.with_store(|s| {
-            s.thread(thread_id)?
-                .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
-            s.items(thread_id)
-        })?;
         let (mut items, older) = match page {
-            loft_protocol::ItemsPage::Steps { of } => (item_pages::steps(all, &of), false),
+            loft_protocol::ItemsPage::Steps { of } => {
+                let steps = self.with_store(|s| {
+                    s.thread(thread_id)?
+                        .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+                    s.subagent_items(thread_id, &of)
+                })?;
+                (steps, false)
+            }
             loft_protocol::ItemsPage::Before { ordinal } => {
-                let page = item_pages::page(all, Some(ordinal));
+                let page = self.with_store(|s| {
+                    s.thread(thread_id)?
+                        .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+                    load_item_page(s, thread_id, Some(ordinal))
+                })?;
                 (page.items, page.older)
             }
         };
@@ -1122,17 +1185,39 @@ impl Core {
         let snap = self.with_store(|s| {
             let seq = s.max_seq()?;
             Ok(match topic {
-                Topic::Workspace => Some(Snapshot::Workspace {
-                    seq,
-                    projects: s.projects()?,
-                    threads: s.threads()?,
-                    automations: s.automations()?,
-                }),
+                Topic::Workspace => {
+                    // Most threads carry identical ~20 KB slash command lists
+                    // (often >95% of the workspace payload). Keep commands only
+                    // on the newest thread per harness (fallback for new threads);
+                    // subscribed threads receive their full list in `Topic::Thread`.
+                    let mut seen_cmds = std::collections::HashSet::new();
+                    let threads = s
+                        .threads()?
+                        .into_iter()
+                        .map(|t| {
+                            let has_cmds =
+                                !t.slash_commands.is_empty() || !t.command_info.is_empty();
+                            if has_cmds && seen_cmds.insert(t.harness.as_str().to_owned()) {
+                                t
+                            } else if has_cmds {
+                                t.without_commands()
+                            } else {
+                                t
+                            }
+                        })
+                        .collect();
+                    Some(Snapshot::Workspace {
+                        seq,
+                        projects: s.projects()?,
+                        threads,
+                        automations: s.automations()?,
+                    })
+                }
                 Topic::Terminal(_) | Topic::Page(_) | Topic::Devices | Topic::Device(_) => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
                     Some(thread) => {
-                        let page = item_pages::page(s.items(id)?, None);
+                        let page = load_item_page(s, id, None)?;
                         Some(Snapshot::Thread {
                             seq,
                             queue: s.queue(id)?,
@@ -1442,7 +1527,7 @@ impl Core {
                 github,
             } => self.create_project(parent, name, github).await,
             Request::GitHubLogin => {
-                let env = self.opts().env.clone();
+                let env = self.env_async().await;
                 let login = worktrees::blocking(move || Ok(loft_git::github_login(&env)))
                     .await?
                     .unwrap_or_default();
@@ -1600,6 +1685,7 @@ impl Core {
                 if text.trim().is_empty() && attachments.is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
                 }
+                let _ = self.env_async().await;
                 let attachments = self.store_attachments(&thread_id, attachments).await?;
                 self.ensure_workspace(&thread_id, &text).await?;
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
@@ -1617,6 +1703,7 @@ impl Core {
                 if text.trim().is_empty() && attachments.is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
                 }
+                let _ = self.env_async().await;
                 let attachments = self.store_attachments(&thread_id, attachments).await?;
                 self.ensure_workspace(&thread_id, &text).await?;
                 self.thread_call(&thread_id, |reply| ThreadCmd::Steer {
@@ -1634,6 +1721,7 @@ impl Core {
                 if text.trim().is_empty() && attachments.is_empty() {
                     return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
                 }
+                let _ = self.env_async().await;
                 let attachments = self.store_attachments(&thread_id, attachments).await?;
                 self.ensure_workspace(&thread_id, &text).await?;
                 self.thread_call(&thread_id, |reply| ThreadCmd::Enqueue {
@@ -1802,12 +1890,13 @@ impl Core {
                     return Ok(Response::Terminal { terminal });
                 }
                 let dir = self.root_dir(&root)?;
+                let env = self.env_async().await;
                 let terminal = self.terminals.open(
                     &dir,
                     (cols, rows),
                     key,
                     command,
-                    &self.opts.env,
+                    &env,
                     self.bus.clone(),
                 )?;
                 Ok(Response::Terminal { terminal })
@@ -2438,7 +2527,7 @@ impl Core {
             dir = parent.join(format!("{slug}-{n}"));
             n += 1;
         }
-        let (at, env, title) = (dir.clone(), self.opts().env.clone(), name.clone());
+        let (at, env, title) = (dir.clone(), self.env_async().await, name.clone());
         let committed = worktrees::blocking(move || {
             loft_git::init_repo(&at)?;
             loft_git::first_commit(&at, &title, &env)
@@ -2450,7 +2539,7 @@ impl Core {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or(slug);
-            let (at, env) = (dir.clone(), self.opts().env.clone());
+            let (at, env) = (dir.clone(), self.env_async().await);
             if let Err(e) =
                 worktrees::blocking(move || loft_git::publish_github(&at, &repo, committed, &env))
                     .await
@@ -2492,7 +2581,7 @@ impl Core {
             loft_git::CloneSource::Url(source)
         };
         let dest = expand_tilde(&parent).join(source.name());
-        let (at, env) = (dest.clone(), self.opts().env.clone());
+        let (at, env) = (dest.clone(), self.env_async().await);
         worktrees::blocking(move || loft_git::clone_repo(&source, &at, &env)).await?;
         self.add_project(dest.to_string_lossy().into_owned(), None)
     }
@@ -2711,8 +2800,9 @@ impl Core {
         harness: HarnessId,
         model: Option<String>,
     ) -> CoreResult<Response> {
+        let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), &harness);
-        let env = agent_env(&self.opts.env, &hcfg);
+        let env = agent_env(&base_env, &hcfg);
         let name = match harness.as_str() {
             HarnessId::CLAUDE => "claude",
             HarnessId::CODEX => "codex",
@@ -3011,6 +3101,27 @@ fn probe_harness_auth(
                     hint: None,
                 });
             }
+            // Fast local check (~0.1ms) before spawning `claude auth status` (~400ms).
+            let claude_json = home.as_ref().map(|h| h.join(".claude.json"));
+            let email = claude_json
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| {
+                    v.pointer("/oauthAccount/emailAddress")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned)
+                });
+            let creds = home
+                .as_ref()
+                .is_some_and(|h| h.join(".claude").join(".credentials.json").is_file());
+            if email.is_some() || creds {
+                return Some(loft_protocol::HarnessAuth {
+                    signed_in: true,
+                    account: email,
+                    login_command: Some("claude auth login".into()),
+                    hint: None,
+                });
+            }
             if let Some(out) = quick_cli_output(binary, &["auth", "status"], env)
                 && out.status.success()
             {
@@ -3030,24 +3141,11 @@ fn probe_harness_auth(
                     });
                 }
             }
-            let claude_json = home.as_ref().map(|h| h.join(".claude.json"));
-            let email = claude_json
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| {
-                    v.pointer("/oauthAccount/emailAddress")
-                        .and_then(|s| s.as_str())
-                        .map(str::to_owned)
-                });
-            let creds = home
-                .as_ref()
-                .is_some_and(|h| h.join(".claude").join(".credentials.json").is_file());
-            let signed_in = email.is_some() || creds;
             Some(loft_protocol::HarnessAuth {
-                signed_in,
-                account: email,
+                signed_in: false,
+                account: None,
                 login_command: Some("claude auth login".into()),
-                hint: (!signed_in).then(|| "Run `claude auth login` to sign in.".into()),
+                hint: Some("Run `claude auth login` to sign in.".into()),
             })
         }
         HarnessId::CODEX => {
@@ -3224,6 +3322,37 @@ pub(crate) fn session_env(
         env.insert("PATH".into(), path);
     }
     env
+}
+
+/// Load a thread's item page without deserializing off-page subagent items.
+fn load_item_page(
+    s: &Store,
+    id: &ThreadId,
+    before: Option<u64>,
+) -> anyhow::Result<item_pages::Page> {
+    if before.is_none() && s.items_count(id)? <= item_pages::WHOLE_UP_TO {
+        return Ok(item_pages::page(s.items(id)?, None));
+    }
+    let top = s.top_level_items(id)?;
+    let mut page = item_pages::page_trimmed(top, before);
+    let shown: std::collections::HashSet<ItemId> =
+        page.items.iter().map(|i| i.id.clone()).collect();
+    if !shown.is_empty() {
+        let mut added = false;
+        for parent in s.subagent_parents(id)? {
+            if shown.contains(&parent) {
+                let tail = item_pages::subagent_tail(s.subagent_items(id, &parent)?);
+                if !tail.is_empty() {
+                    page.items.extend(tail);
+                    added = true;
+                }
+            }
+        }
+        if added {
+            page.items.sort_by_key(|i| i.ordinal);
+        }
+    }
+    Ok(page)
 }
 
 fn expand_tilde(path: &str) -> PathBuf {

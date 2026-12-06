@@ -304,7 +304,7 @@ impl Core {
                 ));
             }
         }
-        let env = self.opts.env.clone();
+        let env = self.env_async().await;
         let mut results = Vec::with_capacity(checks.len());
         for spec in checks {
             let started = std::time::Instant::now();

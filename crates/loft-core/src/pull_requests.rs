@@ -489,7 +489,7 @@ impl Core {
         if dir.is_none() && !target.starts_with("https://") {
             return;
         }
-        let env = self.opts().env.clone();
+        let env = self.env_async().await;
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""));
         let asked = match gh {
             Some(gh) => gh_pr_view(&gh, dir.as_deref(), &target, &env).await,
@@ -541,7 +541,7 @@ impl Core {
             ));
         };
         let dir = folder(&thread);
-        let env = self.opts().env.clone();
+        let env = self.env_async().await;
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""))
             .ok_or_else(|| ErrorBody::new(ErrorCode::BadRequest, "gh CLI is not installed"))?;
 
@@ -644,7 +644,7 @@ impl Core {
                 "project directory not found",
             ));
         }
-        let env = self.opts().env.clone();
+        let env = self.env_async().await;
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""))
             .ok_or_else(|| ErrorBody::new(ErrorCode::BadRequest, "gh CLI is not installed"))?;
         let limit_s = limit.unwrap_or(30).clamp(1, 100).to_string();

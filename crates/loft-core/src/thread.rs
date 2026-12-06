@@ -1487,7 +1487,7 @@ impl ThreadActor {
         )?;
         let item_id = item.id.clone();
         self.core.commit(vec![Event::ItemUpserted { item }])?;
-        let env = self.core.opts().env.clone();
+        let env = self.core.env();
         // A login shell, so the script sees what the user's terminal does;
         // `cmd /C` on Windows.
         let (shell, flag) = if cfg!(windows) {

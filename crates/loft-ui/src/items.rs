@@ -481,6 +481,10 @@ pub fn render_row(
 ) -> AnyElement {
     // A view's page is made the first time its row is drawn.
     crate::view::ensure(thread, store, ix, window, cx);
+    // Lazily parse Markdown only when an assistant reply enters the viewport.
+    if thread.read(cx).needs_markdown_for_row(ix) {
+        thread.update(cx, |s, cx| s.ensure_markdown_for_row(ix, cx));
+    }
     let state = thread.read(cx);
     let (Some(model), Some(row)) = (state.model.as_ref(), state.rows.get(ix)) else {
         return div().into_any_element();

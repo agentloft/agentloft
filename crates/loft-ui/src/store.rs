@@ -808,19 +808,20 @@ impl AppStore {
             self.ask_where_things_are_there(&client, cx);
         }
         self.client = Some(client);
-        self.probe_harnesses(cx);
-        // Model pickers (Codex asks its CLI; answers are cached daemon-side).
         self.models_loading.clear();
-        for harness in [
-            HarnessId::CLAUDE,
-            HarnessId::CODEX,
-            HarnessId::OPENCODE,
-            HarnessId::GEMINI,
-            HarnessId::ANTIGRAVITY,
-            HarnessId::KIRO,
-        ] {
-            self.fetch_models(HarnessId(harness.into()), cx);
-        }
+        // Let the workspace and selected thread paint first before kicking off
+        // CLI probes and model queries (each spawns agent subprocesses).
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                if matches!(store.conn, ConnState::Connected) {
+                    store.probe_harnesses(cx);
+                }
+            });
+        })
+        .detach();
         // Pages: the ones the daemon still has are watched again; after a
         // restart its browser is gone, and each view opens a new page.
         self.page_subs.clear();
@@ -1071,8 +1072,14 @@ impl AppStore {
             };
             self.request_result(body, cx, move |store, result, cx| {
                 if let Ok(Response::HarnessStatus { status }) = result {
+                    let installed = status.installed;
                     store.harness_status.insert(harness.clone(), status);
                     store.notice_update(&harness, cx);
+                    // Only query models for installed, enabled agents (avoids
+                    // spawning ACP servers for missing or disabled CLIs).
+                    if installed && !store.disabled_agents.contains(harness.as_str()) {
+                        store.ensure_models(harness, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -3979,31 +3986,12 @@ impl ThreadState {
         self.steps_asked.clear();
         self.loading_older = false;
         // Views keep their state across a reconnect: only those whose item
-        // is gone are dropped.
+        // is gone are dropped. Markdown documents are built lazily when rows
+        // scroll into view (`ensure_markdown_for_row`) so opening long threads
+        // never blocks the UI thread parsing hundreds of off-screen replies.
         self.views
             .retain(|id, _| model.items.iter().any(|i| &i.id == id));
-        for item in &model.items {
-            self.sync_markdown(&item.id, &item.body, cx);
-            self.sync_view(item, cx);
-        }
         self.model = Some(model);
-        // Paths in the replies, now the thread's folder is known.
-        if self.elsewhere {
-            let replies: Vec<(ItemId, String)> = self
-                .model
-                .iter()
-                .flat_map(|m| &m.items)
-                .filter_map(|i| match &i.body {
-                    ItemBody::AssistantMessage { text } if text.contains('`') => {
-                        Some((i.id.clone(), text.clone()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            for (id, text) in replies {
-                self.ask_which_are_files(&id, &text, cx);
-            }
-        }
         self.rebuild_rows();
         self.ensure_ticker(cx);
         self.fetch_turn_diffs(cx);
@@ -4040,7 +4028,9 @@ impl ThreadState {
         let changed = match &env.event {
             Event::ItemUpserted { item } => {
                 self.last_activity = Some(web_time::Instant::now());
-                self.sync_markdown(&item.id, &item.body, cx);
+                if self.markdown.contains_key(&item.id) || item.status == ItemStatus::InProgress {
+                    self.sync_markdown(&item.id, &item.body, cx);
+                }
                 self.sync_view(item, cx);
                 Some(item.id.clone())
             }
@@ -4164,6 +4154,65 @@ impl ThreadState {
             self.scroller.update(cx, |s, cx| {
                 s.remeasure_items(row..row + 1, cx);
             });
+        }
+    }
+
+    /// Cheap read-only check before calling [`Self::ensure_markdown_for_row`].
+    pub(crate) fn needs_markdown_for_row(&self, row_ix: usize) -> bool {
+        let (Some(model), Some(Row::Item(i))) = (self.model.as_ref(), self.rows.get(row_ix)) else {
+            return false;
+        };
+        let Some(item) = model.items.get(*i) else {
+            return false;
+        };
+        matches!(item.body, ItemBody::AssistantMessage { .. })
+            && !self.markdown.contains_key(&item.id)
+    }
+
+    /// Lazily parse and cache the Markdown `TextViewState` for a visible row.
+    pub(crate) fn ensure_markdown_for_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(&Row::Item(i)) = self.rows.get(row_ix) else {
+            return;
+        };
+        let Some((id, text)) = self
+            .model
+            .as_ref()
+            .and_then(|m| m.items.get(i))
+            .and_then(|item| match &item.body {
+                ItemBody::AssistantMessage { text } if !self.markdown.contains_key(&item.id) => {
+                    Some((item.id.clone(), text.clone()))
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        Self::sync_markdown_text(&mut self.markdown, &id, &text, cx);
+        if text.contains('`') {
+            self.ask_which_are_files(&id, &text, cx);
+        }
+    }
+
+    /// Lazily parse Markdown for visible assistant messages of a subagent tab.
+    pub(crate) fn ensure_markdown_for_parent(&mut self, parent: &ItemId, cx: &mut Context<Self>) {
+        let missing: Vec<(ItemId, String)> = self
+            .model
+            .as_ref()
+            .into_iter()
+            .flat_map(|m| &m.items)
+            .filter(|i| i.parent_id.as_ref() == Some(parent))
+            .filter_map(|item| match &item.body {
+                ItemBody::AssistantMessage { text } if !self.markdown.contains_key(&item.id) => {
+                    Some((item.id.clone(), text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, text) in missing {
+            Self::sync_markdown_text(&mut self.markdown, &id, &text, cx);
+            if text.contains('`') {
+                self.ask_which_are_files(&id, &text, cx);
+            }
         }
     }
 
