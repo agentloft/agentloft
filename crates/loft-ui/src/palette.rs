@@ -4,7 +4,8 @@
 use crate::panel::Tab;
 use crate::workspace::QuoteSelection;
 use crate::workspace::{
-    AddProject, ConnectToComputer, Interrupt, NewChat, NewTab, NewThread, NewWindow, OpenSettings,
+    AddProject, ConnectToComputer, Interrupt, NewChat, NewTab, NewThread, NewWindow, OpenBoard,
+    OpenBtw, OpenContextInspector, OpenInbox, OpenIssues, OpenPromptLibrary, OpenSettings,
     ShowBrowser, ShowChanges, ShowDevice, ShowFiles, ShowTerminal, TogglePanel, ToggleSidebar,
     ToggleTerminal, ToggleTheme, WorkspaceView, harness_name,
 };
@@ -525,6 +526,14 @@ fn build(
                     v.store.update(cx, |s, cx| s.create_pull_request(id, cx));
                 },
             ));
+            if t.pull_request.is_some() {
+                items.push(entry(
+                    "Inspect pull request / fix CI & reviews",
+                    IconName::GitPullRequest,
+                    None,
+                    |v, window, cx| v.open_pr_dialog(window, cx),
+                ));
+            }
             if t.landed {
                 let id = t.id.clone();
                 items.push(entry(
@@ -563,7 +572,55 @@ fn build(
         groups.push(("This thread".to_owned(), Rc::new(items)));
     }
 
+    let inbox_count = crate::inbox::attention_count(store);
+    let inbox_label = if inbox_count > 0 {
+        format!("Needs-attention inbox ({inbox_count})")
+    } else {
+        "Needs-attention inbox".to_owned()
+    };
     let mut app = vec![
+        entry(
+            inbox_label,
+            IconName::Inbox,
+            Some(Box::new(OpenInbox)),
+            |v, _, cx| v.open_inbox(cx),
+        ),
+        entry(
+            "Kanban thread board",
+            IconName::Columns3,
+            Some(Box::new(OpenBoard)),
+            |v, _, cx| v.open_board(cx),
+        ),
+        entry(
+            "Quick side-chat (/btw)…",
+            IconName::Sparkles,
+            Some(Box::new(OpenBtw)),
+            |v, window, cx| v.open_btw(None, window, cx),
+        ),
+        entry(
+            "Rules, skills & MCP servers…",
+            IconName::Layers,
+            Some(Box::new(OpenContextInspector)),
+            |v, window, cx| v.open_context_inspector(window, cx),
+        ),
+        entry(
+            "Start thread from GitHub issue…",
+            IconName::CircleDot,
+            Some(Box::new(OpenIssues)),
+            |v, window, cx| v.open_issue_picker(window, cx),
+        ),
+        entry(
+            "Prompt library…",
+            IconName::BookOpen,
+            Some(Box::new(OpenPromptLibrary)),
+            |v, window, cx| v.open_prompt_library(false, window, cx),
+        ),
+        entry(
+            "Save current draft as prompt…",
+            IconName::BookmarkPlus,
+            None,
+            |v, window, cx| v.open_prompt_library(true, window, cx),
+        ),
         entry(
             "New thread",
             IconName::SquarePen,

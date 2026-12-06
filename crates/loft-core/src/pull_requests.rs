@@ -6,8 +6,9 @@
 use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, lock};
 use loft_protocol::{
-    ChecksState, Event, PullRequest, PullRequestChecks, PullRequestState, Response, ReviewDecision,
-    Thread, ThreadId, ThreadStatus, ThreadWorkspace,
+    ChecksState, ErrorBody, ErrorCode, Event, GitHubIssue, ProjectId, PullRequest,
+    PullRequestCheckDetail, PullRequestChecks, PullRequestDetails, PullRequestReviewComment,
+    PullRequestState, Response, ReviewDecision, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
 };
 use loft_store::now_ms;
 use serde_json::Value;
@@ -525,6 +526,513 @@ impl Core {
             }
         }
     }
+
+    /// Detailed PR inspection: individual CI checks (with failed GitHub Actions
+    /// log tails) and unresolved review comments / threads.
+    pub(crate) async fn pull_request_details(
+        self: &Arc<Self>,
+        id: &ThreadId,
+    ) -> CoreResult<PullRequestDetails> {
+        let thread = self.load_thread(id)?;
+        let Some(target) = target(&thread) else {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                "this thread has no pull request or branch",
+            ));
+        };
+        let dir = folder(&thread);
+        let env = self.opts().env.clone();
+        let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""))
+            .ok_or_else(|| ErrorBody::new(ErrorCode::BadRequest, "gh CLI is not installed"))?;
+
+        // 1. Fetch PR summary + full statusCheckRollup + reviews + comments.
+        let mut cmd = tokio::process::Command::new(&gh);
+        cmd.env_clear()
+            .envs(env.as_ref())
+            .env("GH_PROMPT_DISABLED", "1")
+            .args([
+                "pr",
+                "view",
+                &target,
+                "--json",
+                "number,url,title,state,isDraft,statusCheckRollup,reviewDecision,headRefOid,reviews,comments",
+            ])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(dir) = &dir {
+            cmd.current_dir(dir);
+        }
+        let out = tokio::time::timeout(GH_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| ErrorBody::new(ErrorCode::Internal, "gh pr view timed out"))?
+            .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("couldn't run gh: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                if err.is_empty() {
+                    "pull request not found".into()
+                } else {
+                    err
+                },
+            ));
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let pr = parse(&raw, now_ms())
+            .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("parse pr: {e}")))?;
+        self.set_pull_request(id, pr.clone()).await;
+
+        let val: Value = serde_json::from_str(raw.trim()).unwrap_or(Value::Null);
+        let mut check_pairs =
+            parse_check_details(val.get("statusCheckRollup").unwrap_or(&Value::Null));
+
+        // 2. Fetch failed log tails for up to 3 unique failing GitHub Actions runs.
+        let mut run_logs: HashMap<String, String> = HashMap::new();
+        for (check, run_id) in &check_pairs {
+            if check.state != ChecksState::Failing || run_logs.len() >= 3 {
+                continue;
+            }
+            let Some(run_id) = run_id else { continue };
+            if run_logs.contains_key(run_id) {
+                continue;
+            }
+            if let Some(log) = gh_failed_run_log(&gh, dir.as_deref(), run_id, &env).await {
+                run_logs.insert(run_id.clone(), log);
+            }
+        }
+        let checks: Vec<PullRequestCheckDetail> = check_pairs
+            .drain(..)
+            .map(|(mut detail, run_id)| {
+                if detail.state == ChecksState::Failing
+                    && let Some(rid) = run_id
+                {
+                    detail.failed_log = run_logs.get(&rid).cloned();
+                }
+                detail
+            })
+            .collect();
+
+        // 3. Fetch inline review threads via GraphQL; fall back to reviews/comments.
+        let mut comments = gh_review_threads(&gh, dir.as_deref(), &pr.url, pr.number, &env)
+            .await
+            .unwrap_or_default();
+        if comments.is_empty() {
+            comments = parse_fallback_reviews(&val);
+        }
+
+        Ok(PullRequestDetails {
+            pr,
+            checks,
+            comments,
+        })
+    }
+
+    /// List open GitHub issues for `project_id`'s repository via `gh issue list`.
+    pub(crate) async fn list_issues(
+        &self,
+        project_id: &ProjectId,
+        query: Option<&str>,
+        limit: Option<u32>,
+    ) -> CoreResult<Vec<GitHubIssue>> {
+        let project = self
+            .with_store(|s| s.project(project_id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+        let dir = PathBuf::from(&project.root_path);
+        if !dir.is_dir() {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                "project directory not found",
+            ));
+        }
+        let env = self.opts().env.clone();
+        let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""))
+            .ok_or_else(|| ErrorBody::new(ErrorCode::BadRequest, "gh CLI is not installed"))?;
+        let limit_s = limit.unwrap_or(30).clamp(1, 100).to_string();
+        let mut args = vec![
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            &limit_s,
+            "--json",
+            "number,title,body,url,author,labels,state",
+        ];
+        let trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(q) = trimmed {
+            args.push("--search");
+            args.push(q);
+        }
+        let mut cmd = tokio::process::Command::new(&gh);
+        cmd.current_dir(&dir)
+            .env_clear()
+            .envs(env.as_ref())
+            .env("GH_PROMPT_DISABLED", "1")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(GH_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| ErrorBody::new(ErrorCode::Internal, "gh issue list timed out"))?
+            .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("couldn't run gh: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                if err.is_empty() {
+                    "gh issue list failed".into()
+                } else {
+                    err
+                },
+            ));
+        }
+        parse_issues(&String::from_utf8_lossy(&out.stdout))
+            .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("parse issues: {e}")))
+    }
+}
+
+const MAX_LOG_CHARS: usize = 4_000;
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max {
+        return trimmed.to_owned();
+    }
+    let skip = count - max;
+    let start = trimmed
+        .char_indices()
+        .nth(skip)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    format!("…(truncated)…\n{}", &trimmed[start..])
+}
+
+fn actions_run_id(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("/actions/runs/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_owned())
+}
+
+fn parse_check_details(rollup: &Value) -> Vec<(PullRequestCheckDetail, Option<String>)> {
+    let Some(entries) = rollup.as_array() else {
+        return Vec::new();
+    };
+    let mut latest: HashMap<String, &Value> = HashMap::new();
+    let mut unnamed = Vec::new();
+    for entry in entries {
+        match check_key(entry) {
+            Some(key) => {
+                let newer = latest
+                    .get(&key)
+                    .is_none_or(|known| text(entry, "startedAt") >= text(known, "startedAt"));
+                if newer {
+                    latest.insert(key, entry);
+                }
+            }
+            None => unnamed.push(entry),
+        }
+    }
+    let mut out = Vec::new();
+    for entry in latest.into_values().chain(unnamed) {
+        let Some(state) = check_state(entry) else {
+            continue;
+        };
+        let name = {
+            let n = text(entry, "name");
+            if !n.is_empty() {
+                n.to_owned()
+            } else {
+                let c = text(entry, "context");
+                if !c.is_empty() {
+                    c.to_owned()
+                } else {
+                    "check".to_owned()
+                }
+            }
+        };
+        let url_s = {
+            let d = text(entry, "detailsUrl");
+            if !d.is_empty() {
+                Some(d.to_owned())
+            } else {
+                let t = text(entry, "targetUrl");
+                (!t.is_empty()).then(|| t.to_owned())
+            }
+        };
+        let workflow = {
+            let w = text(entry, "workflowName");
+            (!w.is_empty()).then(|| w.to_owned())
+        };
+        let run_id = url_s.as_deref().and_then(actions_run_id);
+        out.push((
+            PullRequestCheckDetail {
+                name,
+                state,
+                url: url_s,
+                workflow,
+                failed_log: None,
+            },
+            run_id,
+        ));
+    }
+    out.sort_by_key(|(c, _)| {
+        let rank = match c.state {
+            ChecksState::Failing => 0u8,
+            ChecksState::Pending => 1,
+            ChecksState::Passing => 2,
+        };
+        (rank, c.name.to_lowercase())
+    });
+    out
+}
+
+async fn gh_failed_run_log(
+    gh: &Path,
+    dir: Option<&Path>,
+    run_id: &str,
+    env: &HashMap<String, String>,
+) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(gh);
+    cmd.env_clear()
+        .envs(env)
+        .env("GH_PROMPT_DISABLED", "1")
+        .args(["run", "view", run_id, "--log-failed"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let log = String::from_utf8_lossy(&out.stdout);
+    let trimmed = log.trim();
+    (!trimmed.is_empty()).then(|| tail_chars(trimmed, MAX_LOG_CHARS))
+}
+
+fn owner_repo_from_pr_url(url: &str) -> Option<(String, String)> {
+    let after = url.split("://").nth(1)?;
+    let mut parts = after.split('/');
+    let _host = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    (!owner.is_empty() && !repo.is_empty()).then(|| (owner.to_owned(), repo.to_owned()))
+}
+
+async fn gh_review_threads(
+    gh: &Path,
+    dir: Option<&Path>,
+    pr_url: &str,
+    number: u64,
+    env: &HashMap<String, String>,
+) -> Option<Vec<PullRequestReviewComment>> {
+    let (owner, repo) = owner_repo_from_pr_url(pr_url)?;
+    const QUERY: &str = r#"
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 50) {
+        nodes {
+          id
+          isResolved
+          path
+          line
+          comments(first: 10) {
+            nodes {
+              id
+              body
+              url
+              author { login }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+    let mut cmd = tokio::process::Command::new(gh);
+    cmd.env_clear()
+        .envs(env)
+        .env("GH_PROMPT_DISABLED", "1")
+        .args([
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={QUERY}"),
+            "-F",
+            &format!("owner={owner}"),
+            "-F",
+            &format!("repo={repo}"),
+            "-F",
+            &format!("number={number}"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    Some(parse_graphql_review_threads(&v))
+}
+
+fn parse_graphql_review_threads(v: &Value) -> Vec<PullRequestReviewComment> {
+    let Some(nodes) = v
+        .pointer("/data/repository/pullRequest/reviewThreads/nodes")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for thread in nodes {
+        let resolved = thread
+            .get("isResolved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let path = thread
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let line = thread
+            .get("line")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        let Some(comments) = thread.pointer("/comments/nodes").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut combined = Vec::new();
+        let mut first_author = String::new();
+        let mut first_id = thread
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut first_url = None;
+        for c in comments {
+            let body = text(c, "body").trim();
+            if body.is_empty() {
+                continue;
+            }
+            let author = c
+                .pointer("/author/login")
+                .and_then(Value::as_str)
+                .unwrap_or("reviewer");
+            if first_author.is_empty() {
+                first_author = author.to_owned();
+                if let Some(cid) = c.get("id").and_then(Value::as_str) {
+                    first_id = cid.to_owned();
+                }
+                first_url = c
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                combined.push(body.to_owned());
+            } else {
+                combined.push(format!("@{author}: {body}"));
+            }
+        }
+        if !combined.is_empty() {
+            out.push(PullRequestReviewComment {
+                id: first_id,
+                author: first_author,
+                path,
+                line,
+                body: combined.join("\n\n"),
+                url: first_url,
+                resolved,
+            });
+        }
+    }
+    out
+}
+
+fn parse_fallback_reviews(v: &Value) -> Vec<PullRequestReviewComment> {
+    let mut out = Vec::new();
+    if let Some(reviews) = v.get("reviews").and_then(Value::as_array) {
+        for (i, r) in reviews.iter().enumerate() {
+            let body = text(r, "body").trim();
+            if body.is_empty() {
+                continue;
+            }
+            let author = r
+                .pointer("/author/login")
+                .and_then(Value::as_str)
+                .unwrap_or("reviewer")
+                .to_owned();
+            out.push(PullRequestReviewComment {
+                id: format!("review-{i}"),
+                author,
+                path: None,
+                line: None,
+                body: body.to_owned(),
+                url: r
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                resolved: false,
+            });
+        }
+    }
+    out
+}
+
+fn parse_issues(json: &str) -> anyhow::Result<Vec<GitHubIssue>> {
+    let v: Value = serde_json::from_str(json.trim())?;
+    let Some(arr) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(number) = item.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let url = text(item, "url").to_owned();
+        if url.is_empty() {
+            continue;
+        }
+        let title = text(item, "title").chars().take(TITLE_MAX).collect();
+        let body = text(item, "body").to_owned();
+        let author = item
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let state = text(item, "state").to_owned();
+        let labels = item
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|ls| {
+                ls.iter()
+                    .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(GitHubIssue {
+            number,
+            title,
+            body,
+            url,
+            author,
+            labels,
+            state,
+        });
+    }
+    Ok(out)
 }
 
 // Their `gh` is a shell script.
@@ -1174,5 +1682,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_pr_checks_review_threads_and_issues() {
+        let rollup = serde_json::json!([
+            {"__typename": "CheckRun", "name": "cargo test", "workflowName": "CI",
+             "status": "COMPLETED", "conclusion": "FAILURE",
+             "detailsUrl": "https://github.com/acme/repo/actions/runs/987654/job/1"},
+            {"__typename": "CheckRun", "name": "fmt", "workflowName": "CI",
+             "status": "COMPLETED", "conclusion": "SUCCESS",
+             "detailsUrl": "https://github.com/acme/repo/actions/runs/987654/job/2"}
+        ]);
+        let details = parse_check_details(&rollup);
+        assert_eq!(details.len(), 2);
+        // Failing checks sort first.
+        assert_eq!(details[0].0.name, "cargo test");
+        assert_eq!(details[0].0.state, ChecksState::Failing);
+        assert_eq!(details[0].1.as_deref(), Some("987654"));
+        assert_eq!(details[1].0.name, "fmt");
+        assert_eq!(details[1].0.state, ChecksState::Passing);
+
+        let gql = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": [
+                                {
+                                    "id": "T1",
+                                    "isResolved": false,
+                                    "path": "src/main.rs",
+                                    "line": 42,
+                                    "comments": {
+                                        "nodes": [
+                                            {"id": "C1", "body": "Handle None here", "url": "https://github.com/acme/repo/pull/1#r1", "author": {"login": "alice"}},
+                                            {"id": "C2", "body": "Good catch", "url": "https://github.com/acme/repo/pull/1#r2", "author": {"login": "bob"}}
+                                        ]
+                                    }
+                                },
+                                {
+                                    "id": "T2",
+                                    "isResolved": true,
+                                    "path": "README.md",
+                                    "line": 10,
+                                    "comments": {
+                                        "nodes": [
+                                            {"id": "C3", "body": "Typo", "url": null, "author": {"login": "alice"}}
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let threads = parse_graphql_review_threads(&gql);
+        assert_eq!(threads.len(), 2);
+        assert!(!threads[0].resolved);
+        assert_eq!(threads[0].path.as_deref(), Some("src/main.rs"));
+        assert_eq!(threads[0].line, Some(42));
+        assert!(threads[0].body.contains("Handle None here"));
+        assert!(threads[0].body.contains("@bob: Good catch"));
+        assert!(threads[1].resolved);
+
+        let issues_json = r#"[
+            {"number": 7, "title": "Fix dark mode", "body": "Text contrast is low", "url": "https://github.com/acme/repo/issues/7", "author": {"login": "dana"}, "labels": [{"name": "bug"}, {"name": "ui"}], "state": "OPEN"}
+        ]"#;
+        let issues = parse_issues(issues_json).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 7);
+        assert_eq!(issues[0].author, "dana");
+        assert_eq!(issues[0].labels, vec!["bug", "ui"]);
+
+        assert_eq!(tail_chars("abcdef", 10), "abcdef");
+        assert!(tail_chars("abcdefghij", 4).ends_with("ghij"));
     }
 }

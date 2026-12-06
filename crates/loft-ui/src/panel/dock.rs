@@ -296,6 +296,43 @@ impl WorkbenchPanel {
                 })
         };
         let (new_id, move_id) = (thread_id.clone(), thread_id.clone());
+        let ports: Vec<loft_protocol::ListeningPort> = self.thread_ports(&thread_id).to_vec();
+        let mut port_pills = h_flex().gap_1().items_center().flex_none();
+        for port in ports.into_iter().take(4) {
+            let url = port.url.clone();
+            let tip = if port.process.is_empty() {
+                format!("{} — Open in browser panel", port.url)
+            } else {
+                format!("{} ({}) — Open in browser panel", port.url, port.process)
+            };
+            port_pills = port_pills.child(
+                h_flex()
+                    .id(SharedString::from(format!("dock-port-{}", port.port)))
+                    .gap_1()
+                    .items_center()
+                    .px_1p5()
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .bg(p.success.opacity(0.14))
+                    .text_color(p.success)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.success.opacity(0.24)))
+                    .child(div().size(px(6.)).rounded_full().bg(p.success))
+                    .child(format!(":{}", port.port))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .claims_press()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let url = url.clone();
+                        this.store.update(cx, |_, cx| {
+                            cx.emit(crate::store::StoreEvent::Browse { url })
+                        });
+                    })),
+            );
+        }
         let strip = h_flex()
             .h(px(34.))
             .flex_shrink_0()
@@ -312,6 +349,7 @@ impl WorkbenchPanel {
                 )),
             )
             .child(div().flex_1())
+            .child(port_pills)
             .when(!dock.is_empty(), |d| {
                 d.child(
                     button("dock-to-panel", IconName::PanelRight, "Move to side panel").on_click(

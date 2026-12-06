@@ -127,7 +127,7 @@ impl Core {
         let a = self.load_automation(id)?;
         let thread = self.start_run(&a).await?;
         let mut a = self.load_automation(id)?;
-        a.last_run_at_ms = Some(thread.created_at_ms);
+        a.last_run_at_ms = Some(now_ms());
         a.last_thread_id = Some(thread.id.clone());
         a.last_error = None;
         self.commit(vec![Event::AutomationUpdated { automation: a }])?;
@@ -250,8 +250,24 @@ impl Core {
             .min()
     }
 
-    /// A run: a new thread in the automation's project, sent its prompt.
+    /// A run: sends the prompt into the previous run's thread when
+    /// `reuse_thread` is enabled and that thread is still active, otherwise
+    /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
+        if a.spec.reuse_thread
+            && let Some(prev_id) = &a.last_thread_id
+            && let Some(prev) = self.with_store(|s| s.thread(prev_id))?
+            && prev.status != ThreadStatus::Archived
+            && prev.project_id == a.spec.project_id
+        {
+            Box::pin(self.handle(Request::SendMessage {
+                thread_id: prev_id.clone(),
+                text: a.spec.prompt.clone(),
+                attachments: Vec::new(),
+            }))
+            .await?;
+            return Ok(self.with_store(|s| s.thread(prev_id))?.unwrap_or(prev));
+        }
         let project = self
             .with_store(|s| s.project(&a.spec.project_id))?
             .ok_or_else(|| bad("its project is gone"))?;

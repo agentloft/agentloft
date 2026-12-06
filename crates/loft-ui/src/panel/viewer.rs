@@ -14,10 +14,10 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, FontWeight, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
-    Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, Focusable as _, FontWeight,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{FileContent, FsRoot, Request, Response};
 use std::sync::Arc;
@@ -62,12 +62,20 @@ pub struct FileViewer {
     /// Listening to the document shown: for notes left on it, and to draw
     /// the header again when it changes (its Annotate button comes and goes).
     doc_events: Vec<Subscription>,
+    /// Inline editing state for relative text files inside the workspace.
+    editing: bool,
+    edit_state: Option<Entity<EditorState>>,
+    edit_original: String,
+    saving: bool,
+    save_error: Option<String>,
 }
 
 /// What a viewer tells the panel.
 pub enum ViewerEvent {
     /// A note left on the document it shows.
     Note(DocNote),
+    /// The file was saved inline (changes view can refresh).
+    Saved,
 }
 
 impl EventEmitter<ViewerEvent> for FileViewer {}
@@ -92,6 +100,11 @@ impl FileViewer {
             pending: None,
             shown: None,
             doc_events: Vec::new(),
+            editing: false,
+            edit_state: None,
+            edit_original: String::new(),
+            saving: false,
+            save_error: None,
         };
         this.reload(window, cx);
         this
@@ -118,6 +131,106 @@ impl FileViewer {
     fn force_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = None;
         self.reload(window, cx);
+    }
+
+    fn can_edit(&self) -> bool {
+        if self.truncated || self.rel_path.starts_with('/') || self.rel_path.starts_with("~/") {
+            return false;
+        }
+        matches!(
+            self.content,
+            Content::Code(_) | Content::Markdown { .. } | Content::Html { .. }
+        )
+    }
+
+    fn current_text(&self, cx: &gpui_kit::App) -> Option<String> {
+        match &self.content {
+            Content::Code(editor) => Some(editor.read(cx).value().to_string()),
+            Content::Markdown { text, .. } | Content::Html { text, .. } => Some(text.to_string()),
+            _ => None,
+        }
+    }
+
+    fn start_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.current_text(cx) else {
+            return;
+        };
+        let lang = language_for(&self.rel_path).to_owned();
+        let initial = text.clone();
+        let state = cx.new(|cx| {
+            let mut s = EditorState::new(window, cx)
+                .language(lang)
+                .line_number(true)
+                .soft_wrap(false);
+            s.set_value(initial, window, cx);
+            s
+        });
+        let focus = state.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.edit_original = text;
+        self.edit_state = Some(state);
+        self.editing = true;
+        self.save_error = None;
+        cx.notify();
+    }
+
+    fn cancel_editing(&mut self, cx: &mut Context<Self>) {
+        self.editing = false;
+        self.edit_state = None;
+        self.save_error = None;
+        cx.notify();
+    }
+
+    fn save_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.edit_state.clone() else {
+            return;
+        };
+        if self.saving {
+            return;
+        }
+        let Some(client) = self.store.read(cx).client() else {
+            self.save_error = Some("Not connected to agentloftd.".into());
+            cx.notify();
+            return;
+        };
+        let content = editor.read(cx).value().to_string();
+        let root = self.root.clone();
+        let rel_path = self.rel_path.clone();
+        self.saving = true;
+        self.save_error = None;
+        cx.notify();
+        cx.spawn_in(
+            window,
+            async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
+                let res = client
+                    .request(Request::WriteFile {
+                        root,
+                        rel_path,
+                        content,
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.saving = false;
+                    match res {
+                        Ok(Response::Ok) => {
+                            this.editing = false;
+                            this.edit_state = None;
+                            this.save_error = None;
+                            this.force_reload(window, cx);
+                            cx.emit(ViewerEvent::Saved);
+                        }
+                        Ok(other) => {
+                            this.save_error = Some(format!("unexpected response: {other:?}"));
+                        }
+                        Err(err) => {
+                            this.save_error = Some(err.message);
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
     }
 
     /// Where the file is, if it is a video or a sound that plays here.
@@ -691,7 +804,57 @@ impl Render for FileViewer {
                         .child(human_size(self.size)),
                 )
             })
-            .when(has_preview, |d| {
+            .when(self.editing, |d| {
+                let dirty = self
+                    .edit_state
+                    .as_ref()
+                    .is_some_and(|e| e.read(cx).value().as_ref() != self.edit_original.as_str());
+                let saving = self.saving;
+                d.child(
+                    div()
+                        .id("viewer-edit-cancel")
+                        .px_2()
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                        .child("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_editing(cx))),
+                )
+                .child(
+                    h_flex()
+                        .id("viewer-edit-save")
+                        .gap_1()
+                        .items_center()
+                        .px_2p5()
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(p.accent)
+                        .text_color(p.accent_foreground)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|d| d.opacity(0.9))
+                        .child(if saving {
+                            "Saving…"
+                        } else if dirty {
+                            "Save •"
+                        } else {
+                            "Save"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.save_editing(window, cx))),
+                )
+            })
+            .when(!self.editing && self.can_edit(), |d| {
+                d.child(
+                    header_icon("edit-file", IconName::Pencil, "Edit file inline", &p).on_click(
+                        cx.listener(|this, _, window, cx| this.start_editing(window, cx)),
+                    ),
+                )
+            })
+            .when(has_preview && !self.editing, |d| {
                 d.child(
                     header_icon(
                         "preview-toggle",
@@ -771,154 +934,193 @@ impl Render for FileViewer {
                 )
             });
 
-        let body = match &self.content {
-            Content::Loading => v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(Spinner::new().color(p.muted_foreground))
-                .into_any_element(),
-            Content::Code(editor) => div()
+        let body = if self.editing
+            && let Some(editor) = &self.edit_state
+        {
+            v_flex()
                 .flex_1()
                 .min_h_0()
-                .child(Editor::new(editor).readonly(true).bordered(false).h_full())
-                .into_any_element(),
-            Content::Markdown {
-                preview, source, ..
-            } => match (self.show_source, source) {
-                (true, Some(source)) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(Editor::new(source).readonly(true).bordered(false).h_full())
-                    .into_any_element(),
-                (true, None) => v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(Spinner::new().color(p.muted_foreground))
-                    .into_any_element(),
-                // Pinned to the panel's size so a long document scrolls
-                // inside it instead of stretching the window's layout.
-                (false, _) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(
-                        div().absolute().inset_0().px_6().py_4().child(
-                            TextView::new(preview)
-                                // A repository's Markdown: its links are
-                                // its author's, not the user's.
-                                .on_link_click(|url, _, _, cx| {
-                                    crate::file_links::open_outside(url, cx)
-                                })
-                                .selectable(true)
-                                .scrollable(true)
-                                .size_full(),
-                        ),
-                    )
-                    .into_any_element(),
-            },
-            Content::Html {
-                preview, source, ..
-            } => match (self.show_source, source) {
-                (true, Some(source)) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(Editor::new(source).readonly(true).bordered(false).h_full())
-                    .into_any_element(),
-                (true, None) => v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(Spinner::new().color(p.muted_foreground))
-                    .into_any_element(),
-                (false, _) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(div().absolute().inset_0().child(preview.clone()))
-                    .into_any_element(),
-            },
-            Content::Image(image) => div()
-                .id("viewer-image")
-                .context_menu(crate::image_preview::menu(match &self.abs_path {
-                    // Copied and saved from its file, if that is here.
-                    Some(path) if !self.store.read(cx).is_elsewhere() => {
-                        crate::image_preview::Pic::file(path.into(), None)
-                    }
-                    _ => crate::image_preview::Pic::Loaded {
-                        image: image.clone(),
-                        name: self
-                            .rel_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("image")
-                            .to_owned(),
-                    },
-                }))
-                .flex_1()
-                .min_h_0()
-                .p_4()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(p.muted)
-                .child(
-                    img(image.clone())
-                        .max_w_full()
-                        .max_h_full()
-                        .object_fit(ObjectFit::Contain),
+                .on_key_down(
+                    cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                        if ev.keystroke.modifiers.secondary(cx) && ev.keystroke.key == "s" {
+                            cx.stop_propagation();
+                            this.save_editing(window, cx);
+                        } else if ev.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.cancel_editing(cx);
+                        }
+                    }),
                 )
-                .into_any_element(),
-            Content::Doc(doc) => div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .child(div().absolute().inset_0().child(doc.clone()))
-                .into_any_element(),
-            Content::Media(path) => div()
-                .flex_1()
-                .min_h_0()
-                .p_4()
-                .child(crate::video::player_filling(
-                    SharedString::from("viewer-video"),
-                    path.clone(),
-                    window,
-                    cx,
-                ))
-                .into_any_element(),
-            Content::External(reason) => v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_sm()
-                .text_color(p.muted_foreground)
-                .child(Icon::new(IconName::File).large())
-                .child(reason.clone())
-                .when(!self.store.read(cx).is_elsewhere(), |d| {
+                .when_some(self.save_error.clone(), |d, err| {
                     d.child(
-                        header_button(
-                            "external-big",
-                            IconName::ExternalLink,
-                            "Open with default app",
-                            &p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_external(cx))),
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .text_xs()
+                            .text_color(p.danger)
+                            .bg(p.danger.opacity(0.08))
+                            .border_b_1()
+                            .border_color(p.border)
+                            .child(err),
                     )
                 })
-                .into_any_element(),
-            Content::Error(err) => v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .px_6()
-                .text_sm()
-                .text_color(p.danger)
-                .child(Icon::new(IconName::CircleAlert).large())
-                .child(err.clone())
-                .into_any_element(),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(Editor::new(editor).readonly(false).bordered(false).h_full()),
+                )
+                .into_any_element()
+        } else {
+            match &self.content {
+                Content::Loading => v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new().color(p.muted_foreground))
+                    .into_any_element(),
+                Content::Code(editor) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(Editor::new(editor).readonly(true).bordered(false).h_full())
+                    .into_any_element(),
+                Content::Markdown {
+                    preview, source, ..
+                } => match (self.show_source, source) {
+                    (true, Some(source)) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(Editor::new(source).readonly(true).bordered(false).h_full())
+                        .into_any_element(),
+                    (true, None) => v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(Spinner::new().color(p.muted_foreground))
+                        .into_any_element(),
+                    // Pinned to the panel's size so a long document scrolls
+                    // inside it instead of stretching the window's layout.
+                    (false, _) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .child(
+                            div().absolute().inset_0().px_6().py_4().child(
+                                TextView::new(preview)
+                                    // A repository's Markdown: its links are
+                                    // its author's, not the user's.
+                                    .on_link_click(|url, _, _, cx| {
+                                        crate::file_links::open_outside(url, cx)
+                                    })
+                                    .selectable(true)
+                                    .scrollable(true)
+                                    .size_full(),
+                            ),
+                        )
+                        .into_any_element(),
+                },
+                Content::Html {
+                    preview, source, ..
+                } => match (self.show_source, source) {
+                    (true, Some(source)) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(Editor::new(source).readonly(true).bordered(false).h_full())
+                        .into_any_element(),
+                    (true, None) => v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(Spinner::new().color(p.muted_foreground))
+                        .into_any_element(),
+                    (false, _) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .child(div().absolute().inset_0().child(preview.clone()))
+                        .into_any_element(),
+                },
+                Content::Image(image) => div()
+                    .id("viewer-image")
+                    .context_menu(crate::image_preview::menu(match &self.abs_path {
+                        // Copied and saved from its file, if that is here.
+                        Some(path) if !self.store.read(cx).is_elsewhere() => {
+                            crate::image_preview::Pic::file(path.into(), None)
+                        }
+                        _ => crate::image_preview::Pic::Loaded {
+                            image: image.clone(),
+                            name: self
+                                .rel_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("image")
+                                .to_owned(),
+                        },
+                    }))
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(p.muted)
+                    .child(
+                        img(image.clone())
+                            .max_w_full()
+                            .max_h_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element(),
+                Content::Doc(doc) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(div().absolute().inset_0().child(doc.clone()))
+                    .into_any_element(),
+                Content::Media(path) => div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_4()
+                    .child(crate::video::player_filling(
+                        SharedString::from("viewer-video"),
+                        path.clone(),
+                        window,
+                        cx,
+                    ))
+                    .into_any_element(),
+                Content::External(reason) => v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_sm()
+                    .text_color(p.muted_foreground)
+                    .child(Icon::new(IconName::File).large())
+                    .child(reason.clone())
+                    .when(!self.store.read(cx).is_elsewhere(), |d| {
+                        d.child(
+                            header_button(
+                                "external-big",
+                                IconName::ExternalLink,
+                                "Open with default app",
+                                &p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.open_external(cx))),
+                        )
+                    })
+                    .into_any_element(),
+                Content::Error(err) => v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_6()
+                    .text_sm()
+                    .text_color(p.danger)
+                    .child(Icon::new(IconName::CircleAlert).large())
+                    .child(err.clone())
+                    .into_any_element(),
+            }
         };
         v_flex()
             .size_full()

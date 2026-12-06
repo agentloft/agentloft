@@ -46,6 +46,8 @@ pub enum Tab {
     Browser,
     /// An iOS simulator or Android emulator (ADR-0020).
     Device,
+    /// Ephemeral `/btw` side-chat beside the conversation.
+    Btw,
     File(String),
     Agent(ItemId),
 }
@@ -54,6 +56,7 @@ pub enum Tab {
 enum Open {
     Files,
     Changes,
+    Btw,
     Terminal {
         key: String,
         pane: Entity<TerminalPane>,
@@ -82,6 +85,7 @@ impl Open {
         match self {
             Open::Files => Tab::Files,
             Open::Changes => Tab::Changes,
+            Open::Btw => Tab::Btw,
             Open::Terminal { .. } => Tab::Terminal,
             Open::Page { .. } => Tab::Browser,
             Open::Device { .. } => Tab::Device,
@@ -94,6 +98,7 @@ impl Open {
 struct ThreadPanel {
     files: Entity<FileTree>,
     changes: Entity<ChangesView>,
+    btw: Entity<crate::btw::BtwView>,
     tabs: Vec<Open>,
     active: usize,
     /// Shells docked under the conversation (Ctrl+`), by reattach key.
@@ -166,6 +171,14 @@ pub enum PanelEvent {
     AddToMessage(ThreadId, String),
     /// Float `thread`'s device over the chat (its Device tab's button).
     FloatDevice(ThreadId),
+    /// A review comment added on a diff line/range in `thread`'s Changes view.
+    DiffNote(ThreadId, changes::DiffNote),
+    /// A review comment removed from `thread`'s Changes view.
+    DiffNoteRemoved(ThreadId, u64),
+    /// User clicked "Send N comments" in `thread`'s Changes view.
+    SendDiffNotes(ThreadId),
+    /// User clicked "Review" in `thread`'s Changes view.
+    ReviewChanges(ThreadId, String, Vec<String>),
 }
 
 pub struct WorkbenchPanel {
@@ -189,6 +202,8 @@ pub struct WorkbenchPanel {
         Entity<gpui_kit::component::input::InputState>,
         Subscription,
     )>,
+    /// Listening TCP ports discovered for each thread's terminals.
+    ports: HashMap<ThreadId, Vec<loft_protocol::ListeningPort>>,
 }
 
 impl gpui_kit::EventEmitter<PanelEvent> for WorkbenchPanel {}
@@ -200,6 +215,55 @@ impl WorkbenchPanel {
             cx.notify();
         })
         .detach();
+        // Periodically poll listening TCP ports for the selected thread when
+        // it has at least one open terminal.
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                let query = weak.update(cx, |this, cx| {
+                    let tid = this.store.read(cx).selected.clone()?;
+                    let has_term = this.threads.get(&tid).is_some_and(|p| {
+                        !p.dock.is_empty()
+                            || p.tabs.iter().any(|t| matches!(t, Open::Terminal { .. }))
+                    });
+                    if !has_term {
+                        if this.ports.remove(&tid).is_some() {
+                            cx.notify();
+                        }
+                        return None;
+                    }
+                    let client = this.store.read(cx).client()?;
+                    Some((tid, client))
+                });
+                let Ok(Some((tid, client))) = query else {
+                    if query.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                if let Ok(Response::Ports { ports }) = client
+                    .request(Request::ListPorts {
+                        thread_id: tid.clone(),
+                    })
+                    .await
+                {
+                    let _ = weak.update(cx, |this, cx| {
+                        let changed = this.ports.get(&tid) != Some(&ports);
+                        if changed {
+                            if ports.is_empty() {
+                                this.ports.remove(&tid);
+                            } else {
+                                this.ports.insert(tid, ports);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
         Self {
             store,
             threads: HashMap::new(),
@@ -209,7 +273,16 @@ impl WorkbenchPanel {
             maximized: false,
             cramped: false,
             renaming: None,
+            ports: HashMap::new(),
         }
+    }
+
+    /// Discovered localhost ports for `thread_id`'s open terminals.
+    pub fn thread_ports(&self, thread_id: &ThreadId) -> &[loft_protocol::ListeningPort] {
+        self.ports
+            .get(thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// Let go of what was kept for threads that are gone for good (deleted:
@@ -226,6 +299,7 @@ impl WorkbenchPanel {
                 .collect()
         };
         for id in gone {
+            self.ports.remove(&id);
             let Some(panel) = self.threads.remove(&id) else {
                 continue;
             };
@@ -267,12 +341,39 @@ impl WorkbenchPanel {
             let root = FsRoot::Thread(thread_id.clone());
             let files = cx.new(|cx| FileTree::new(self.store.clone(), root, cx));
             let changes = cx.new(|cx| ChangesView::new(self.store.clone(), thread_id.clone(), cx));
+            let btw = cx.new(|cx| {
+                crate::btw::BtwView::new(self.store.clone(), thread_id.clone(), window, cx)
+            });
             let id = thread_id.clone();
             let subs = vec![
                 cx.subscribe_in(&files, window, {
                     let id = id.clone();
                     move |this, _, event, window, cx| match event {
                         FileTreeEvent::Open(path) => this.open_file(&id, path.clone(), window, cx),
+                    }
+                }),
+                cx.subscribe_in(&changes, window, {
+                    let id = id.clone();
+                    move |this, _, event, window, cx| match event {
+                        changes::ChangesEvent::AddNote(note) => {
+                            cx.emit(PanelEvent::DiffNote(id.clone(), note.clone()))
+                        }
+                        changes::ChangesEvent::RemoveNote(note_id) => {
+                            cx.emit(PanelEvent::DiffNoteRemoved(id.clone(), *note_id))
+                        }
+                        changes::ChangesEvent::SendNotes => {
+                            cx.emit(PanelEvent::SendDiffNotes(id.clone()))
+                        }
+                        changes::ChangesEvent::ReviewChanges { scope_label, files } => {
+                            cx.emit(PanelEvent::ReviewChanges(
+                                id.clone(),
+                                scope_label.clone(),
+                                files.clone(),
+                            ))
+                        }
+                        changes::ChangesEvent::OpenFile(path) => {
+                            this.open_file(&id, path.clone(), window, cx)
+                        }
                     }
                 }),
                 // Refresh files and changes when a turn finishes.
@@ -291,6 +392,7 @@ impl WorkbenchPanel {
                 ThreadPanel {
                     files,
                     changes,
+                    btw,
                     tabs: Vec::new(),
                     active: 0,
                     dock: Vec::new(),
@@ -407,6 +509,11 @@ impl WorkbenchPanel {
             Open::Page { view } => Some(view.clone()),
             _ => None,
         }
+    }
+
+    /// The Changes view for `thread_id`, if created.
+    pub fn changes_view(&self, thread_id: &ThreadId) -> Option<Entity<ChangesView>> {
+        self.threads.get(thread_id).map(|p| p.changes.clone())
     }
 
     /// The preview of the document `path` open in `thread_id`'s panel.
@@ -884,15 +991,16 @@ impl WorkbenchPanel {
             return;
         };
         match kind {
-            Tab::Files | Tab::Changes => {
+            Tab::Files | Tab::Changes | Tab::Btw => {
                 if let Some(ix) = panel.tabs.iter().position(|t| t.kind() == kind) {
                     self.activate(thread_id, ix, window, cx);
                     return;
                 }
-                panel.tabs.push(if kind == Tab::Files {
-                    Open::Files
-                } else {
-                    Open::Changes
+                panel.tabs.push(match kind {
+                    Tab::Files => Open::Files,
+                    Tab::Changes => Open::Changes,
+                    Tab::Btw => Open::Btw,
+                    _ => unreachable!(),
                 });
                 panel.active = panel.tabs.len() - 1;
             }
@@ -1005,6 +1113,24 @@ impl WorkbenchPanel {
         self.add(thread_id, Tab::Changes, window, cx);
     }
 
+    /// Open the `/btw` side-chat tab in the right panel, optionally sending
+    /// `question` immediately.
+    pub fn open_btw(
+        &mut self,
+        thread_id: &ThreadId,
+        question: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add(thread_id, Tab::Btw, window, cx);
+        if let Some(btw) = self.threads.get(thread_id).map(|p| p.btw.clone()) {
+            btw.update(cx, |v, cx| match question {
+                Some(q) => v.ask_question(q, window, cx),
+                None => v.focus_input(window, cx),
+            });
+        }
+    }
+
     pub fn open_file(
         &mut self,
         thread_id: &ThreadId,
@@ -1027,14 +1153,23 @@ impl WorkbenchPanel {
                 let path = rel_path.clone();
                 let viewer = cx.new(|cx| FileViewer::new(store, root, path, window, cx));
                 let (thread, file) = (thread_id.clone(), rel_path.clone());
-                cx.subscribe(&viewer, move |_, _, event: &viewer::ViewerEvent, cx| {
-                    let viewer::ViewerEvent::Note(note) = event;
-                    cx.emit(PanelEvent::DocNote(
-                        thread.clone(),
-                        file.clone(),
-                        note.clone(),
-                    ));
-                })
+                cx.subscribe(
+                    &viewer,
+                    move |this, _, event: &viewer::ViewerEvent, cx| match event {
+                        viewer::ViewerEvent::Note(note) => {
+                            cx.emit(PanelEvent::DocNote(
+                                thread.clone(),
+                                file.clone(),
+                                note.clone(),
+                            ));
+                        }
+                        viewer::ViewerEvent::Saved => {
+                            if let Some(changes) = this.changes_view(&thread) {
+                                changes.update(cx, |c, cx| c.refresh(cx));
+                            }
+                        }
+                    },
+                )
                 .detach();
                 panel.tabs.push(Open::File {
                     path: rel_path,
@@ -1200,6 +1335,7 @@ impl WorkbenchPanel {
             item("Terminal", IconName::SquareTerminal, 't', Tab::Terminal),
             item("Files", IconName::FolderTree, 'f', Tab::Files),
             item("Changes", IconName::GitCompare, 'd', Tab::Changes),
+            item("Side-chat (/btw)", IconName::Sparkles, '/', Tab::Btw),
         ];
         if self.store.read(cx).pages_allowed() {
             entries.insert(1, item("Device", IconName::Smartphone, 'p', Tab::Device));
@@ -1254,6 +1390,7 @@ fn tab_face(tab: &Open, p: &Palette, cx: &gpui_kit::App) -> (AnyElement, String)
     match tab {
         Open::Files => (icon(IconName::FolderTree), "Files".into()),
         Open::Changes => (icon(IconName::GitCompare), "Changes".into()),
+        Open::Btw => (icon(IconName::Sparkles), "Side-chat".into()),
         Open::Terminal { pane, .. } => (
             icon(IconName::SquareTerminal),
             terminal_title(&pane.read(cx).label()),
@@ -1467,6 +1604,43 @@ impl Render for WorkbenchPanel {
                 .absolute()
                 .size_full(),
             );
+        let panel_ports: Vec<loft_protocol::ListeningPort> = self.thread_ports(&thread_id).to_vec();
+        let mut port_pills = h_flex().gap_1().items_center().flex_none();
+        for port in panel_ports.into_iter().take(3) {
+            let url = port.url.clone();
+            let tip = if port.process.is_empty() {
+                format!("{} — Open in browser panel", port.url)
+            } else {
+                format!("{} ({}) — Open in browser panel", port.url, port.process)
+            };
+            port_pills = port_pills.child(
+                h_flex()
+                    .id(SharedString::from(format!("panel-port-{}", port.port)))
+                    .gap_1()
+                    .items_center()
+                    .px_1p5()
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .bg(p.success.opacity(0.14))
+                    .text_color(p.success)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.success.opacity(0.24)))
+                    .child(div().size(px(6.)).rounded_full().bg(p.success))
+                    .child(format!(":{}", port.port))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .claims_press()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let url = url.clone();
+                        this.store.update(cx, |_, cx| {
+                            cx.emit(crate::store::StoreEvent::Browse { url })
+                        });
+                    })),
+            );
+        }
         let strip = h_flex()
             .h(px(38.))
             .flex_shrink_0()
@@ -1479,6 +1653,7 @@ impl Render for WorkbenchPanel {
             .child(tabs)
             .child(add)
             .child(div().flex_1())
+            .child(port_pills)
             // With no room beside the conversation there is nothing to
             // fill or go back to: the panel is all there is.
             .when(!self.cramped, |strip| {
@@ -1520,6 +1695,7 @@ impl Render for WorkbenchPanel {
         let body: AnyElement = match panel.active_tab() {
             Some(Open::Files) => panel.files.clone().into_any_element(),
             Some(Open::Changes) => panel.changes.clone().into_any_element(),
+            Some(Open::Btw) => panel.btw.clone().into_any_element(),
             Some(Open::Terminal { pane, .. }) => pane.clone().into_any_element(),
             Some(Open::Page { view }) => view.clone().into_any_element(),
             Some(Open::Device { view }) => {
@@ -1556,6 +1732,7 @@ fn empty_state(
         (Tab::Terminal, IconName::SquareTerminal, "Terminal", "T"),
         (Tab::Files, IconName::FolderTree, "Files", "F"),
         (Tab::Changes, IconName::GitCompare, "Changes", "D"),
+        (Tab::Btw, IconName::Sparkles, "Side-chat (/btw)", "/"),
     ]
     .into_iter()
     .filter(|(kind, ..)| devices || *kind != Tab::Device)

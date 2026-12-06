@@ -505,6 +505,10 @@ pub struct AppStore {
     /// The Automations page is showing in this window's main area (until
     /// a thread is picked).
     pub automations_open: bool,
+    /// The Needs-Attention Inbox page is showing in this window's main area.
+    pub inbox_open: bool,
+    /// The Kanban Board page is showing in this window's main area.
+    pub board_open: bool,
     /// Each project's actions (`.agentloft/config.toml`) as last read.
     pub(crate) actions: crate::actions::ActionCache,
     /// Messages the daemon didn't take (it couldn't be reached, say), for
@@ -514,6 +518,9 @@ pub struct AppStore {
     forking: bool,
     /// Threads that finished a turn while not selected (sidebar dot).
     pub unread: std::collections::HashSet<ThreadId>,
+    /// Inbox items explicitly marked read: thread id -> attention stamp at the
+    /// time it was marked read. If the thread updates later, it reappears.
+    pub inbox_read: HashMap<ThreadId, i64>,
     /// Model pickers' options per harness (`ListModels`).
     pub models: HashMap<HarnessId, Vec<loft_protocol::ModelInfo>>,
     /// Why the last `ListModels` for a harness failed.
@@ -594,6 +601,7 @@ impl AppStore {
         let folded_threads = load_folded_threads(&paths);
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
         let pinned_threads = load_list::<ThreadId>(&paths, "pinned_threads");
+        let inbox_read = load_inbox_read(&paths);
         let mut this = Self {
             runtime,
             paths,
@@ -620,10 +628,13 @@ impl AppStore {
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
             automations_open: false,
+            inbox_open: false,
+            board_open: false,
             actions: Default::default(),
             unsent: HashMap::new(),
             forking: false,
             unread: Default::default(),
+            inbox_read,
             models: HashMap::new(),
             model_errors: HashMap::new(),
             models_loading: HashMap::new(),
@@ -1647,6 +1658,8 @@ impl AppStore {
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.automations_open = false;
+        self.inbox_open = false;
+        self.board_open = false;
         self.ensure_thread(&id, cx);
         self.unread.remove(&id);
         // Into a pane: its own if open, else a new one when asked (beside
@@ -1764,14 +1777,42 @@ impl AppStore {
         cx.notify();
     }
 
+    pub fn mark_inbox_read(&mut self, id: ThreadId, stamp: i64, cx: &mut Context<Self>) {
+        self.unread.remove(&id);
+        self.inbox_read.insert(id, stamp);
+        self.save_sidebar();
+        cx.notify();
+    }
+
+    pub fn mark_inbox_unread(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
+        if self.inbox_read.remove(id).is_some() {
+            self.save_sidebar();
+            cx.notify();
+        }
+    }
+
+    pub fn mark_all_inbox_read(&mut self, items: Vec<(ThreadId, i64)>, cx: &mut Context<Self>) {
+        self.unread.clear();
+        for (id, stamp) in items {
+            self.inbox_read.insert(id, stamp);
+        }
+        self.save_sidebar();
+        cx.notify();
+    }
+
     fn save_sidebar(&self) {
         let projects: Vec<&str> = self.collapsed.iter().map(|p| p.as_str()).collect();
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
+        let inbox_read: HashMap<&str, i64> = self
+            .inbox_read
+            .iter()
+            .map(|(id, &at)| (id.as_str(), at))
+            .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&serde_json::json!({
             "collapsed": projects, "folded_threads": threads, "pinned_projects": pinned,
-            "pinned_threads": pinned_threads,
+            "pinned_threads": pinned_threads, "inbox_read": inbox_read,
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
         }
@@ -2955,6 +2996,18 @@ fn load_folded_threads(paths: &Paths) -> std::collections::HashSet<ThreadId> {
         .and_then(|v| serde_json::from_value::<Vec<ThreadId>>(v).ok())
         .unwrap_or_default()
         .into_iter()
+        .collect()
+}
+
+fn load_inbox_read(paths: &Paths) -> HashMap<ThreadId, i64> {
+    crate::host::read(&sidebar_file(paths))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("inbox_read").cloned())
+        .and_then(|v| serde_json::from_value::<HashMap<String, i64>>(v).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, at)| (ThreadId(id), at))
         .collect()
 }
 

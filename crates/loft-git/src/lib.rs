@@ -1162,6 +1162,65 @@ fn which(bin: &str, env: &std::collections::HashMap<String, String>) -> bool {
     std::env::split_paths(&path).any(|d| d.join(bin).is_file())
 }
 
+/// Stage a single path (added, modified, or deleted) into the git index.
+pub fn stage_file(dir: &Path, rel_path: &str) -> Result<()> {
+    run(git(dir).args(["add", "--", rel_path]))?;
+    Ok(())
+}
+
+/// Unstage a single path from the git index without modifying the working tree.
+pub fn unstage_file(dir: &Path, rel_path: &str) -> Result<()> {
+    if head(dir).is_some() {
+        run(git(dir).args(["reset", "-q", "HEAD", "--", rel_path]))?;
+    } else {
+        run(git(dir).args(["rm", "--cached", "-q", "--ignore-unmatch", "--", rel_path]))?;
+    }
+    Ok(())
+}
+
+/// Discard working-tree and staged changes for a single path: restores tracked
+/// files to `HEAD` and removes newly added / untracked files.
+pub fn discard_file(dir: &Path, rel_path: &str) -> Result<()> {
+    let in_head = head(dir).is_some()
+        && run(git(dir).args(["ls-tree", "--name-only", "HEAD", "--", rel_path]))
+            .is_ok_and(|out| !out.trim().is_empty());
+    if in_head {
+        run(git(dir).args(["checkout", "HEAD", "--", rel_path]))?;
+        return Ok(());
+    }
+    // Staged new file or purely untracked file.
+    let _ = run(git(dir).args(["rm", "-f", "--ignore-unmatch", "--", rel_path]));
+    let root = repo_root(dir).unwrap_or_else(|| dir.to_path_buf());
+    let full = root.join(rel_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&full) {
+        if meta.file_type().is_symlink() {
+            // Remove the symlink itself without following its target.
+            if let Some(parent) = full.parent()
+                && let (Ok(c_root), Ok(c_parent)) = (root.canonicalize(), parent.canonicalize())
+                && !c_parent.starts_with(&c_root)
+            {
+                bail!("path resolves outside repository");
+            }
+            std::fs::remove_file(&full)
+                .with_context(|| format!("remove untracked symlink {rel_path}"))?;
+        } else {
+            if let (Ok(c_root), Ok(c_full)) = (root.canonicalize(), full.canonicalize())
+                && !c_full.starts_with(&c_root)
+            {
+                bail!("path resolves outside repository");
+            }
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&full)
+                    .with_context(|| format!("remove untracked dir {rel_path}"))?;
+            } else {
+                std::fs::remove_file(&full)
+                    .with_context(|| format!("remove untracked file {rel_path}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod source_tests {
     use super::CloneSource;
@@ -1199,5 +1258,43 @@ mod source_tests {
             CloneSource::GitHub("zed-industries/zed".into()).name(),
             "zed"
         );
+    }
+
+    #[test]
+    fn stage_unstage_and_discard_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        super::run(super::git(p).args(["init", "-q"])).unwrap();
+        super::run(super::git(p).args(["config", "user.email", "t@e.com"])).unwrap();
+        super::run(super::git(p).args(["config", "user.name", "Test"])).unwrap();
+
+        std::fs::write(p.join("tracked.txt"), "v1\n").unwrap();
+        super::stage_file(p, "tracked.txt").unwrap();
+        super::run(super::git(p).args(["commit", "-q", "-m", "init"])).unwrap();
+
+        // Modify tracked file, stage, unstage, then discard.
+        std::fs::write(p.join("tracked.txt"), "v2\n").unwrap();
+        super::stage_file(p, "tracked.txt").unwrap();
+        let staged = super::run(super::git(p).args(["diff", "--cached", "--name-only"])).unwrap();
+        assert_eq!(staged.trim(), "tracked.txt");
+
+        super::unstage_file(p, "tracked.txt").unwrap();
+        let staged = super::run(super::git(p).args(["diff", "--cached", "--name-only"])).unwrap();
+        assert!(staged.trim().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
+            "v2\n"
+        );
+
+        super::discard_file(p, "tracked.txt").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
+            "v1\n"
+        );
+
+        // Untracked file discard deletes it cleanly.
+        std::fs::write(p.join("untracked.txt"), "temp\n").unwrap();
+        super::discard_file(p, "untracked.txt").unwrap();
+        assert!(!p.join("untracked.txt").exists());
     }
 }

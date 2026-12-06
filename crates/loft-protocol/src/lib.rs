@@ -976,6 +976,67 @@ pub enum Request {
     VoiceLiveCancel {
         id: u64,
     },
+    /// Stage, unstage, or discard a single file in a thread's working tree
+    /// (`Response::Ok`).
+    GitFileAction {
+        thread_id: ThreadId,
+        path: String,
+        action: GitFileActionKind,
+    },
+    /// Detailed CI check statuses, failed log tails, and unresolved review
+    /// comments for the thread's pull request (`Response::PullRequestDetails`).
+    PullRequestDetails {
+        thread_id: ThreadId,
+    },
+    /// Open GitHub issues for `project_id`'s repository (`Response::Issues`).
+    ListIssues {
+        project_id: ProjectId,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Listening TCP ports owned by `thread_id`'s terminals (`Response::Ports`).
+    ListPorts {
+        thread_id: ThreadId,
+    },
+    /// Saved prompt templates for `project_id` (plus user-global ones;
+    /// `Response::Prompts`).
+    ListPrompts {
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+    },
+    /// Save or update a reusable prompt template (`Response::Prompts`).
+    SavePrompt {
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+        scope: PromptScope,
+        id: String,
+        name: String,
+        #[serde(default)]
+        description: String,
+        body: String,
+    },
+    /// Delete a saved prompt template (`Response::Prompts`).
+    DeletePrompt {
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+        scope: PromptScope,
+        id: String,
+    },
+    /// Write UTF-8 text content to a file scoped inside `root` (`Response::Ok`).
+    WriteFile {
+        root: FsRoot,
+        rel_path: String,
+        content: String,
+    },
+    /// Inspect rules (`AGENTS.md`/`CLAUDE.md`), `SKILL.md` skills, and MCP
+    /// server definitions for `project_id` and the user's home
+    /// (`Response::WorkspaceContext`).
+    InspectWorkspaceContext {
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1280,6 +1341,21 @@ pub enum Response {
         committed: String,
         #[serde(default)]
         tentative: String,
+    },
+    PullRequestDetails {
+        details: PullRequestDetails,
+    },
+    Issues {
+        issues: Vec<GitHubIssue>,
+    },
+    Ports {
+        ports: Vec<ListeningPort>,
+    },
+    Prompts {
+        prompts: Vec<PromptTemplate>,
+    },
+    WorkspaceContext {
+        context: WorkspaceContext,
     },
 }
 

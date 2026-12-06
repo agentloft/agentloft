@@ -2674,6 +2674,7 @@ async fn automations_start_threads_on_schedule() {
         effort: None,
         permission_mode: Some(PermissionMode::FullAccess),
         worktree: false,
+        reuse_thread: false,
     };
     let save = |spec: AutomationSpec| {
         f.core.handle(Request::SaveAutomation {
@@ -3427,6 +3428,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
                 effort: None,
                 permission_mode: mode,
                 worktree: false,
+                reuse_thread: false,
             },
             from: Some(thread.id.clone()),
         })
@@ -4836,4 +4838,187 @@ async fn set_thread_harness_is_rejected_while_turn_is_running() {
         })
         .await;
     wait_for(&f.core, &thread.id, turn_done).await;
+}
+
+#[tokio::test]
+async fn automation_reuse_thread_appends_turns_to_same_thread() {
+    use loft_protocol::{AutomationSpec, Schedule};
+    let f = fixture();
+    let project = new_thread(&f.core, f._dir.path()).await.project_id;
+    let Response::Automation { automation } = f
+        .core
+        .handle(Request::SaveAutomation {
+            id: None,
+            spec: AutomationSpec {
+                name: "Persistent check".into(),
+                prompt: "run check".into(),
+                project_id: project,
+                schedule: Schedule::Interval { minutes: 60 },
+                enabled: false,
+                harness: Some(HarnessId(HarnessId::FAKE.into())),
+                model: None,
+                effort: None,
+                permission_mode: Some(PermissionMode::FullAccess),
+                worktree: false,
+                reuse_thread: true,
+            },
+            from: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected automation");
+    };
+
+    let Response::Thread { thread: first } = f
+        .core
+        .handle(Request::RunAutomation {
+            id: automation.id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected thread");
+    };
+    wait_for(&f.core, &first.id, turn_done).await;
+
+    let Response::Thread { thread: second } = f
+        .core
+        .handle(Request::RunAutomation {
+            id: automation.id.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected thread");
+    };
+    wait_for(&f.core, &second.id, turn_done).await;
+
+    assert_eq!(first.id, second.id);
+    let turns = f.core.with_store(|s| s.turns(&first.id)).unwrap();
+    assert_eq!(turns.len(), 2);
+}
+
+#[tokio::test]
+async fn prompts_save_list_and_delete_round_trip() {
+    use loft_protocol::PromptScope;
+    let f = fixture();
+    let work = tempfile::tempdir().unwrap();
+    let thread = new_thread(&f.core, work.path()).await;
+
+    let Response::Prompts { prompts } = f
+        .core
+        .handle(Request::SavePrompt {
+            project_id: Some(thread.project_id.clone()),
+            scope: PromptScope::Project,
+            id: String::new(),
+            name: "Security Audit".into(),
+            description: "Check endpoints".into(),
+            body: "Inspect every route.".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected prompts");
+    };
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].id, "security-audit");
+    assert_eq!(prompts[0].scope, PromptScope::Project);
+
+    let Response::Prompts { prompts } = f
+        .core
+        .handle(Request::SavePrompt {
+            project_id: Some(thread.project_id.clone()),
+            scope: PromptScope::User,
+            id: "global-review".into(),
+            name: "Global Review".into(),
+            description: String::new(),
+            body: "Review carefully.".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected prompts");
+    };
+    assert_eq!(prompts.len(), 2);
+
+    let Response::Prompts { prompts } = f
+        .core
+        .handle(Request::DeletePrompt {
+            project_id: Some(thread.project_id.clone()),
+            scope: PromptScope::Project,
+            id: "security-audit".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected prompts");
+    };
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].id, "global-review");
+}
+
+#[tokio::test]
+async fn git_file_action_stages_unstages_and_discards() {
+    use loft_protocol::GitFileActionKind;
+    let f = fixture();
+    let work = tempfile::tempdir().unwrap();
+    let p = work.path();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(p)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "t@e.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(p.join("a.txt"), "one\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let thread = new_thread(&f.core, p).await;
+    std::fs::write(p.join("a.txt"), "two\n").unwrap();
+
+    f.core
+        .handle(Request::GitFileAction {
+            thread_id: thread.id.clone(),
+            path: "a.txt".into(),
+            action: GitFileActionKind::Stage,
+        })
+        .await
+        .unwrap();
+    f.core
+        .handle(Request::GitFileAction {
+            thread_id: thread.id.clone(),
+            path: "a.txt".into(),
+            action: GitFileActionKind::Unstage,
+        })
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "two\n");
+
+    f.core
+        .handle(Request::GitFileAction {
+            thread_id: thread.id.clone(),
+            path: "a.txt".into(),
+            action: GitFileActionKind::Discard,
+        })
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\n");
+
+    // Path traversal is rejected.
+    let err = f
+        .core
+        .handle(Request::GitFileAction {
+            thread_id: thread.id.clone(),
+            path: "../escape.txt".into(),
+            action: GitFileActionKind::Discard,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
 }

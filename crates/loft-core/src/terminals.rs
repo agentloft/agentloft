@@ -310,6 +310,20 @@ impl Terminals {
             .any(|t| lock(&t.info).exited.is_none() && !t.idle())
     }
 
+    /// Shell process ids of live terminals whose key starts with `prefix`.
+    pub fn pids_prefix(&self, prefix: &str) -> Vec<u32> {
+        let ids: Vec<TerminalId> = lock(&self.keys)
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(_, id)| id.clone())
+            .collect();
+        ids.iter()
+            .filter_map(|id| self.get(id).ok())
+            .filter(|t| lock(&t.info).exited.is_none())
+            .filter_map(|t| t.shell_pid)
+            .collect()
+    }
+
     /// Live terminals whose key starts with `prefix`, ordered by key.
     pub fn list_prefix(&self, prefix: &str) -> Vec<TerminalInfo> {
         let mut found: Vec<(String, TerminalId)> = lock(&self.keys)

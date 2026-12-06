@@ -40,6 +40,7 @@ fn spec_properties(create: bool) -> Value {
             "description": "Default: this thread's. Runs start with nobody watching: a mode that asks before acting leaves them waiting for the user"
         },
         "worktree": { "type": "boolean", "description": "Each run in a new git worktree of its own instead of the project checkout (use when runs edit files)" },
+        "reuse_thread": { "type": "boolean", "description": "Send each run as a new turn in the previous run's thread instead of starting a fresh thread every time" },
         "enabled": { "type": "boolean", "description": "false pauses it (default when creating: true)" }
     });
     if let (Some(p), Some(s)) = (p.as_object_mut(), schedule_properties().as_object()) {
@@ -288,6 +289,7 @@ pub(crate) async fn call(
                     effort: s("effort"),
                     permission_mode: serde_json::from_value(here["permission_mode"].clone()).ok(),
                     worktree: false,
+                    reuse_thread: false,
                 };
                 (None, spec)
             } else {
@@ -340,6 +342,10 @@ pub(crate) async fn call(
             }
             if let Some(v) = args.get("worktree").and_then(Value::as_bool) {
                 spec.worktree = v;
+                set(true);
+            }
+            if let Some(v) = args.get("reuse_thread").and_then(Value::as_bool) {
+                spec.reuse_thread = v;
                 set(true);
             }
             if let Some(v) = args.get("enabled").and_then(Value::as_bool) {

@@ -50,6 +50,12 @@ actions!(
         NewWindow,
         NewTab,
         OpenPalette,
+        OpenInbox,
+        OpenBoard,
+        OpenBtw,
+        OpenContextInspector,
+        OpenIssues,
+        OpenPromptLibrary,
         SteerMessage,
         ConnectToComputer
     ]
@@ -136,6 +142,10 @@ pub struct WorkspaceView {
     plan_limits: Entity<crate::plan_limits::PlanLimits>,
     /// The Automations page, made the first time it is opened.
     automations_page: Option<Entity<crate::automations::AutomationsPage>>,
+    /// The Needs-Attention Inbox page, made the first time it is opened.
+    inbox_page: Option<Entity<crate::inbox::InboxPage>>,
+    /// The Kanban Board page, made the first time it is opened.
+    board_page: Option<Entity<crate::board::BoardPage>>,
     composers: HashMap<ThreadId, Entity<TextareaState>>,
     /// Dictation into a composer, while it records or is transcribed.
     dictation: Option<dictation::Dictation>,
@@ -156,6 +166,8 @@ pub struct WorkspaceView {
     /// Notes left on documents open in a thread's panel, not sent yet: the
     /// file (as its tab has it) and the note.
     doc_notes: HashMap<ThreadId, Vec<(String, crate::panel::docs::DocNote)>>,
+    /// Review comments left on lines in the Changes diff view, not sent yet.
+    diff_notes: HashMap<ThreadId, Vec<crate::panel::changes::DiffNote>>,
     /// What each composer shows while empty: the agent's suggested next
     /// message, or the agent's invitation.
     composer_placeholder: HashMap<ThreadId, String>,
@@ -233,9 +245,9 @@ pub struct WorkspaceView {
     branch_picker: Option<Entity<crate::branch_picker::BranchPicker>>,
     branch_picker_open: bool,
     pub(crate) sidebar_open: bool,
-    /// What was shown last frame (thread, Automations): on a phone, picking
-    /// something else closes the sidebar that covers it.
-    shown: Option<(Option<ThreadId>, bool)>,
+    /// What was shown last frame (thread, Automations, Inbox, Board): on a phone,
+    /// picking something else closes the sidebar that covers it.
+    shown: Option<(Option<ThreadId>, bool, bool, bool)>,
     /// The sidebar's width this frame (the whole screen on a phone).
     sidebar_width: f32,
     pub panel: Entity<WorkbenchPanel>,
@@ -343,6 +355,28 @@ impl WorkspaceView {
                         this.add_images(thread_id, vec![image], cx);
                     }
                 }
+                crate::panel::PanelEvent::DiffNote(thread_id, note) => {
+                    this.diff_notes
+                        .entry(thread_id.clone())
+                        .or_default()
+                        .push(note.clone());
+                    cx.notify();
+                }
+                crate::panel::PanelEvent::DiffNoteRemoved(thread_id, note_id) => {
+                    if let Some(list) = this.diff_notes.get_mut(thread_id) {
+                        list.retain(|n| n.id != *note_id);
+                    }
+                    cx.notify();
+                }
+                crate::panel::PanelEvent::SendDiffNotes(thread_id) => {
+                    if let Some(thread) = this.store.read(cx).threads.get(thread_id).cloned() {
+                        let composer = this.composer_for(&thread, window, cx);
+                        this.submit(thread_id, &composer, window, cx, false);
+                    }
+                }
+                crate::panel::PanelEvent::ReviewChanges(thread_id, scope_label, files) => {
+                    this.send_diff_review(thread_id, scope_label, files, cx);
+                }
             }),
             cx.observe(&store, |_, _, cx| cx.notify()),
             // The window title is the native tab label; hidden tabs don't
@@ -371,6 +405,8 @@ impl WorkspaceView {
             plan_limits: cx.new(|_| crate::plan_limits::PlanLimits::new(store.clone())),
             store,
             automations_page: None,
+            inbox_page: None,
+            board_page: None,
             composers: HashMap::new(),
             dictation: None,
             side_press: None,
@@ -380,6 +416,7 @@ impl WorkspaceView {
             pasted: HashMap::new(),
             page_notes: HashMap::new(),
             doc_notes: HashMap::new(),
+            diff_notes: HashMap::new(),
             composer_placeholder: HashMap::new(),
             observed: HashMap::new(),
             search,
@@ -1780,7 +1817,12 @@ impl WorkspaceView {
             .get(thread_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if page_notes.is_empty() && doc_notes.is_empty() {
+        let diff_notes = self
+            .diff_notes
+            .get(thread_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if page_notes.is_empty() && doc_notes.is_empty() && diff_notes.is_empty() {
             return None;
         }
         let chip = |id: String, n: u32, what: String, note: String, tooltip: String| {
@@ -1900,7 +1942,67 @@ impl WorkspaceView {
                 ),
             );
         }
+        for (ix, note) in diff_notes.iter().enumerate() {
+            let tid = thread_id.clone();
+            let note_id = note.id;
+            row = row.child(
+                chip(
+                    format!("diff-note-chip-{note_id}"),
+                    (ix + 1) as u32,
+                    note.chip_label(),
+                    note.note.clone(),
+                    format!("{}: {}", note.location(), note.note),
+                )
+                .child(
+                    remove(format!("diff-note-chip-remove-{note_id}"))
+                        .claims_press()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.remove_diff_note(&tid, note_id, cx);
+                        })),
+                ),
+            );
+        }
         Some(row.into_any_element())
+    }
+
+    fn remove_diff_note(&mut self, thread_id: &ThreadId, note_id: u64, cx: &mut Context<Self>) {
+        if let Some(list) = self.diff_notes.get_mut(thread_id) {
+            list.retain(|n| n.id != note_id);
+        }
+        if let Some(changes) = self.panel.read(cx).changes_view(thread_id) {
+            changes.update(cx, |c, cx| c.remove_note(note_id, cx));
+        }
+        cx.notify();
+    }
+
+    fn send_diff_review(
+        &mut self,
+        thread_id: &ThreadId,
+        scope_label: &str,
+        files: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let mut prompt = format!(
+            "Review {scope_label} carefully for bugs, edge cases, regressions, security issues, and missing tests. Report concrete findings with file paths and line numbers."
+        );
+        if !files.is_empty() {
+            prompt.push_str("\n\nChanged files:\n");
+            for f in files.iter().take(40) {
+                prompt.push_str(&format!("- `{f}`\n"));
+            }
+            if files.len() > 40 {
+                prompt.push_str(&format!("- … and {} more\n", files.len() - 40));
+            }
+        }
+        let id = thread_id.clone();
+        if self.is_running(thread_id, cx) {
+            let msg = crate::store::Outgoing::new(prompt, Vec::new());
+            self.store.update(cx, |s, cx| s.enqueue(id, msg, cx));
+        } else {
+            self.store
+                .update(cx, |s, cx| s.send_message(id, prompt, Vec::new(), cx));
+        }
     }
 
     fn remove_doc_note(&mut self, thread_id: &ThreadId, ix: usize, cx: &mut Context<Self>) {
@@ -2386,7 +2488,8 @@ impl WorkspaceView {
             && self.attachments.get(thread_id).is_none_or(|a| a.is_empty())
             && self.pasted.get(thread_id).is_none_or(|p| p.is_empty())
             && self.page_notes.get(thread_id).is_none_or(|n| n.is_empty())
-            && self.doc_notes.get(thread_id).is_none_or(|n| n.is_empty());
+            && self.doc_notes.get(thread_id).is_none_or(|n| n.is_empty())
+            && self.diff_notes.get(thread_id).is_none_or(|n| n.is_empty());
         if empty && self.open_request(cx).is_some() {
             self.answer(loft_protocol::DecisionKind::AllowOnce, cx);
             return;
@@ -2415,6 +2518,7 @@ impl WorkspaceView {
         let pasted = self.pasted.get(thread_id).cloned().unwrap_or_default();
         let notes = self.page_notes.get(thread_id).cloned().unwrap_or_default();
         let doc_notes = self.doc_notes.get(thread_id).cloned().unwrap_or_default();
+        let diff_notes = self.diff_notes.get(thread_id).cloned().unwrap_or_default();
         // Reports shown as cards, not sent: Claude's `/context` and
         // `/usage`, Codex's `/status`.
         let harness = self
@@ -2437,7 +2541,7 @@ impl WorkspaceView {
             }
         };
         // App-level commands Agentloft runs itself across every agent.
-        let no_notes = notes.is_empty() && doc_notes.is_empty();
+        let no_notes = notes.is_empty() && doc_notes.is_empty() && diff_notes.is_empty();
         if pasted.is_empty() && no_notes {
             let done = match typed.as_str() {
                 "/model" => {
@@ -2448,6 +2552,39 @@ impl WorkspaceView {
                 }
                 "/diff" => {
                     self.open_tab(Tab::Changes, window, cx);
+                    true
+                }
+                "/inbox" => {
+                    self.open_inbox(cx);
+                    true
+                }
+                "/issues" => {
+                    self.open_issue_picker(window, cx);
+                    true
+                }
+                "/prompts" => {
+                    self.open_prompt_library(false, window, cx);
+                    true
+                }
+                "/pr" => {
+                    self.open_pr_dialog(window, cx);
+                    true
+                }
+                "/board" => {
+                    self.open_board(cx);
+                    true
+                }
+                "/skills" | "/rules" => {
+                    self.open_context_inspector(window, cx);
+                    true
+                }
+                "/btw" => {
+                    self.open_btw(None, window, cx);
+                    true
+                }
+                other if other.starts_with("/btw ") => {
+                    let q = other.trim_start_matches("/btw ").trim().to_owned();
+                    self.open_btw((!q.is_empty()).then_some(q), window, cx);
                     true
                 }
                 "/new" => {
@@ -2509,6 +2646,12 @@ impl WorkspaceView {
                 }
             }
         }
+        if !diff_notes.is_empty() {
+            self.diff_notes.remove(thread_id);
+            if let Some(changes) = self.panel.read(cx).changes_view(thread_id) {
+                changes.update(cx, |c, cx| c.clear_notes(cx));
+            }
+        }
         let images = self.attachments.remove(thread_id).unwrap_or_default();
         // Pasted blocks follow what was typed.
         let mut parts = Vec::new();
@@ -2522,6 +2665,9 @@ impl WorkspaceView {
         if !doc_notes.is_empty() {
             let pictured: Vec<&str> = images.iter().map(|a| a.name.as_str()).collect();
             parts.push(doc_notes_block(&doc_notes, &pictured));
+        }
+        if !diff_notes.is_empty() {
+            parts.push(crate::panel::changes::diff_notes_block(&diff_notes));
         }
         let text = parts.join("\n\n");
         composer.update(cx, |c, cx| c.set_value("", window, cx));
@@ -4504,6 +4650,8 @@ impl WorkspaceView {
                     )),
             )
             .children(search_below.map(|search| div().px_3().pb_2().child(search)))
+            .child(self.inbox_entry(p, cx))
+            .child(self.board_entry(p, cx))
             .child(self.automations_entry(p, cx))
             .child(
                 h_flex()
@@ -4655,6 +4803,237 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The sidebar's way to the Needs-Attention Inbox: shows how many threads
+    /// need approval, have failing PRs, errors, or finished while away.
+    fn inbox_entry(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.store.read(cx);
+        let open = store.inbox_open;
+        let count = crate::inbox::attention_count(store);
+        div()
+            .px_2()
+            .pb_1()
+            .child(
+                h_flex()
+                    .id("sidebar-inbox")
+                    .gap_2()
+                    .items_center()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(p.selected).text_color(p.foreground))
+                    .when(!open, |d| {
+                        d.text_color(p.muted_foreground)
+                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    })
+                    .child(Icon::new(IconName::Inbox).small())
+                    .child(div().flex_1().child("Inbox"))
+                    .when(count > 0, |d| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .text_color(p.accent_foreground)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(count.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.inbox_open = !s.inbox_open;
+                            if s.inbox_open {
+                                s.automations_open = false;
+                                s.board_open = false;
+                            }
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn board_entry(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.store.read(cx).board_open;
+        div()
+            .px_2()
+            .pb_1()
+            .child(
+                h_flex()
+                    .id("sidebar-board")
+                    .gap_2()
+                    .items_center()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(7.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(p.selected).text_color(p.foreground))
+                    .when(!open, |d| {
+                        d.text_color(p.muted_foreground)
+                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    })
+                    .child(Icon::new(IconName::Columns3).small())
+                    .child(div().flex_1().child("Board"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.board_open = !s.board_open;
+                            if s.board_open {
+                                s.inbox_open = false;
+                                s.automations_open = false;
+                            }
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    pub fn open_inbox(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.inbox_open = true;
+            s.automations_open = false;
+            s.board_open = false;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn open_board(&mut self, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            s.board_open = true;
+            s.inbox_open = false;
+            s.automations_open = false;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn open_btw(
+        &mut self,
+        initial_question: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tid) = self.store.read(cx).selected.clone() else {
+            return;
+        };
+        self.panel_open = true;
+        self.panel
+            .update(cx, |p, cx| p.open_btw(&tid, initial_question, window, cx));
+        cx.notify();
+    }
+
+    pub fn open_context_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_project(cx);
+        let project_id = active.as_ref().map(|(id, _)| id.clone());
+        let project_name = active.map(|(_, name)| name);
+        let thread_id = self.store.read(cx).selected.clone();
+        crate::context_inspector::open(
+            self.store.clone(),
+            project_id,
+            project_name,
+            thread_id,
+            window,
+            cx,
+        );
+    }
+
+    /// Resolve the active project (from selected thread, sidebar filter, or first non-chat project).
+    fn active_project(&self, cx: &gpui_kit::App) -> Option<(ProjectId, String)> {
+        let store = self.store.read(cx);
+        let pid = store
+            .selected
+            .as_ref()
+            .and_then(|id| store.workspace.thread(id))
+            .map(|t| t.project_id.clone())
+            .or_else(|| self.project_filter.clone())
+            .or_else(|| {
+                store
+                    .workspace
+                    .projects
+                    .iter()
+                    .find(|p| !store.is_chats(p))
+                    .map(|p| p.id.clone())
+            })?;
+        let project = store.workspace.projects.iter().find(|p| p.id == pid)?;
+        if store.is_chats(project) {
+            return None;
+        }
+        Some((project.id.clone(), project.name.clone()))
+    }
+
+    pub fn open_issue_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((pid, name)) = self.active_project(cx) {
+            crate::issue_picker::open(self.store.clone(), pid, name, window, cx);
+        }
+    }
+
+    pub fn open_prompt_library(
+        &mut self,
+        save_current_draft: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = self.active_project(cx).map(|(id, _)| id);
+        let thread_id = self.store.read(cx).selected.clone();
+        let draft = if save_current_draft {
+            thread_id
+                .as_ref()
+                .and_then(|id| self.composers.get(id))
+                .map(|c| c.read(cx).value().trim().to_owned())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let view = cx.entity().downgrade();
+        crate::prompt_library::open(
+            self.store.clone(),
+            project_id,
+            draft,
+            move |body, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(tid) = this.store.read(cx).selected.clone()
+                        && let Some(thread) = this.store.read(cx).threads.get(&tid).cloned()
+                    {
+                        let composer = this.composer_for(&thread, window, cx);
+                        composer.update(cx, |c, cx| {
+                            let existing = c.value().to_string();
+                            let next = if existing.trim().is_empty() {
+                                body.clone()
+                            } else {
+                                format!("{}\n\n{}", existing.trim_end(), body)
+                            };
+                            c.set_value(next, window, cx);
+                            c.focus(window, cx);
+                        });
+                        cx.notify();
+                    }
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_pr_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tid) = self.store.read(cx).selected.clone() else {
+            return;
+        };
+        let pr = self
+            .store
+            .read(cx)
+            .workspace
+            .thread(&tid)
+            .and_then(|t| t.pull_request.clone());
+        crate::pull_request::open_dialog(self.store.clone(), tid, pr, window, cx);
+    }
+
     /// The sidebar's way to the Automations page: how many are on, and
     /// whether one of their runs is going.
     fn automations_entry(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -4707,6 +5086,10 @@ impl WorkspaceView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |s, cx| {
                             s.automations_open = !s.automations_open;
+                            if s.automations_open {
+                                s.inbox_open = false;
+                                s.board_open = false;
+                            }
                             cx.notify();
                         });
                         cx.notify();
@@ -4777,10 +5160,9 @@ impl WorkspaceView {
                     }
                     ThreadWorkspace::Local => None,
                 };
-                let pr_badge = thread
-                    .pull_request
-                    .as_ref()
-                    .map(|pr| crate::pull_request::badge(pr, p));
+                let pr_badge = thread.pull_request.as_ref().map(|pr| {
+                    crate::pull_request::badge(pr, thread.id.clone(), self.store.clone(), p)
+                });
                 d.child(
                     h_flex()
                         .flex_1()
@@ -6559,12 +6941,14 @@ impl Render for WorkspaceView {
             });
         }
         let automations_open = self.store.read(cx).automations_open;
-        // The Automations page takes the thread's place until one is picked.
+        let inbox_open = self.store.read(cx).inbox_open;
+        let board_open = self.store.read(cx).board_open;
+        // The Automations / Inbox / Board page takes the thread's place until one is picked.
         let selected = self
             .store
             .read(cx)
             .selected_thread()
-            .filter(|_| !automations_open);
+            .filter(|_| !automations_open && !inbox_open && !board_open);
         if let Some(thread) = &selected
             && thread.read(cx).model.is_some()
             && let Some(dev) = self.dev_tab.take()
@@ -6610,6 +6994,20 @@ impl Render for WorkspaceView {
         self.details_inset = 0.;
         self.details_float = false;
         let body = match selected {
+            _ if inbox_open => {
+                let store = self.store.clone();
+                self.inbox_page
+                    .get_or_insert_with(|| cx.new(|_| crate::inbox::InboxPage::new(store)))
+                    .clone()
+                    .into_any_element()
+            }
+            _ if board_open => {
+                let store = self.store.clone();
+                self.board_page
+                    .get_or_insert_with(|| cx.new(|_| crate::board::BoardPage::new(store)))
+                    .clone()
+                    .into_any_element()
+            }
             _ if automations_open => {
                 let store = self.store.clone();
                 self.automations_page
@@ -6637,7 +7035,12 @@ impl Render for WorkspaceView {
         let width = f32::from(window.viewport_size().width);
         let phone = is_phone(width);
         self.sidebar_width = if phone { width } else { SIDEBAR_WIDTH };
-        let shown = (self.store.read(cx).selected.clone(), automations_open);
+        let shown = (
+            self.store.read(cx).selected.clone(),
+            automations_open,
+            inbox_open,
+            board_open,
+        );
         // (Or opened on one: straight to the thread it was on.)
         let picked = match &self.shown {
             Some(before) => *before != shown,
@@ -6717,6 +7120,18 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &About, window, cx| show_about(window, cx)))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 crate::palette::open(cx.entity(), &this.store, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenInbox, _, cx| this.open_inbox(cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenIssues, window, cx| this.open_issue_picker(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenPromptLibrary, window, cx| {
+                this.open_prompt_library(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenBoard, _, cx| this.open_board(cx)))
+            .on_action(cx.listener(|this, _: &OpenBtw, window, cx| this.open_btw(None, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenContextInspector, window, cx| {
+                this.open_context_inspector(window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &QuoteSelection, window, cx| {

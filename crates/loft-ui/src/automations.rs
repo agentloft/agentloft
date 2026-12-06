@@ -90,6 +90,7 @@ struct Editor {
     effort: Option<String>,
     permission: Option<PermissionMode>,
     worktree: bool,
+    reuse_thread: bool,
     enabled: bool,
     error: Option<String>,
     saving: bool,
@@ -255,6 +256,7 @@ impl AutomationsPage {
             effort: spec.as_ref().and_then(|s| s.effort.clone()),
             permission: spec.as_ref().and_then(|s| s.permission_mode),
             worktree: spec.as_ref().is_some_and(|s| s.worktree),
+            reuse_thread: spec.as_ref().is_some_and(|s| s.reuse_thread),
             enabled: spec.as_ref().is_none_or(|s| s.enabled),
             error: None,
             saving: false,
@@ -319,6 +321,7 @@ impl AutomationsPage {
                 effort: e.effort.clone(),
                 permission_mode: e.permission,
                 worktree: e.worktree,
+                reuse_thread: e.reuse_thread,
             },
         ))
     }
@@ -1132,7 +1135,8 @@ impl AutomationsPage {
         } else {
             "New automation"
         };
-        let (worktree, enabled, saving) = (e.worktree, e.enabled, e.saving);
+        let (worktree, reuse_thread, enabled, saving) =
+            (e.worktree, e.reuse_thread, e.enabled, e.saving);
         v_flex()
             .gap_4()
             .p_5()
@@ -1215,6 +1219,16 @@ impl AutomationsPage {
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let on = *checked;
                                 this.editor_mut(|e| e.worktree = on, cx)
+                            })),
+                    )
+                    .child(
+                        Switch::new("automation-reuse-thread")
+                            .cursor_pointer()
+                            .checked(reuse_thread)
+                            .label("Reuse the same thread")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let on = *checked;
+                                this.editor_mut(|e| e.reuse_thread = on, cx)
                             })),
                     )
                     .child(

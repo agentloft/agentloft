@@ -4,7 +4,8 @@
 
 use crate::workspace::{
     AddProject, ApproveOnce, ApproveSession, DenyRequest, FocusSearch, Interrupt, NewChat, NewTab,
-    NewThread, NewWindow, OpenPalette, OpenSettings, Quit, ShowBrowser, ShowChanges, ShowFiles,
+    NewThread, NewWindow, OpenBoard, OpenBtw, OpenContextInspector, OpenInbox, OpenIssues,
+    OpenPalette, OpenPromptLibrary, OpenSettings, Quit, ShowBrowser, ShowChanges, ShowFiles,
     SteerMessage, TogglePanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
 };
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
@@ -106,6 +107,54 @@ pub const SHORTCUTS: &[Shortcut] = &[
         "secondary-k",
         WORKSPACE,
         OpenPalette
+    ),
+    shortcut!(
+        "inbox",
+        "Needs-attention inbox",
+        "General",
+        "secondary-shift-i",
+        WORKSPACE,
+        OpenInbox
+    ),
+    shortcut!(
+        "github_issues",
+        "Start thread from GitHub issue",
+        "General",
+        "secondary-shift-g",
+        WORKSPACE,
+        OpenIssues
+    ),
+    shortcut!(
+        "prompt_library",
+        "Prompt library",
+        "General",
+        "secondary-shift-p",
+        WORKSPACE,
+        OpenPromptLibrary
+    ),
+    shortcut!(
+        "board",
+        "Kanban thread board",
+        "General",
+        "secondary-shift-b",
+        WORKSPACE,
+        OpenBoard
+    ),
+    shortcut!(
+        "btw",
+        "Quick side-chat (/btw)",
+        "Conversation",
+        "secondary-shift-/",
+        WORKSPACE,
+        OpenBtw
+    ),
+    shortcut!(
+        "context_inspector",
+        "Rules, skills & MCP inspector",
+        "General",
+        "secondary-shift-m",
+        WORKSPACE,
+        OpenContextInspector
     ),
     shortcut!(
         "search",

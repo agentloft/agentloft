@@ -301,3 +301,150 @@ pub struct Attachment {
     pub mime: String,
     pub data: Bytes,
 }
+
+/// An action on a single file in a thread's git working tree.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitFileActionKind {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+/// A TCP port a thread's terminal or workspace process is listening on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListeningPort {
+    pub port: u16,
+    pub pid: u32,
+    pub process: String,
+    pub url: String,
+}
+
+/// Where a saved prompt template lives.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptScope {
+    Project,
+    User,
+}
+
+/// A reusable prompt template stored as Markdown under
+/// `<project>/.agentloft/prompts/<id>.md` or `<home>/prompts/<id>.md`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptTemplate {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub body: String,
+    pub scope: PromptScope,
+}
+
+/// Detailed status of a single CI check on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheckDetail {
+    pub name: String,
+    pub state: crate::ChecksState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// Tail of the failed job log when available (capped for prompt injection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_log: Option<String>,
+}
+
+/// A review comment or discussion thread on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewComment {
+    pub id: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub resolved: bool,
+}
+
+/// Detailed PR inspection returned by `Request::PullRequestDetails`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestDetails {
+    pub pr: crate::PullRequest,
+    #[serde(default)]
+    pub checks: Vec<PullRequestCheckDetail>,
+    #[serde(default)]
+    pub comments: Vec<PullRequestReviewComment>,
+}
+
+/// A GitHub issue returned by `Request::ListIssues`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubIssue {
+    pub number: u64,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub url: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub state: String,
+}
+
+/// Kind of agent context file discovered by `Request::InspectWorkspaceContext`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextFileKind {
+    Rule,
+    Skill,
+    Config,
+}
+
+/// A rule file (`AGENTS.md`, `CLAUDE.md`, …), `SKILL.md` skill, or config file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextFile {
+    pub name: String,
+    /// Display path or relative path when inside the project.
+    pub rel_path: String,
+    /// Absolute path on disk (for opening in the viewer).
+    pub abs_path: String,
+    #[serde(default)]
+    pub description: String,
+    pub kind: ContextFileKind,
+    pub scope: PromptScope,
+    pub exists: bool,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// An MCP server entry discovered in project or user agent configs (values redacted).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerSummary {
+    pub name: String,
+    /// Where it was configured (e.g. `.mcp.json`, `~/.claude.json`, `~/.codex/config.toml`).
+    pub source: String,
+    /// `stdio` or `http` / `sse`.
+    pub transport: String,
+    /// Executable command or server URL.
+    pub target: String,
+    /// Configured environment variable names (values are never returned).
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    pub scope: PromptScope,
+}
+
+/// Snapshot of rules, skills, and MCP servers for a project and user home.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceContext {
+    #[serde(default)]
+    pub rules: Vec<ContextFile>,
+    #[serde(default)]
+    pub skills: Vec<ContextFile>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerSummary>,
+}

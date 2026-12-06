@@ -7,12 +7,15 @@ mod agent_updates;
 mod automations;
 mod browser;
 mod cleanup;
+mod context;
 pub mod devices;
 mod forks;
 mod handoff;
 mod item_pages;
 mod limits;
 mod pages;
+mod ports;
+mod prompts;
 mod pull_requests;
 mod remote;
 mod scripts;
@@ -2191,6 +2194,91 @@ impl Core {
             Request::VoiceLiveFeed { id, audio } => self.voice_live_feed(id, audio.0).await,
             Request::VoiceLiveFinish { id, audio } => self.voice_live_finish(id, audio.0).await,
             Request::VoiceLiveCancel { id } => self.voice_live_cancel(id).await,
+            Request::GitFileAction {
+                thread_id,
+                path,
+                action,
+            } => {
+                self.git_file_action(&thread_id, &path, action).await?;
+                Ok(Response::Ok)
+            }
+            Request::PullRequestDetails { thread_id } => Ok(Response::PullRequestDetails {
+                details: self.pull_request_details(&thread_id).await?,
+            }),
+            Request::ListIssues {
+                project_id,
+                query,
+                limit,
+            } => Ok(Response::Issues {
+                issues: self
+                    .list_issues(&project_id, query.as_deref(), limit)
+                    .await?,
+            }),
+            Request::ListPorts { thread_id } => {
+                let prefix = format!("thread:{}", thread_id.as_str());
+                let pids = self.terminals.pids_prefix(&prefix);
+                let ports = tokio::task::spawn_blocking(move || ports::discover_for_pids(&pids))
+                    .await
+                    .map_err(internal)?;
+                Ok(Response::Ports { ports })
+            }
+            Request::ListPrompts { project_id } => {
+                let core = self.clone();
+                let prompts =
+                    tokio::task::spawn_blocking(move || core.list_prompts(project_id.as_ref()))
+                        .await
+                        .map_err(internal)??;
+                Ok(Response::Prompts { prompts })
+            }
+            Request::SavePrompt {
+                project_id,
+                scope,
+                id,
+                name,
+                description,
+                body,
+            } => {
+                let core = self.clone();
+                let prompts = tokio::task::spawn_blocking(move || {
+                    core.save_prompt(project_id.as_ref(), scope, &id, &name, &description, &body)
+                })
+                .await
+                .map_err(internal)??;
+                Ok(Response::Prompts { prompts })
+            }
+            Request::DeletePrompt {
+                project_id,
+                scope,
+                id,
+            } => {
+                let core = self.clone();
+                let prompts = tokio::task::spawn_blocking(move || {
+                    core.delete_prompt(project_id.as_ref(), scope, &id)
+                })
+                .await
+                .map_err(internal)??;
+                Ok(Response::Prompts { prompts })
+            }
+            Request::WriteFile {
+                root,
+                rel_path,
+                content,
+            } => {
+                let core = self.clone();
+                tokio::task::spawn_blocking(move || core.write_file(&root, &rel_path, &content))
+                    .await
+                    .map_err(internal)??;
+                Ok(Response::Ok)
+            }
+            Request::InspectWorkspaceContext { project_id } => {
+                let core = self.clone();
+                let context = tokio::task::spawn_blocking(move || {
+                    core.inspect_workspace_context(project_id.as_ref())
+                })
+                .await
+                .map_err(internal)??;
+                Ok(Response::WorkspaceContext { context })
+            }
         }
     }
 
@@ -2561,6 +2649,8 @@ impl Core {
             HarnessId::CODEX => "codex",
             HarnessId::OPENCODE => "opencode",
             HarnessId::GEMINI => "gemini",
+            HarnessId::ANTIGRAVITY => "agy",
+            HarnessId::KIRO => "kiro-cli",
             other => {
                 return Err(ErrorBody::new(
                     ErrorCode::BadRequest,
@@ -2623,6 +2713,27 @@ impl Core {
                         cmd.args(["-m", m]);
                     }
                 }
+                HarnessId::ANTIGRAVITY => {
+                    cmd.args([
+                        "--output-format",
+                        "text",
+                        "--disable-slash-commands",
+                        "--effort",
+                        "low",
+                    ]);
+                    if let Some(m) = &model {
+                        cmd.args(["--model", m]);
+                    }
+                    // `agy --print` takes the prompt as its flag value rather
+                    // than reading plain text from stdin.
+                    cmd.arg(format!("--print={prompt}"));
+                }
+                HarnessId::KIRO => {
+                    cmd.args(["chat", "--no-interactive", "--trust-tools="]);
+                    if let Some(m) = &model {
+                        cmd.args(["--model", m]);
+                    }
+                }
                 _ => {
                     // No `-p`: Gemini runs headless when stdin isn't a
                     // terminal, and its prompt is what stdin says.
@@ -2633,27 +2744,38 @@ impl Core {
             }
             use std::io::Write as _;
             use std::process::Stdio;
+            let pass_on_stdin = kind.as_str() != HarnessId::ANTIGRAVITY;
             let mut child = cmd
                 .current_dir(&dir)
                 .env_clear()
                 .envs(env.iter())
                 .env("NO_COLOR", "1")
-                .stdin(Stdio::piped())
+                .stdin(if pass_on_stdin {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .with_context(|| format!("run {}", binary.display()))?;
-            let mut stdin = child.stdin.take().context("the agent's stdin")?;
-            // Written beside reading its output: a long prompt fills the
-            // pipe before the CLI has read it all. A CLI that stops reading
-            // early (it failed) says why on stderr.
-            let writer = std::thread::spawn(move || {
-                let _ = stdin.write_all(prompt.as_bytes());
-            });
+            let writer = if pass_on_stdin {
+                let mut stdin = child.stdin.take().context("the agent's stdin")?;
+                // Written beside reading its output: a long prompt fills the
+                // pipe before the CLI has read it all. A CLI that stops reading
+                // early (it failed) says why on stderr.
+                Some(std::thread::spawn(move || {
+                    let _ = stdin.write_all(prompt.as_bytes());
+                }))
+            } else {
+                None
+            };
             let out = child
                 .wait_with_output()
                 .with_context(|| format!("run {}", binary.display()))?;
-            let _ = writer.join();
+            if let Some(w) = writer {
+                let _ = w.join();
+            }
             anyhow::ensure!(
                 out.status.success(),
                 "{} failed: {}",

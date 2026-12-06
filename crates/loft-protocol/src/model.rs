@@ -89,6 +89,19 @@ pub fn app_builtin_commands() -> Vec<SlashCommandInfo> {
     vec![
         c("model", "Choose the model and reasoning effort"),
         c("diff", "Show this thread's changes"),
+        c("pr", "Inspect pull request checks & review comments"),
+        c(
+            "btw",
+            "Ask a quick one-shot side question without interrupting the thread",
+        ),
+        c("inbox", "Open the needs-attention inbox"),
+        c("board", "Open the Kanban thread board"),
+        c("issues", "Start a new thread from a GitHub issue"),
+        c("prompts", "Open the reusable prompt library"),
+        c(
+            "skills",
+            "Inspect project & global Rules, Skills, and MCP servers",
+        ),
         c("new", "Start a new thread"),
         c("fork", "Fork this thread into a new one"),
     ]
@@ -421,7 +434,8 @@ impl PullRequestChecks {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ChecksState {
     Passing,
     Failing,

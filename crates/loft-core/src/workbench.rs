@@ -4,7 +4,7 @@
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     DiffFileStat, DiffResult, DiffScope, DirEntry, ErrorBody, ErrorCode, FileContent, FsRoot,
-    ItemBody, ItemStatus, ProjectId, ReadDetail, ThreadId, Turn, TurnStatus,
+    GitFileActionKind, ItemBody, ItemStatus, ProjectId, ReadDetail, ThreadId, Turn, TurnStatus,
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -188,6 +188,37 @@ impl Core {
         self.read_file_at(&path, rel, offset)
     }
 
+    /// Write UTF-8 text to `rel` strictly inside `root` (creates parent dirs
+    /// inside `root` when needed; refuses path escapes and symlink escapes).
+    pub(crate) fn write_file(&self, root: &FsRoot, rel: &str, content: &str) -> CoreResult<()> {
+        const MAX_WRITE: usize = 10 * 1024 * 1024;
+        if content.len() > MAX_WRITE {
+            return Err(bad("file is too large to save here"));
+        }
+        let trimmed = rel.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return Err(bad("path cannot be empty"));
+        }
+        let (base, full) = self.resolve(root, trimmed)?;
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| bad(format!("{trimmed}: {e}")))?;
+            if let (Ok(c_base), Ok(c_parent)) = (base.canonicalize(), parent.canonicalize())
+                && !c_parent.starts_with(&c_base)
+            {
+                return Err(bad("path resolves outside the project"));
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && meta.file_type().is_symlink()
+            && let (Ok(c_base), Ok(c_full)) = (base.canonicalize(), full.canonicalize())
+            && !c_full.starts_with(&c_base)
+        {
+            return Err(bad("symlink resolves outside the project"));
+        }
+        std::fs::write(&full, content.as_bytes()).map_err(|e| bad(format!("{trimmed}: {e}")))?;
+        Ok(())
+    }
+
     /// A project's icon: the image chosen for it, else the one found in
     /// its folder (`Request::ProjectIcon`).
     pub(crate) fn project_icon(&self, id: &ProjectId) -> CoreResult<FileContent> {
@@ -369,6 +400,32 @@ impl Core {
             base,
             omitted,
         })
+    }
+
+    /// Stage, unstage, or discard a single file in `thread_id`'s working tree.
+    pub(crate) async fn git_file_action(
+        &self,
+        thread_id: &ThreadId,
+        rel_path: &str,
+        action: GitFileActionKind,
+    ) -> CoreResult<()> {
+        let root = FsRoot::Thread(thread_id.clone());
+        let (base, _) = self.resolve(&root, rel_path)?;
+        let rel = rel_path.trim_start_matches('/').to_owned();
+        if rel.is_empty() {
+            return Err(bad("path cannot be empty"));
+        }
+        tokio::task::spawn_blocking(move || {
+            let repo = loft_git::repo_root(&base).unwrap_or(base);
+            match action {
+                GitFileActionKind::Stage => loft_git::stage_file(&repo, &rel),
+                GitFileActionKind::Unstage => loft_git::unstage_file(&repo, &rel),
+                GitFileActionKind::Discard => loft_git::discard_file(&repo, &rel),
+            }
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|e| bad(e.to_string()))
     }
 
     pub(crate) fn list_threads_json(

@@ -29,6 +29,10 @@ pub struct AutomationSpec {
     /// Each run in a new worktree of its own (else the project checkout).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
+    /// Send each run as a new turn in the previous run's thread (if it still
+    /// exists and isn't archived) instead of creating a brand-new thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_thread: bool,
 }
 
 fn yes() -> bool {
@@ -174,6 +178,7 @@ mod tests {
                 effort: None,
                 permission_mode: None,
                 worktree: false,
+                reuse_thread: false,
             },
             created_at_ms: 1,
             updated_at_ms: 1,

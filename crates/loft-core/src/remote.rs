@@ -367,6 +367,13 @@ impl Core {
             | Request::UnarchiveThread { .. }
             | Request::CreatePullRequest { .. }
             | Request::RefreshPullRequest { .. }
+            | Request::PullRequestDetails { .. }
+            | Request::ListIssues { .. }
+            | Request::GitFileAction { .. }
+            | Request::ListPorts { .. }
+            | Request::ListPrompts { .. }
+            | Request::SavePrompt { .. }
+            | Request::DeletePrompt { .. }
             | Request::ArchiveThread { .. }
             | Request::DeleteThread { .. }
             | Request::CleanUpWorktree { .. }
@@ -389,6 +396,8 @@ impl Core {
             // Reads scoped to a project or thread folder by `FsRoot`.
             | Request::ListDir { .. }
             | Request::ReadFile { .. }
+            | Request::WriteFile { .. }
+            | Request::InspectWorkspaceContext { .. }
             | Request::FindFiles { .. }
             | Request::GetDiff { .. }
             | Request::ThreadItems { .. }
