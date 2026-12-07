@@ -29,7 +29,6 @@ pub fn agent_logo(harness: &str, size: Pixels, p: &Palette) -> AnyElement {
     let (path, color) = match harness {
         HarnessId::CLAUDE => ("brand/claude.svg", rgb(0xD97757).into()),
         HarnessId::CODEX => ("brand/openai.svg", p.foreground),
-        HarnessId::GEMINI => ("brand/gemini.svg", rgb(0x8E75B2).into()),
         HarnessId::OPENCODE => ("brand/opencode.svg", p.foreground),
         HarnessId::KIRO => ("brand/kiro.svg", p.foreground),
         HarnessId::ANTIGRAVITY => {

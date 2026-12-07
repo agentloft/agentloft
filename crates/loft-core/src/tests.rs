@@ -3816,7 +3816,7 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
     std::fs::create_dir_all(&log).unwrap();
-    let names = ["claude", "codex", "opencode", "gemini"];
+    let names = ["claude", "codex", "opencode"];
     let mut config = String::new();
     for name in names {
         let script = dir.path().join(name);
@@ -3852,7 +3852,7 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
     assert!(
         core.config()
             .harness
-            .gemini
+            .opencode
             .path
             .starts_with(&*dir.path().to_string_lossy())
     );

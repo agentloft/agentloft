@@ -50,7 +50,7 @@ ids_uuid!(TerminalId);
 ids_uuid!(PageId);
 ids_uuid!(AutomationId);
 
-/// Which harness drives a thread: `claude`, `codex`, `acp:gemini`, …
+/// Which harness drives a thread: `claude`, `codex`, `opencode`, `antigravity`, `kiro`, …
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HarnessId(pub String);
@@ -59,7 +59,6 @@ impl HarnessId {
     pub const CLAUDE: &'static str = "claude";
     pub const CODEX: &'static str = "codex";
     pub const OPENCODE: &'static str = "opencode";
-    pub const GEMINI: &'static str = "gemini";
     pub const ANTIGRAVITY: &'static str = "antigravity";
     pub const KIRO: &'static str = "kiro";
     pub const FAKE: &'static str = "fake";

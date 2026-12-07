@@ -24,7 +24,7 @@ fn title_agents() -> impl Iterator<Item = (&'static str, &'static str)> {
     AGENTS.into_iter().filter(|(id, _)| {
         matches!(
             *id,
-            HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE | HarnessId::GEMINI
+            HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE
         )
     })
 }

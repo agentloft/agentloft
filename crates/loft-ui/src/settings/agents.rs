@@ -18,11 +18,10 @@ use gpui_kit::{
 use loft_config::{HarnessConfig, SettingValue};
 use loft_protocol::{HarnessId, ModelInfo, PermissionMode};
 
-pub(super) const AGENTS: [(&str, &str); 6] = [
+pub(super) const AGENTS: [(&str, &str); 5] = [
     (HarnessId::CLAUDE, "Claude Code"),
     (HarnessId::CODEX, "Codex"),
     (HarnessId::OPENCODE, "OpenCode"),
-    (HarnessId::GEMINI, "Gemini CLI"),
     (HarnessId::ANTIGRAVITY, "Antigravity"),
     (HarnessId::KIRO, "Kiro"),
 ];
@@ -87,7 +86,6 @@ fn agent_config(config: &loft_config::Config, id: &str) -> HarnessConfig {
     match id {
         HarnessId::CODEX => config.harness.codex.clone(),
         HarnessId::OPENCODE => config.harness.opencode.clone(),
-        HarnessId::GEMINI => config.harness.gemini.clone(),
         HarnessId::ANTIGRAVITY => config.harness.antigravity.clone(),
         HarnessId::KIRO => config.harness.kiro.clone(),
         _ => config.harness.claude.clone(),

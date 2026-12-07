@@ -6895,7 +6895,6 @@ impl WorkspaceView {
             ),
             (HarnessId::CODEX, "Codex", "npm i -g @openai/codex"),
             (HarnessId::OPENCODE, "OpenCode", ""),
-            (HarnessId::GEMINI, "Gemini CLI", ""),
             (HarnessId::ANTIGRAVITY, "Antigravity", ""),
             (HarnessId::KIRO, "Kiro", ""),
         ] {
@@ -8550,7 +8549,6 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
         HarnessId::CLAUDE => "Claude",
         HarnessId::CODEX => "Codex",
         HarnessId::OPENCODE => "OpenCode",
-        HarnessId::GEMINI => "Gemini",
         HarnessId::ANTIGRAVITY => "Antigravity",
         HarnessId::KIRO => "Kiro",
         HarnessId::FAKE => "Echo",

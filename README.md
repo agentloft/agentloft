@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Run your coding agents side by side.</b><br>
-  A native desktop app for Claude Code, Codex and ACP agents (Antigravity, Gemini CLI, Kiro, OpenCode):<br>
+  A native desktop app for Claude Code, Codex and ACP agents (Antigravity, Kiro, OpenCode):<br>
   each thread with its own worktree, live diffs, a real terminal and a browser the agent can drive.
 </p>
 
@@ -70,7 +70,7 @@ Shortcuts are shown with ⌘ here; on Windows and Linux they use Ctrl. <kbd>⌘K
 
 ### Agents
 
-- **Claude Code** through its stream-json control protocol, **Codex** through `codex app-server`, and **Antigravity**, **Gemini CLI**, **Kiro** and **OpenCode** through the [Agent Client Protocol](https://agentclientprotocol.com).
+- **Claude Code** through its stream-json control protocol, **Codex** through `codex app-server`, and **Antigravity**, **Kiro** and **OpenCode** through the [Agent Client Protocol](https://agentclientprotocol.com).
 - Model and permission mode per thread, from what each agent actually offers.
 - Images by paste, drag-and-drop or the paperclip; `/` slash commands and `@` file mentions complete as you type.
 - Queue messages while a turn runs: the daemon sends each one when the turn before it ends, whether the app is open or not.

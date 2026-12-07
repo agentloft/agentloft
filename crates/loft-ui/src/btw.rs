@@ -25,7 +25,6 @@ const HARNESS_ORDER: &[&str] = &[
     HarnessId::ANTIGRAVITY,
     HarnessId::KIRO,
     HarnessId::OPENCODE,
-    HarnessId::GEMINI,
 ];
 
 /// Build a compact context snippet from the thread's most recent messages so

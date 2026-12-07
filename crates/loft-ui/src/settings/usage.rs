@@ -459,7 +459,6 @@ fn agent_name(id: &str) -> String {
         HarnessId::CLAUDE => "Claude Code".into(),
         HarnessId::CODEX => "Codex".into(),
         HarnessId::OPENCODE => "OpenCode".into(),
-        HarnessId::GEMINI => "Gemini CLI".into(),
         HarnessId::ANTIGRAVITY => "Antigravity".into(),
         HarnessId::KIRO => "Kiro".into(),
         other => other.to_owned(),
@@ -473,7 +472,6 @@ fn agent_color(id: &str, p: &Palette) -> Hsla {
         HarnessId::CLAUDE => hex(0xD97757),
         HarnessId::CODEX => p.foreground.opacity(0.85),
         HarnessId::OPENCODE => hex(0x5B9BD5),
-        HarnessId::GEMINI => hex(0x4FAE8B),
         HarnessId::ANTIGRAVITY => hex(0x4285F4),
         _ => p.muted_foreground,
     }

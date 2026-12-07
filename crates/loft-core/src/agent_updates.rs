@@ -100,7 +100,6 @@ fn known_packages(harness: &str) -> &'static [&'static str] {
     match harness {
         "claude" => &["@anthropic-ai/claude-code"],
         "codex" => &["@openai/codex"],
-        "gemini" => &["@google/gemini-cli"],
         "opencode" => &["opencode-ai", "@opencode/cli"],
         _ => &[],
     }
@@ -319,7 +318,7 @@ mod tests {
             "https://formulae.brew.sh/api/cask/codex.json".to_owned()
         );
         let formula = Source::Brew {
-            name: "gemini-cli".into(),
+            name: "opencode".into(),
             cask: false,
         };
         assert_eq!(
@@ -410,9 +409,9 @@ mod tests {
         assert_eq!(found.command, Some((bin, vec!["update".to_owned()])));
 
         // Anywhere else: no check.
-        let other = root.join("opt/bin/gemini");
+        let other = root.join("opt/bin/opencode");
         file(&other);
-        assert_eq!(locate("gemini", &other, &env(&root)), None);
+        assert_eq!(locate("opencode", &other, &env(&root)), None);
     }
 
     #[test]

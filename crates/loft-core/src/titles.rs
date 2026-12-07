@@ -45,7 +45,7 @@ pub(crate) fn writer(
     };
     if !matches!(
         harness.as_str(),
-        HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE | HarnessId::GEMINI
+        HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE
     ) {
         return None;
     }

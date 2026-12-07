@@ -293,7 +293,7 @@ pub struct VoiceConfig {
     pub unload_after: String,
     /// What tidies a transcript before it lands in the composer: `off`,
     /// `local:<model>` (a small model on this computer), or an agent and
-    /// model (`claude:haiku`, `codex:<model>`, `gemini:<model>`, …).
+    /// model (`claude:haiku`, `codex:<model>`, `opencode:<model>`, …).
     pub cleanup: String,
     /// Added to the cleanup instructions.
     pub cleanup_instructions: String,
@@ -971,7 +971,6 @@ pub struct HarnessConfigs {
     pub claude: HarnessConfig,
     pub codex: HarnessConfig,
     pub opencode: HarnessConfig,
-    pub gemini: HarnessConfig,
     pub antigravity: HarnessConfig,
     pub kiro: HarnessConfig,
     /// User-defined ACP agents (`[[harness.acp]]` in `config.toml`).

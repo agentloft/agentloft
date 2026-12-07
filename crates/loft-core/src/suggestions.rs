@@ -28,7 +28,7 @@ If the agent asked the user a question, answer it the way the user most likely w
 pub(crate) fn can_ask(harness: &HarnessId) -> bool {
     matches!(
         harness.as_str(),
-        HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE | HarnessId::GEMINI
+        HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE
     )
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "loft-harness-acp"
-description = "ACP harnesses (OpenCode, Gemini CLI, …): Agent Client Protocol over stdio (PLAN §2.6)"
+description = "ACP harnesses (OpenCode, Antigravity, Kiro, …): Agent Client Protocol over stdio (PLAN §2.6)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

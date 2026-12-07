@@ -27,7 +27,6 @@ const AGENTS: &[&str] = &[
     HarnessId::CLAUDE,
     HarnessId::CODEX,
     HarnessId::OPENCODE,
-    HarnessId::GEMINI,
     HarnessId::ANTIGRAVITY,
     HarnessId::KIRO,
 ];
@@ -169,7 +168,7 @@ const KEYS: &[Key] = &[
     },
     Key {
         key: "titles.agent",
-        kind: Kind::OneOf(&["thread", "claude", "codex", "opencode", "gemini"]),
+        kind: Kind::OneOf(&["thread", "claude", "codex", "opencode"]),
         about: "Which agent writes thread titles; \"thread\" = the thread's own",
     },
     Key {

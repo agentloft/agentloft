@@ -2786,14 +2786,15 @@ impl Core {
 /// `[harness.<id>]` settings for a harness (defaults when unknown).
 impl Core {
     /// A one-off answer from an agent's CLI: no tools, no session, low
-    /// effort (Claude `-p`, `codex exec`, `opencode run`, headless `gemini`).
+    /// effort (Claude `-p`, `codex exec`, `opencode run`, `agy --print`,
+    /// `kiro-cli chat`).
     ///
-    /// The prompt (the user's conversation) goes on the CLI's stdin, never
-    /// its command line: every account on the computer can read a
-    /// process's arguments (`/proc/<pid>/cmdline` on Linux, `ps`). Each of
-    /// these reads its prompt from stdin when given none as an argument
-    /// and stdin isn't a terminal (checked against Claude Code 2.1, Codex
-    /// 0.170, OpenCode 2.3 and Gemini CLI's `isHeadlessMode`).
+    /// The prompt (the user's conversation) goes on the CLI's stdin when
+    /// supported, never its command line: every account on the computer can
+    /// read a process's arguments (`/proc/<pid>/cmdline` on Linux, `ps`).
+    /// Each of these reads its prompt from stdin when given none as an
+    /// argument and stdin isn't a terminal (checked against Claude Code 2.1,
+    /// Codex 0.170 and OpenCode 2.3).
     pub(crate) async fn ask_once(
         &self,
         prompt: String,
@@ -2807,7 +2808,6 @@ impl Core {
             HarnessId::CLAUDE => "claude",
             HarnessId::CODEX => "codex",
             HarnessId::OPENCODE => "opencode",
-            HarnessId::GEMINI => "gemini",
             HarnessId::ANTIGRAVITY => "agy",
             HarnessId::KIRO => "kiro-cli",
             other => {
@@ -2893,12 +2893,8 @@ impl Core {
                         cmd.args(["--model", m]);
                     }
                 }
-                _ => {
-                    // No `-p`: Gemini runs headless when stdin isn't a
-                    // terminal, and its prompt is what stdin says.
-                    if let Some(m) = &model {
-                        cmd.args(["-m", m]);
-                    }
+                other => {
+                    anyhow::bail!("`{other}` can't answer one-off questions");
                 }
             }
             use std::io::Write as _;
@@ -3000,7 +2996,6 @@ pub(crate) fn harness_config(
         HarnessId::CODEX => config.harness.codex.clone(),
         HarnessId::CLAUDE => config.harness.claude.clone(),
         HarnessId::OPENCODE => config.harness.opencode.clone(),
-        HarnessId::GEMINI => config.harness.gemini.clone(),
         HarnessId::ANTIGRAVITY => config.harness.antigravity.clone(),
         HarnessId::KIRO => config.harness.kiro.clone(),
         other => {
@@ -3211,26 +3206,6 @@ fn probe_harness_auth(
                 account: has_creds.then(|| "Google Antigravity".into()),
                 login_command: Some("agy acp --login".into()),
                 hint: (!has_creds).then(|| "Run `agy acp --login` to sign in.".into()),
-            })
-        }
-        HarnessId::GEMINI => {
-            if has_env("GEMINI_API_KEY") || has_env("GOOGLE_API_KEY") {
-                return Some(loft_protocol::HarnessAuth {
-                    signed_in: true,
-                    account: Some("API key".into()),
-                    login_command: Some("gemini".into()),
-                    hint: None,
-                });
-            }
-            let signed_in = home.as_ref().is_some_and(|h| {
-                h.join(".gemini/oauth_creds.json").is_file()
-                    || h.join(".gemini/google_accounts.json").is_file()
-            });
-            Some(loft_protocol::HarnessAuth {
-                signed_in,
-                account: signed_in.then(|| "Google account".into()),
-                login_command: Some("gemini".into()),
-                hint: (!signed_in).then(|| "Run `gemini` to sign in.".into()),
             })
         }
         HarnessId::OPENCODE => {

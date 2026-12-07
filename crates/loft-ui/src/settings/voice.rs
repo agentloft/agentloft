@@ -72,7 +72,6 @@ const LANGUAGES: &[(&str, &str)] = &[
 const AGENTS: &[(&str, &str, Option<&str>)] = &[
     (HarnessId::CLAUDE, "Claude Code", Some("haiku")),
     (HarnessId::CODEX, "Codex", None),
-    (HarnessId::GEMINI, "Gemini CLI", None),
     (HarnessId::OPENCODE, "OpenCode", None),
 ];
 

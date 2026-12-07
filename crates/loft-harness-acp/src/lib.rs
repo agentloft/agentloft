@@ -1,6 +1,6 @@
 //! ACP harnesses (PLAN §2.6, M6): agents that speak the Agent Client Protocol
 //! (JSON-RPC 2.0 over newline-delimited stdio) — OpenCode (`opencode acp`),
-//! Gemini CLI (`gemini --acp`), Antigravity (`agy acp`) and Kiro (`kiro-cli acp`).
+//! Antigravity (`agy acp`) and Kiro (`kiro-cli acp`).
 //! One agent process per active thread, with the Agentloft MCP server attached
 //! through the session's `mcpServers`.
 //!
@@ -27,7 +27,7 @@ use translate::{Out, Translator};
 /// One ACP agent preset: which binary to run with which arguments.
 #[derive(Debug)]
 pub struct AcpHarness {
-    /// Harness id (`opencode`, `gemini`, …).
+    /// Harness id (`opencode`, `antigravity`, `kiro`, …).
     pub id: String,
     /// Human name for messages ("OpenCode").
     pub display: String,
@@ -68,15 +68,6 @@ impl AcpHarness {
             "opencode",
             vec!["acp".into()],
         )
-    }
-
-    /// Gemini CLI: `gemini --acp`, or `--experimental-acp` on versions whose
-    /// `--help` doesn't list `--acp` yet.
-    pub fn gemini() -> Self {
-        Self {
-            legacy_args: Some(vec!["--experimental-acp".into()]),
-            ..Self::new(HarnessId::GEMINI, "Gemini", "gemini", vec!["--acp".into()])
-        }
     }
 
     /// Google Antigravity CLI 1.5 and newer.
@@ -1021,12 +1012,6 @@ mod tests {
         assert!(!oc.capabilities().steer);
         let args = oc.build_args(Path::new("/nonexistent/opencode"), &cfg(vec!["-x".into()]));
         assert_eq!(args, vec!["acp", "-x"]);
-        let gem = AcpHarness::gemini();
-        assert_eq!(gem.id().as_str(), "gemini");
-        assert!(!gem.capabilities().steer);
-        // No runnable binary to probe: the current flag spelling is used.
-        let args = gem.build_args(Path::new("/nonexistent/gemini"), &cfg(vec![]));
-        assert_eq!(args, vec!["--acp"]);
         let agy = AcpHarness::antigravity();
         assert_eq!(agy.id().as_str(), "antigravity");
         assert_eq!(agy.binary_name, "agy");

@@ -980,7 +980,6 @@ impl AppStore {
             (HarnessId::CLAUDE, &config.harness.claude),
             (HarnessId::CODEX, &config.harness.codex),
             (HarnessId::OPENCODE, &config.harness.opencode),
-            (HarnessId::GEMINI, &config.harness.gemini),
             (HarnessId::ANTIGRAVITY, &config.harness.antigravity),
             (HarnessId::KIRO, &config.harness.kiro),
         ] {
@@ -1003,7 +1002,6 @@ impl AppStore {
         ];
         for (id, name) in [
             (HarnessId::OPENCODE, "OpenCode"),
-            (HarnessId::GEMINI, "Gemini"),
             (HarnessId::ANTIGRAVITY, "Antigravity"),
             (HarnessId::KIRO, "Kiro"),
         ] {
@@ -1053,7 +1051,6 @@ impl AppStore {
             HarnessId::CLAUDE,
             HarnessId::CODEX,
             HarnessId::OPENCODE,
-            HarnessId::GEMINI,
             HarnessId::ANTIGRAVITY,
             HarnessId::KIRO,
         ]
