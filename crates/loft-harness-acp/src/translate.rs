@@ -6,6 +6,7 @@
 //! 1.15) and were checked against OpenCode 2.2.5's real output. Parsing is
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
+use crate::subagents::SubagentNotice;
 use loft_harness::{HarnessEvent, McpServer, ToolResult};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
@@ -302,6 +303,8 @@ pub struct Translator {
     autonomous_spoke: bool,
     /// Ready to finish the autonomous turn after a short quiet window.
     autonomous_settle: bool,
+    /// Pending signals for the local Antigravity subagent transcript watcher.
+    subagent_notices: Vec<SubagentNotice>,
 }
 
 impl Translator {
@@ -589,9 +592,16 @@ impl Translator {
         self.interrupted = false;
         self.cost_at_start = self.cost_now;
         self.waiting_subagents.clear();
+        if self.is_antigravity {
+            self.subagent_notices.push(SubagentNotice::TurnStarted);
+        }
         let mut out = self.sync_background_tasks();
         out.push(Out::Event(HarnessEvent::TurnStarted));
         out
+    }
+
+    pub(crate) fn take_subagent_notices(&mut self) -> Vec<SubagentNotice> {
+        std::mem::take(&mut self.subagent_notices)
     }
 
     /// A prompt with images as `(mime, base64)`.
@@ -601,6 +611,9 @@ impl Translator {
         self.autonomous_spoke = false;
         self.autonomous_settle = false;
         self.waiting_subagents.clear();
+        if self.is_antigravity {
+            self.subagent_notices.push(SubagentNotice::TurnStarted);
+        }
         let mut out = self.sync_background_tasks();
         out.push(Out::Event(HarnessEvent::TurnStarted));
         if let Some(error) = self.fatal.clone() {
@@ -1012,7 +1025,13 @@ impl Translator {
                         .to_owned(),
                     _ => self.resume.clone().unwrap_or_default(),
                 };
-                self.session_id = Some(session);
+                self.session_id = Some(session.clone());
+                if self.is_antigravity && !session.is_empty() {
+                    self.subagent_notices.push(SubagentNotice::SessionReady {
+                        session_id: session,
+                        resumed: kind != Pending::NewSession,
+                    });
+                }
                 // A fresh session's cumulative cost starts at zero; a resumed
                 // one's is unknown until the first update.
                 self.cost_now = (kind == Pending::NewSession).then_some(0.0);
@@ -1369,6 +1388,12 @@ impl Translator {
         self.autonomous_settle = false;
         self.pending.retain(|_, kind| *kind != Pending::Prompt);
         self.interrupted = false;
+        if self.is_antigravity {
+            self.subagent_notices.push(SubagentNotice::TurnEnded {
+                waits_for_subagents: !self.antigravity_returns_early_on_subagent()
+                    && status == TurnStatus::Completed,
+            });
+        }
         out.push(Out::Event(HarnessEvent::TurnCompleted {
             status,
             usage,
@@ -1664,6 +1689,27 @@ impl Translator {
         // show them once they run (or ask for approval).
         if !tool.started && (!tool.is_pending() || tool.is_finished()) {
             out.extend(self.start_tool(&id, &mut tool, true));
+            if self.is_antigravity && tool.name.as_deref() == Some("invoke_subagent") {
+                let role = tool
+                    .raw_input
+                    .get("Role")
+                    .or_else(|| tool.raw_input.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let prompt = tool
+                    .raw_input
+                    .get("Prompt")
+                    .or_else(|| tool.raw_input.get("prompt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.subagent_notices.push(SubagentNotice::Launched {
+                    tool_call_id: id.clone(),
+                    role,
+                    prompt,
+                });
+            }
         }
         if tool.started && !tool.is_finished() {
             // Stream growing text output (content replaces on each update).
@@ -1695,6 +1741,72 @@ impl Translator {
                         ) =>
                     {
                         self.launched_subagents.clear();
+                    }
+                    _ => {}
+                }
+            }
+            if self.is_antigravity {
+                match tool.name.as_deref() {
+                    Some("invoke_subagent") if !failed => {
+                        // Antigravity's `invoke_subagent` returns immediately
+                        // while the subagent runs in the background; keep the
+                        // item open with a launch receipt until its transcript
+                        // finishes (or `manage_subagents` kills it).
+                        out.push(Out::Event(HarnessEvent::ToolOutput {
+                            native_id: id.clone(),
+                            result: ToolResult {
+                                output: "Async agent launched".to_owned(),
+                                is_error: false,
+                            },
+                        }));
+                        self.tools.insert(id, tool);
+                        return out;
+                    }
+                    Some("invoke_subagent") => {
+                        self.subagent_notices.push(SubagentNotice::LaunchFailed {
+                            tool_call_id: id.clone(),
+                        });
+                    }
+                    Some("send_message") if !failed => {
+                        if let Some(recipient) = tool
+                            .raw_input
+                            .get("Recipient")
+                            .or_else(|| tool.raw_input.get("recipient"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.subagent_notices.push(SubagentNotice::SentMessage {
+                                recipient: recipient.to_owned(),
+                            });
+                        }
+                    }
+                    Some("manage_subagents") if !failed => {
+                        match tool.raw_input.get("Action").and_then(Value::as_str) {
+                            Some("kill_all") => {
+                                self.subagent_notices.push(SubagentNotice::Killed {
+                                    conversation_ids: None,
+                                });
+                            }
+                            Some("kill") => {
+                                let ids = tool
+                                    .raw_input
+                                    .get("ConversationIds")
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                if !ids.is_empty() {
+                                    self.subagent_notices.push(SubagentNotice::Killed {
+                                        conversation_ids: Some(ids),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     _ => {}
                 }
@@ -2776,7 +2888,9 @@ fn tool_body(
         _ if matches!(name, "todowrite" | "todo_write" | "TodoWrite") => {
             ("TodoWrite".to_owned(), ToolKind::Todo)
         }
-        _ if matches!(name, "task" | "Task" | "agent") => ("Agent".to_owned(), ToolKind::Subagent),
+        _ if matches!(name, "task" | "Task" | "agent" | "invoke_subagent") => {
+            ("Agent".to_owned(), ToolKind::Subagent)
+        }
         _ if matches!(name, "ask_question" | "AskUserQuestion") => {
             ("AskUserQuestion".to_owned(), ToolKind::Other)
         }
@@ -2847,6 +2961,15 @@ fn tool_body(
                 .get("file_path")
                 .and_then(Value::as_str)
                 .map(|p| relative(p, cwd)),
+            ToolKind::Subagent => raw_str(&[
+                "Role",
+                "role",
+                "description",
+                "Prompt",
+                "prompt",
+                "TypeName",
+                "type_name",
+            ]),
             _ => raw_str(&[
                 "Role",
                 "role",
@@ -5519,5 +5642,112 @@ mod tests {
                 .any(|e| matches!(e, HarnessEvent::TurnCompleted { .. }))
         );
         assert_eq!(t.active_prompt, Some(3));
+    }
+
+    #[test]
+    fn antigravity_invoke_subagent_is_subagent_kind_and_stays_open_with_receipt() {
+        let mut t = antigravity_translator();
+        t.initialize();
+        t.start_turn("spawn helpers");
+        t.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"}}}"#);
+        t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
+        let notices = t.take_subagent_notices();
+        assert!(notices.iter().any(|n| matches!(
+            n,
+            SubagentNotice::SessionReady { session_id, resumed: false } if session_id == "S"
+        )));
+
+        let start = t.on_line(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_sub1",
+            "name": "invoke_subagent",
+            "status": "in_progress",
+            "kind": "other",
+            "title": "Run invoke_subagent",
+            "rawInput": {
+                "Role": "Obsidian Dragon Artist",
+                "Prompt": "Render the icon",
+                "TypeName": "image-generator"
+            }
+        })));
+        assert!(events(&start).iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemStarted {
+                native_id,
+                body: ItemBody::ToolCall {
+                    tool,
+                    tool_kind: ToolKind::Subagent,
+                    title,
+                    ..
+                },
+                parent: None,
+            } if native_id == "call_sub1" && tool == "Agent" && title == "Obsidian Dragon Artist"
+        )));
+        assert_eq!(
+            t.take_subagent_notices(),
+            vec![SubagentNotice::Launched {
+                tool_call_id: "call_sub1".into(),
+                role: "Obsidian Dragon Artist".into(),
+                prompt: "Render the icon".into(),
+            }]
+        );
+
+        // Immediate ACP completion becomes a launch receipt (`ToolOutput`),
+        // keeping the subagent item open until its transcript finishes.
+        let launch_done = t.on_line(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_sub1",
+            "name": "invoke_subagent",
+            "status": "completed",
+            "kind": "other",
+            "title": "Run invoke_subagent",
+            "rawInput": {
+                "Role": "Obsidian Dragon Artist",
+                "Prompt": "Render the icon",
+                "TypeName": "image-generator"
+            }
+        })));
+        assert!(events(&launch_done).iter().any(|e| matches!(
+            e,
+            HarnessEvent::ToolOutput {
+                native_id,
+                result: ToolResult { output, is_error: false },
+            } if native_id == "call_sub1" && output == "Async agent launched"
+        )));
+        assert!(
+            !events(&launch_done)
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::ItemCompleted { .. })),
+            "launch completion must not close the subagent card early"
+        );
+
+        // `send_message` and `manage_subagents` emit watcher notices.
+        t.on_line(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_msg",
+            "name": "send_message",
+            "status": "completed",
+            "kind": "other",
+            "rawInput": {"Recipient": "conv-1", "Message": "retry"}
+        })));
+        t.on_line(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_kill",
+            "name": "manage_subagents",
+            "status": "completed",
+            "kind": "other",
+            "rawInput": {"Action": "kill", "ConversationIds": ["conv-1"]}
+        })));
+        assert_eq!(
+            t.take_subagent_notices(),
+            vec![
+                SubagentNotice::SentMessage {
+                    recipient: "conv-1".into(),
+                },
+                SubagentNotice::Killed {
+                    conversation_ids: Some(vec!["conv-1".into()]),
+                },
+            ]
+        );
     }
 }

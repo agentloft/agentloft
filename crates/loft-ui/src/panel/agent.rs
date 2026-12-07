@@ -109,13 +109,21 @@ impl Render for AgentView {
             return div().into_any_element();
         };
         let running = agent.status == ItemStatus::InProgress;
+        let status_label = match agent.status {
+            ItemStatus::InProgress => "working",
+            ItemStatus::Declined => "stopped",
+            ItemStatus::Failed => "failed",
+            ItemStatus::Completed => "finished",
+        };
         let prompt = input
             .get("prompt")
+            .or_else(|| input.get("Prompt"))
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_owned();
         let kind = input
             .get("subagent_type")
+            .or_else(|| input.get("TypeName"))
             .and_then(|v| v.as_str())
             .unwrap_or("general-purpose")
             .to_owned();
@@ -204,9 +212,8 @@ impl Render for AgentView {
                             .text_xs()
                             .text_color(p.muted_foreground)
                             .child(format!(
-                                "{kind} agent · {count} step{} · {}",
+                                "{kind} agent · {count} step{} · {status_label}",
                                 if count == 1 { "" } else { "s" },
-                                if running { "working" } else { "finished" }
                             )),
                     ),
             )

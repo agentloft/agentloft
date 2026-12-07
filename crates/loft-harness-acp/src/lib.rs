@@ -7,6 +7,7 @@
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
+mod subagents;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
@@ -640,9 +641,24 @@ impl Harness for AcpHarness {
         let agent = self.id.clone();
         let usage_probe = (self.id == HarnessId::ANTIGRAVITY)
             .then(|| (binary.clone(), cfg.env.clone(), self.auth_hint));
+        let subagent_watcher = (self.id == HarnessId::ANTIGRAVITY)
+            .then(|| subagents::antigravity_brain_dir(&cfg.env))
+            .flatten()
+            .map(|dir| {
+                subagents::SubagentWatcher::new(dir, cfg.cwd.to_string_lossy().into_owned())
+            });
         tokio::spawn(async move {
             let events = ends.events.clone();
-            match run(ends, translator, stdin, stdout, usage_probe).await {
+            match run(
+                ends,
+                translator,
+                stdin,
+                stdout,
+                usage_probe,
+                subagent_watcher,
+            )
+            .await
+            {
                 RunEnd::Shutdown(stdin) => {
                     drop(stdin);
                     stop_child(&mut child, Duration::from_secs(2), Duration::from_secs(5)).await;
@@ -825,6 +841,10 @@ const COMMANDS_WAIT: Duration = Duration::from_secs(3);
 /// skills sent in a follow-up notification arrive before the probe closes.
 const COMMANDS_SETTLE: Duration = Duration::from_millis(600);
 
+/// How often to poll Antigravity's local `transcript*.jsonl` files while
+/// subagents are active.
+const SUBAGENT_POLL: Duration = Duration::from_millis(250);
+
 async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -838,6 +858,7 @@ async fn run(
     mut stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
     usage_probe: Option<AntigravityUsageProbe>,
+    mut subagent_watcher: Option<subagents::SubagentWatcher>,
 ) -> RunEnd {
     let events = ends.events.clone();
     let mut lines = BufReader::new(stdout).lines();
@@ -847,6 +868,7 @@ async fn run(
     }
     let mut settle_deadline: Option<tokio::time::Instant> = None;
     let mut model_deadline: Option<tokio::time::Instant> = None;
+    let mut subagent_deadline: Option<tokio::time::Instant> = None;
     let mut context_waiters: Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>> =
         Vec::new();
     loop {
@@ -908,6 +930,16 @@ async fn run(
                 t.finish_autonomous_turn()
             }
             () = sleep_until_opt(model_deadline) => t.finish_model_wait(),
+            () = sleep_until_opt(subagent_deadline) => {
+                subagent_deadline = None;
+                subagent_watcher
+                    .as_mut()
+                    .map(subagents::SubagentWatcher::poll)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Out::Event)
+                    .collect()
+            }
         };
         settle_deadline = if t.needs_autonomous_settle() {
             Some(settle_deadline.unwrap_or_else(|| tokio::time::Instant::now() + AUTONOMOUS_SETTLE))
@@ -928,6 +960,17 @@ async fn run(
             .is_err()
         {
             return RunEnd::Eof;
+        }
+        let notices = t.take_subagent_notices();
+        if let Some(watcher) = subagent_watcher.as_mut() {
+            for notice in notices {
+                for ev in watcher.on_notice(notice) {
+                    let _ = events.send(ev);
+                }
+            }
+            subagent_deadline = watcher.needs_poll().then(|| {
+                subagent_deadline.unwrap_or_else(|| tokio::time::Instant::now() + SUBAGENT_POLL)
+            });
         }
         if failed_start {
             return RunEnd::Shutdown(stdin);
@@ -1690,5 +1733,224 @@ done
             eprintln!("{} ({}): {:?}", harness.id, cmds.len(), names);
             assert!(!cmds.is_empty(), "{} returned no commands", harness.id);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_session_tails_subagent_transcripts() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-acp-sub-{}", std::process::id()))
+                .unwrap();
+        let brain = dir.join("brain");
+        let binary = dir.join("agy");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.25"}}}'
+      ;;
+    *'"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S-parent"}}'
+      ;;
+    *'"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S-parent","update":{"sessionUpdate":"tool_call","toolCallId":"call_sub1","name":"invoke_subagent","status":"in_progress","kind":"other","title":"Run invoke_subagent","rawInput":{"Role":"Icon Artist","Prompt":"Draw icon","TypeName":"image-generator"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S-parent","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_sub1","name":"invoke_subagent","status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Role":"Icon Artist","Prompt":"Draw icon","TypeName":"image-generator"}}}}'
+      mkdir -p "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs"
+      mkdir -p "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs"
+      printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Icon Artist\"","Prompt":"\"Draw icon\""}}]}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"S-child\"}"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-parent/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"Draw icon"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"echo ICON_OK\""}}]}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: t1\nCompleted At: t2\nICON_OK"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":"\"S-parent\"","Message":"\"Icon ready\""}}]}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":4,"type":"GENERIC","status":"DONE","content":"Message sent"}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      printf '%s\n' '{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}' >> "$AGENTLOFT_ANTIGRAVITY_BRAIN_DIR/S-child/.system_generated/logs/transcript_full.jsonl"
+      sleep 0.4
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "AGENTLOFT_ANTIGRAVITY_BRAIN_DIR".into(),
+            brain.to_string_lossy().into_owned(),
+        );
+        let mut config = cfg(Vec::new());
+        config.binary = Some(binary);
+        config.cwd = dir.clone();
+        config.env = std::sync::Arc::new(env);
+        let mut session = AcpHarness::antigravity().open_session(config).unwrap();
+        session
+            .commands
+            .send(SessionCommand::StartTurn(loft_harness::TurnInput {
+                text: "draw".into(),
+                images: Vec::new(),
+                handoff: None,
+            }))
+            .unwrap();
+
+        let seen = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut out = Vec::new();
+            let mut sub_done = false;
+            let mut turn_done = false;
+            while let Some(ev) = session.events.recv().await {
+                if matches!(
+                    &ev,
+                    HarnessEvent::ItemCompleted { native_id, .. } if native_id == "call_sub1"
+                ) {
+                    sub_done = true;
+                }
+                if matches!(&ev, HarnessEvent::TurnCompleted { .. }) {
+                    turn_done = true;
+                }
+                out.push(ev);
+                if sub_done && turn_done {
+                    break;
+                }
+            }
+            out
+        })
+        .await
+        .expect("subagent and turn complete");
+
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemStarted {
+                native_id,
+                body: loft_protocol::ItemBody::ToolCall {
+                    tool_kind: loft_protocol::ToolKind::Subagent,
+                    title,
+                    ..
+                },
+                parent: None,
+            } if native_id == "call_sub1" && title == "Icon Artist"
+        )));
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemStarted {
+                parent: Some(p),
+                body: loft_protocol::ItemBody::ToolCall {
+                    tool_kind: loft_protocol::ToolKind::Command,
+                    title,
+                    ..
+                },
+                ..
+            } if p == "call_sub1" && title == "echo ICON_OK"
+        )));
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            HarnessEvent::ItemCompleted {
+                native_id,
+                tool_result: Some(loft_harness::ToolResult { output, is_error: false }),
+                status: loft_protocol::ItemStatus::Completed,
+                ..
+            } if native_id == "call_sub1" && output == "Icon ready"
+        )));
+
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[ignore = "runs the real signed-in `agy` CLI"]
+    #[tokio::test]
+    async fn live_antigravity_subagent() {
+        let dir = loft_config::private_temp_dir(&format!(
+            "agentloft-acp-live-sub-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir.clone();
+        config.env = std::sync::Arc::new(std::env::vars().collect());
+        config.permission_mode = Some(PermissionMode::FullAccess);
+        let mut session = AcpHarness::antigravity().open_session(config).unwrap();
+        session
+            .commands
+            .send(SessionCommand::StartTurn(loft_harness::TurnInput {
+                text: "Invoke a single subagent (TypeName: \"self\", Role: \"Live Ping Helper\", Model: \"flash_lite\") with prompt \"Run `echo LIVE_SUB_PING` and reply LIVE_SUB_PONG.\" Wait for it to finish, then reply DONE.".into(),
+                images: Vec::new(),
+                handoff: None,
+            }))
+            .unwrap();
+
+        let events = tokio::time::timeout(Duration::from_secs(60), async {
+            let mut out = Vec::new();
+            let mut sub_id: Option<String> = None;
+            let mut sub_done = false;
+            let mut turn_done = false;
+            while let Some(ev) = session.events.recv().await {
+                match &ev {
+                    HarnessEvent::ItemStarted {
+                        native_id,
+                        body:
+                            loft_protocol::ItemBody::ToolCall {
+                                tool_kind: loft_protocol::ToolKind::Subagent,
+                                ..
+                            },
+                        parent: None,
+                    } => {
+                        sub_id = Some(native_id.clone());
+                    }
+                    HarnessEvent::ItemCompleted { native_id, .. }
+                        if sub_id.as_deref() == Some(native_id.as_str()) =>
+                    {
+                        sub_done = true;
+                    }
+                    HarnessEvent::TurnCompleted { .. } => {
+                        turn_done = true;
+                    }
+                    _ => {}
+                }
+                out.push(ev);
+                if sub_done && turn_done {
+                    break;
+                }
+            }
+            out
+        })
+        .await
+        .expect("live subagent completes");
+
+        let sub_id = events
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::ItemStarted {
+                    native_id,
+                    body:
+                        loft_protocol::ItemBody::ToolCall {
+                            tool_kind: loft_protocol::ToolKind::Subagent,
+                            ..
+                        },
+                    parent: None,
+                } => Some(native_id.clone()),
+                _ => None,
+            })
+            .expect("expected a Subagent item");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                HarnessEvent::ItemStarted { parent: Some(p), .. } if p == &sub_id
+            )),
+            "expected child steps under subagent {sub_id}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                HarnessEvent::ItemCompleted {
+                    native_id,
+                    tool_result: Some(r),
+                    status: loft_protocol::ItemStatus::Completed,
+                    ..
+                } if native_id == &sub_id && !r.output.is_empty()
+            )),
+            "expected subagent {sub_id} to complete with a report"
+        );
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
