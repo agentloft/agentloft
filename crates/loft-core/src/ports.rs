@@ -125,6 +125,7 @@ fn collect_descendants(roots: &[u32], children: &HashMap<u32, Vec<u32>>) -> Hash
 
 /// Parse `lsof -nP -iTCP -sTCP:LISTEN -F pcn` output, keeping only entries
 /// whose PID is in `allowed_pids`. Deduplicates by port (lowest port first).
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_lsof(stdout: &str, allowed_pids: &HashSet<u32>) -> Vec<ListeningPort> {
     let mut by_port: BTreeMap<u16, ListeningPort> = BTreeMap::new();
     let mut cur_pid: Option<u32> = None;
