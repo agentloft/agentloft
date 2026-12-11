@@ -5249,3 +5249,72 @@ async fn workspace_snapshot_dedupes_commands_and_indexed_item_pages_match() {
     assert!(!older);
     assert_eq!(items.len(), 1510);
 }
+
+#[tokio::test]
+async fn session_uses_updated_login_env_after_cold_boot() {
+    struct EnvCheckingHarness {
+        seen_paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Harness for EnvCheckingHarness {
+        fn id(&self) -> HarnessId {
+            FakeHarness.id()
+        }
+
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            FakeHarness.capabilities()
+        }
+
+        fn open_session(
+            &self,
+            cfg: loft_harness::SessionConfig,
+        ) -> anyhow::Result<loft_harness::SessionHandle> {
+            let path = cfg.env.get("PATH").cloned().unwrap_or_default();
+            self.seen_paths.lock().unwrap().push(path.clone());
+            if !path.contains("/fresh/login/bin") {
+                anyhow::bail!("binary not found on PATH: {path}");
+            }
+            FakeHarness.open_session(cfg)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let seen_paths = Arc::new(Mutex::new(Vec::new()));
+    let (env_tx, env_rx) = tokio::sync::watch::channel(false);
+    let mut initial = HashMap::new();
+    initial.insert("PATH".into(), "/usr/bin:/bin".into());
+
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(EnvCheckingHarness {
+            seen_paths: seen_paths.clone(),
+        })],
+        CoreOptions {
+            env: Arc::new(initial),
+            env_ready: Some(env_rx),
+            ..Default::default()
+        },
+    );
+    let thread = new_thread(&core, dir.path()).await;
+
+    let updater = core.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut fresh = HashMap::new();
+        fresh.insert("PATH".into(), "/fresh/login/bin:/usr/bin:/bin".into());
+        updater.update_env(Arc::new(fresh));
+        let _ = env_tx.send(true);
+    });
+
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "hello after cold boot".into(),
+        attachments: vec![],
+    })
+    .await
+    .expect("session should wait for env_ready and use updated live env");
+
+    let seen = seen_paths.lock().unwrap().clone();
+    assert_eq!(seen, vec!["/fresh/login/bin:/usr/bin:/bin".to_owned()]);
+    core.shutdown().await;
+}

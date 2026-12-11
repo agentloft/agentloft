@@ -333,6 +333,19 @@ impl ThreadActor {
                             }
                             self.stop_session().await;
                         }
+                        if self.session.is_none()
+                            && matches!(
+                                cmd,
+                                ThreadCmd::SendMessage { .. }
+                                    | ThreadCmd::Steer { .. }
+                                    | ThreadCmd::Enqueue { .. }
+                                    | ThreadCmd::AgentInfo { .. }
+                                    | ThreadCmd::SendQueued { .. }
+                                    | ThreadCmd::LimitReset
+                            )
+                        {
+                            let _ = self.core.env_async().await;
+                        }
                         self.on_command(cmd);
                     }
                     None => {
@@ -1919,6 +1932,7 @@ impl ThreadActor {
             )
         })?;
         let opts = self.core.opts();
+        let base_env = self.core.env();
         let hcfg = crate::harness_config(&self.core.config(), &self.thread.harness);
         let new_session_id = (self.thread.native_session_id.is_none()
             && harness.capabilities().client_session_id)
@@ -1935,7 +1949,7 @@ impl ThreadActor {
             fork_from,
             fork_at,
             env: std::sync::Arc::new(crate::session_env(
-                &opts.env,
+                &base_env,
                 &hcfg,
                 opts.mcp_bridge.as_ref(),
                 &self.thread.id,

@@ -188,6 +188,8 @@ type CommandCache =
     HashMap<(String, String), (std::time::Instant, Vec<loft_protocol::SlashCommandInfo>)>;
 
 pub struct CoreOptions {
+    /// Initial environment; callers inside `Core` must read [`Core::env`] or
+    /// [`Core::env_async`] so background login-shell updates take effect.
     pub env: Arc<HashMap<String, String>>,
     pub config: loft_config::Config,
     /// Snapshot cadence for streaming items (ADR-0006: ≈250 ms).
@@ -1825,6 +1827,7 @@ impl Core {
             }
             Request::Interrupt { thread_id } => self.interrupt(&thread_id).await,
             Request::AgentInfo { thread_id, kind } => {
+                let _ = self.env_async().await;
                 self.thread_call(&thread_id, |reply| ThreadCmd::AgentInfo { kind, reply })
                     .await
             }
@@ -2247,6 +2250,7 @@ impl Core {
                 self.revert_turn(&thread_id, &turn_id).await
             }
             Request::RetryTurn { thread_id, turn_id } => {
+                let _ = self.env_async().await;
                 let (text, attachments) = self.turn_prompt(&thread_id, &turn_id)?;
                 self.ensure_workspace(&thread_id, &text).await?;
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
