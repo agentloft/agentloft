@@ -309,11 +309,13 @@ pub struct HarnessUpdate {
     pub command: Option<String>,
 }
 
-/// An image uploaded with a message (stored by the daemon).
+/// A file uploaded with a message (stored by the daemon): an image, or any
+/// other file (a PDF, a document) the agent is given the path of.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Attachment {
     pub name: String,
-    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp` for a picture
+    /// (`IMAGE_MIMES`); anything else is a file.
     pub mime: String,
     pub data: Bytes,
 }

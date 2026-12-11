@@ -511,6 +511,17 @@ pub struct AttachmentRef {
     pub path: String,
 }
 
+/// The image types agents take as pictures; any other attachment is a file
+/// the agent reads from its path.
+pub const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+impl AttachmentRef {
+    /// A picture the agent sees, not a file it reads.
+    pub fn is_image(&self) -> bool {
+        IMAGE_MIMES.contains(&self.mime.as_str())
+    }
+}
+
 /// A thread's workspace (ADR-0008, PLAN §5.2).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -319,6 +319,79 @@ pub struct Core {
 
 pub type CoreResult<T> = std::result::Result<T, ErrorBody>;
 
+/// The extension a stored file keeps: its own, if it is a plain one.
+fn file_extension(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map_or_else(|| "bin".to_owned(), str::to_ascii_lowercase)
+}
+
+/// What a message's attachments become for the agent: its text, with the
+/// paths of the files that aren't pictures after it, and the pictures.
+pub(crate) fn agent_input(
+    mut text: String,
+    attachments: Vec<loft_protocol::AttachmentRef>,
+) -> (String, Vec<loft_harness::ImageInput>) {
+    let (images, files): (Vec<_>, Vec<_>) = attachments.into_iter().partition(|a| a.is_image());
+    if !files.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Attached files (read them from these paths):");
+        for f in &files {
+            text.push_str(&format!("\n- {}: {}", f.name, f.path));
+        }
+    }
+    let images = images
+        .into_iter()
+        .map(|a| loft_harness::ImageInput {
+            path: a.path.into(),
+            mime: a.mime,
+        })
+        .collect();
+    (text, images)
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use loft_protocol::AttachmentRef;
+
+    fn att(name: &str, mime: &str, path: &str) -> AttachmentRef {
+        AttachmentRef {
+            name: name.into(),
+            mime: mime.into(),
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn files_go_to_the_agent_as_paths_and_pictures_as_images() {
+        let (text, images) = super::agent_input(
+            "Summarize".into(),
+            vec![
+                att("shot.png", "image/png", "/a/1.png"),
+                att("Lab Report.pdf", "application/pdf", "/a/2.pdf"),
+            ],
+        );
+        assert_eq!(
+            text,
+            "Summarize\n\nAttached files (read them from these paths):\n- Lab Report.pdf: /a/2.pdf"
+        );
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+    }
+
+    #[test]
+    fn stored_files_keep_a_plain_extension_only() {
+        assert_eq!(super::file_extension("Report.PDF"), "pdf");
+        assert_eq!(super::file_extension("notes"), "bin");
+        assert_eq!(super::file_extension("x.p/../df"), "bin");
+        assert_eq!(super::file_extension("a.tar.gz"), "gz");
+    }
+}
+
 fn internal(e: impl std::fmt::Display) -> ErrorBody {
     ErrorBody::new(ErrorCode::Internal, e.to_string())
 }
@@ -551,7 +624,7 @@ impl Core {
         Ok((texts.join("\n\n"), images))
     }
 
-    /// Validate and store uploaded images; the agent gets file paths.
+    /// Validate and store uploaded images and files; the agent gets paths.
     async fn store_attachments(
         &self,
         thread_id: &ThreadId,
@@ -567,17 +640,20 @@ impl Core {
         }
         let dir = self.opts.attachments_dir.join(thread_id.as_str());
         let mut stored = Vec::new();
-        for a in attachments {
+        for mut a in attachments {
             let ext = match a.mime.as_str() {
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                other => {
-                    return Err(ErrorBody::new(
-                        ErrorCode::BadRequest,
-                        format!("unsupported attachment type `{other}` (images only)"),
-                    ));
+                "image/png" => "png".to_owned(),
+                "image/jpeg" => "jpg".to_owned(),
+                "image/gif" => "gif".to_owned(),
+                "image/webp" => "webp".to_owned(),
+                // Any other file keeps its own extension (so the agent's
+                // tools know what it is); a picture of a type agents don't
+                // take is a file too.
+                mime => {
+                    if mime.starts_with("image/") || mime.is_empty() {
+                        a.mime = "application/octet-stream".into();
+                    }
+                    file_extension(&a.name)
                 }
             };
             if a.data.0.len() > MAX_BYTES {

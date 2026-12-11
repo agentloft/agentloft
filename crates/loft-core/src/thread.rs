@@ -1325,13 +1325,7 @@ impl ThreadActor {
             images.extend(attachments);
             return Ok(Response::Ok);
         }
-        let images = attachments
-            .into_iter()
-            .map(|a| loft_harness::ImageInput {
-                path: a.path.into(),
-                mime: a.mime,
-            })
-            .collect();
+        let (text, images) = crate::agent_input(text, attachments);
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::Steer(TurnInput {
@@ -1725,13 +1719,7 @@ impl ThreadActor {
                 return;
             }
         };
-        let images = attachments
-            .into_iter()
-            .map(|a| loft_harness::ImageInput {
-                path: a.path.into(),
-                mime: a.mime,
-            })
-            .collect();
+        let (text, images) = crate::agent_input(text, attachments);
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::StartTurn(TurnInput {

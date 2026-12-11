@@ -3561,7 +3561,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Attach image files (from a drop or the picker), read off-thread.
+    /// Attach dropped or picked files (images, PDFs, any file), read off-thread.
     fn attach_paths(
         &mut self,
         thread_id: ThreadId,

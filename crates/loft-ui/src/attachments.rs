@@ -1,7 +1,7 @@
-//! Composer image attachments: from the clipboard (⌘V), dropped files or
-//! the paperclip picker. Sent with the message; the daemon stores them and
-//! the agent receives them natively (Claude image blocks, Codex
-//! `localImage`).
+//! Composer attachments: from the clipboard (⌘V), dropped files or the
+//! paperclip picker. Sent with the message; the daemon stores them. Images
+//! reach the agent natively (Claude image blocks, Codex `localImage`); other
+//! files (PDFs, documents, data) as paths it reads with its own tools.
 
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
@@ -20,12 +20,15 @@ use std::sync::Arc;
 pub const MAX_IMAGES: usize = 10;
 const MAX_BYTES: usize = 20 * 1024 * 1024;
 
+/// An attachment waiting in the composer: an image (with its preview) or
+/// any other file.
 #[derive(Clone)]
 pub struct PendingImage {
     pub name: String,
     pub mime: &'static str,
     pub data: Arc<Vec<u8>>,
-    pub preview: Arc<Image>,
+    /// `None` for a file that isn't an image.
+    pub preview: Option<Arc<Image>>,
 }
 
 impl PendingImage {
@@ -38,14 +41,39 @@ impl PendingImage {
         Some(Self {
             name,
             mime,
-            preview: Arc::new(Image::from_bytes(format, data.to_vec())),
+            preview: Some(Arc::new(Image::from_bytes(format, data.to_vec()))),
             data,
         })
     }
 
-    /// An image the daemon stored (a queued message's), read back.
+    /// A file that isn't an image (a PDF, a document, data): the agent gets
+    /// its path.
+    pub fn file(name: String, data: Vec<u8>) -> Option<Self> {
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+        Some(Self {
+            mime: file_mime(&name),
+            name,
+            data: Arc::new(data),
+            preview: None,
+        })
+    }
+
+    /// An image if it is one, else a file.
+    fn any(name: String, data: Vec<u8>) -> Option<Self> {
+        match format_for_path(Path::new(&name)) {
+            Some(format) => Self::new(name, format, data),
+            None => Self::file(name, data),
+        }
+    }
+
+    /// An attachment the daemon stored (a queued message's), read back.
     pub fn stored(name: String, path: &Path, data: Vec<u8>) -> Option<Self> {
-        Self::new(name, format_for_path(path)?, data)
+        match format_for_path(path) {
+            Some(format) => Self::new(name, format, data),
+            None => Self::file(name, data),
+        }
     }
 
     /// A PNG made by the app (e.g. a page screenshot).
@@ -60,7 +88,7 @@ impl PendingImage {
             "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
             "image/gif" => ImageFormat::Gif,
             "image/webp" => ImageFormat::Webp,
-            _ => format_for_path(Path::new(&name))?,
+            _ => return Self::any(name, data),
         };
         Self::new(name, format, data)
     }
@@ -84,6 +112,21 @@ fn mime_for(format: ImageFormat) -> Option<&'static str> {
     })
 }
 
+/// The MIME type sent for a file that isn't an image.
+fn file_mime(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "csv" | "tsv" | "log" | "json" | "xml" | "html" | "yaml" | "yml") => {
+            "text/plain"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
 pub(crate) fn format_for_path(path: &Path) -> Option<ImageFormat> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
@@ -95,15 +138,20 @@ pub(crate) fn format_for_path(path: &Path) -> Option<ImageFormat> {
     })
 }
 
-/// Read image files (others are skipped). Blocking; run off the UI thread.
+/// Read dropped or picked files: images, and any other file (folders and
+/// files over the size limit are skipped). Blocking; run off the UI thread.
 pub fn read_paths(paths: &[std::path::PathBuf]) -> Vec<PendingImage> {
     paths
         .iter()
         .filter_map(|path| {
-            let format = format_for_path(path)?;
+            let meta = std::fs::metadata(path).ok()?;
+            if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+                tracing::info!(?path, "not attached: a folder, or larger than 20 MB");
+                return None;
+            }
             let data = std::fs::read(path).ok()?;
             let name = path.file_name()?.to_string_lossy().into_owned();
-            PendingImage::new(name, format, data)
+            PendingImage::any(name, data)
         })
         .collect()
 }
@@ -141,60 +189,88 @@ pub fn strip(
     for (ix, image) in images.iter().enumerate() {
         use gpui_kit::component::menu::ContextMenuExt as _;
         let on_remove = on_remove.clone();
+        let remove = div()
+            .id(SharedString::from(format!("attachment-x-{ix}")))
+            .absolute()
+            .top(px(3.))
+            .right(px(3.))
+            .size(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(gpui_kit::black().opacity(0.6))
+            .text_color(gpui_kit::white())
+            .cursor_pointer()
+            .child(Icon::new(IconName::X).xsmall())
+            .claims_press()
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_remove(ix, window, cx)
+            });
+        let tile = div()
+            .id(SharedString::from(format!("attachment-{ix}")))
+            .h(px(56.))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(p.border)
+            .tooltip({
+                let name = image.name.clone();
+                move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                }
+            });
+        let Some(preview) = image.preview.clone() else {
+            row = row.child(file_tile(tile, &image.name, p).child(remove));
+            continue;
+        };
         let pic = crate::image_preview::Pic::Loaded {
-            image: image.preview.clone(),
+            image: preview.clone(),
             name: image.name.clone(),
         };
         let open_pic = pic.clone();
         row = row.child(
-            div()
-                .id(SharedString::from(format!("attachment-{ix}")))
+            tile.w(px(56.))
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     crate::image_preview::open(open_pic.clone(), window, cx)
                 })
-                .size(px(56.))
-                .rounded(px(10.))
-                .overflow_hidden()
-                .border_1()
-                .border_color(p.border)
-                .group("attachment")
-                .child(
-                    img(image.preview.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("attachment-x-{ix}")))
-                        .absolute()
-                        .top(px(3.))
-                        .right(px(3.))
-                        .size(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(gpui_kit::black().opacity(0.6))
-                        .text_color(gpui_kit::white())
-                        .cursor_pointer()
-                        .child(Icon::new(IconName::X).xsmall())
-                        .claims_press()
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            on_remove(ix, window, cx)
-                        }),
-                )
-                .tooltip({
-                    let name = image.name.clone();
-                    move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
-                    }
-                })
+                .child(img(preview).size_full().object_fit(ObjectFit::Cover))
+                .child(remove)
                 .context_menu(crate::image_preview::menu(pic)),
         );
     }
     Some(row.into_any_element())
+}
+
+/// A file that isn't an image, as a tile: its icon and name.
+pub fn file_tile<E: gpui_kit::ParentElement + gpui_kit::Styled>(
+    tile: E,
+    name: &str,
+    p: &Palette,
+) -> E {
+    let icon = if file_mime(name) == "application/pdf" {
+        IconName::FileText
+    } else {
+        IconName::File
+    };
+    tile.flex()
+        .items_center()
+        .gap_2()
+        .pl_3()
+        .pr_6()
+        .max_w(px(220.))
+        .bg(p.elevated)
+        .child(Icon::new(icon).small().text_color(p.muted_foreground))
+        .child(
+            div()
+                .min_w_0()
+                .text_sm()
+                .text_color(p.foreground)
+                .truncate()
+                .child(SharedString::from(name.to_owned())),
+        )
 }
 
 /// Browser / phone PWA image picker via `<input type="file" accept="image/*" multiple>`.
@@ -215,7 +291,6 @@ pub async fn pick_images_web() -> Vec<PendingImage> {
         return Vec::new();
     };
     input.set_type("file");
-    input.set_accept("image/png,image/jpeg,image/gif,image/webp,image/*");
     input.set_multiple(true);
 
     let (tx, rx) = futures::channel::oneshot::channel::<Option<web_sys::FileList>>();
@@ -270,15 +345,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_supported_images_are_read() {
+    fn images_and_other_files_are_read_but_not_folders() {
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("shot.PNG");
         std::fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
+        let pdf = dir.path().join("Report.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7").unwrap();
         let txt = dir.path().join("notes.txt");
         std::fs::write(&txt, "hi").unwrap();
-        let read = read_paths(&[png, txt]);
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].name, "shot.PNG");
-        assert_eq!(read[0].mime, "image/png");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let read = read_paths(&[png, pdf, txt, folder]);
+        let got: Vec<_> = read
+            .iter()
+            .map(|a| (a.name.as_str(), a.mime, a.preview.is_some()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("shot.PNG", "image/png", true),
+                ("Report.pdf", "application/pdf", false),
+                ("notes.txt", "text/plain", false),
+            ]
+        );
     }
 }

@@ -53,6 +53,10 @@ pub(super) struct QuoteButton {
     thread: ThreadId,
     at: gpui_kit::Point<gpui_kit::Pixels>,
     text: String,
+    /// The button is being pressed. A press anywhere clears the window's
+    /// selection before the button hears of it; the button must outlive
+    /// that until the mouse-up, or the click never lands.
+    pressed: bool,
 }
 
 impl WorkspaceView {
@@ -414,6 +418,7 @@ impl WorkspaceView {
                 thread: thread_id,
                 at,
                 text,
+                pressed: false,
             });
             cx.notify();
         });
@@ -438,11 +443,12 @@ impl WorkspaceView {
         if &button.thread != thread_id {
             return None;
         }
-        if !TextSelection::has_selection(window, cx) {
+        if !button.pressed && !TextSelection::has_selection(window, cx) {
             self.composing.quote_button = None;
             return None;
         }
         let (at, text, thread) = (button.at, button.text.clone(), button.thread.clone());
+        let p = Palette::of(cx);
         let view = cx.entity().downgrade();
         // Scrolling moves the text away from it.
         let on_scroll = gpui_kit::canvas(
@@ -482,7 +488,24 @@ impl WorkspaceView {
                         div()
                             .occlude()
                             .rounded_md()
+                            .bg(p.elevated)
+                            .border_1()
+                            .border_color(p.border)
                             .shadow_lg()
+                            // Kept through the press (the selection goes at
+                            // once); a press dragged off it lets go elsewhere.
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    if let Some(b) = this.composing.quote_button.as_mut() {
+                                        b.pressed = true;
+                                    }
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.hide_quote_button(cx)),
+                            )
                             .on_mouse_down_out(
                                 cx.listener(|this, _, _, cx| this.hide_quote_button(cx)),
                             )

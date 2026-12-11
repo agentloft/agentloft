@@ -64,7 +64,7 @@ pub(crate) fn prompt(message: &str, attachments: &[AttachmentRef], instructions:
     }
     let mut out = format!("{PROMPT}\n\nUser message:\n{message}");
     if !attachments.is_empty() {
-        out.push_str("\n\nAttached images: ");
+        out.push_str("\n\nAttached: ");
         let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
         out.push_str(&names.join(", "));
     }

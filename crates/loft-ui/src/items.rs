@@ -820,6 +820,26 @@ pub(crate) fn render_item(
             let mut images = h_flex().gap_2().justify_end().flex_wrap();
             for (ix, a) in attachments.iter().enumerate() {
                 let path = std::path::PathBuf::from(&a.path);
+                if !a.is_image() {
+                    // A PDF or other file: opens in the side panel.
+                    let (thread, open) = (item.thread_id.clone(), a.path.clone());
+                    let tile = div()
+                        .id(SharedString::from(format!("att-{}-{ix}", item.id)))
+                        .h(px(44.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            if let Some(store) = crate::windows::store_of(window, cx) {
+                                store.update(cx, |s, cx| {
+                                    s.open_file(thread.clone(), open.clone(), cx)
+                                });
+                            }
+                        });
+                    images = images.child(crate::attachments::file_tile(tile, &a.name, p).pr_3());
+                    continue;
+                }
                 images = images.child(
                     div()
                         .id(SharedString::from(format!("att-{}-{ix}", item.id)))
@@ -1492,6 +1512,16 @@ fn render_queued(
     let next_id = queue.get(ix + 1).map(|m| m.id);
     let mut thumbs = h_flex().gap_1p5().flex_wrap().justify_end();
     for (n, image) in q.attachments.iter().enumerate() {
+        if !image.is_image() {
+            let tile = div()
+                .id(SharedString::from(format!("queued-{id}-img-{n}")))
+                .h(px(44.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(p.border);
+            thumbs = thumbs.child(crate::attachments::file_tile(tile, &image.name, p).pr_3());
+            continue;
+        }
         thumbs = thumbs.child(
             div()
                 .id(SharedString::from(format!("queued-{id}-img-{n}")))
