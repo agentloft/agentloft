@@ -2917,6 +2917,23 @@ impl AppStore {
         }
     }
 
+    /// Send a composer message; if the daemon refuses it (or we're
+    /// disconnected), put its text and images back into the composer so
+    /// nothing typed is lost.
+    pub fn send_outgoing(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
+        let body = Request::SendMessage {
+            thread_id: thread_id.clone(),
+            text: message.text.clone(),
+            attachments: message.attachments(),
+        };
+        self.hand_over(thread_id, message, body, cx, |_, _, _, _| false);
+    }
+
     pub fn send_message(
         &mut self,
         thread_id: ThreadId,

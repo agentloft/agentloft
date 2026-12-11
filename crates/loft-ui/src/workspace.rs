@@ -2698,11 +2698,9 @@ impl WorkspaceView {
         }
         let text = parts.join("\n\n");
         composer.update(cx, |c, cx| c.set_value("", window, cx));
-        let attachments: Vec<loft_protocol::Attachment> =
-            images.iter().map(|a| a.to_attachment()).collect();
+        let message = crate::store::Outgoing::new(text, images);
         let id = thread_id.clone();
         if self.is_running(thread_id, cx) {
-            let message = crate::store::Outgoing::new(text, images);
             self.store.update(cx, |store, cx| {
                 if steer {
                     store.steer(id, message, cx);
@@ -2713,7 +2711,7 @@ impl WorkspaceView {
             });
         } else {
             self.store.update(cx, |store, cx| {
-                store.send_message(id, text, attachments, cx)
+                store.send_outgoing(id, message, cx);
             });
         }
     }
@@ -3025,7 +3023,9 @@ impl WorkspaceView {
             .update(cx, |s, _| s.unsent.remove(thread_id))
             .unwrap_or_default();
         for message in unsent {
-            self.back_to_composer(thread_id, &message.text, window, cx);
+            if !message.text.is_empty() {
+                self.back_to_composer(thread_id, &message.text, window, cx);
+            }
             self.add_images(thread_id, message.images, cx);
         }
     }
