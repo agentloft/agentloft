@@ -113,6 +113,9 @@ pub struct Translator {
     /// Claude finished its part and the turn is held open only for a
     /// message it hasn't echoed yet. Stopping then gets no result back.
     awaiting_echo: bool,
+    /// The result that left the turn waiting for an echo, with what the
+    /// turn had used before it: ends the turn if the echo never comes.
+    parked_result: Option<(Value, Option<Usage>)>,
     /// The "Compacting…" line while Claude summarizes the conversation
     /// (its native item id): open until Claude says how it went.
     compacting: Option<String>,
@@ -147,6 +150,31 @@ impl Translator {
             Some(result) => self.on_result(&result),
             None => vec![],
         }
+    }
+
+    /// Whether the turn is held open only for a message Claude hasn't
+    /// echoed yet (Claude itself is idle).
+    pub fn awaiting_echo(&self) -> bool {
+        self.awaiting_echo
+    }
+
+    /// The echo didn't come: Claude is idle, so the turn is over. Without
+    /// this a missed echo keeps the turn "running" until it is stopped,
+    /// and every message after it lands in that same turn.
+    pub fn give_up_echo(&mut self) -> Vec<Out> {
+        if !std::mem::take(&mut self.awaiting_echo) {
+            return vec![];
+        }
+        let Some((result, before)) = self.parked_result.take() else {
+            return vec![];
+        };
+        tracing::warn!(
+            unechoed = self.unechoed.len(),
+            "claude went idle without taking in a message it was sent; ending the turn"
+        );
+        self.unechoed.clear();
+        self.carried = before;
+        self.on_result(&result)
     }
 
     fn next_request_id(&mut self) -> String {
@@ -1216,27 +1244,42 @@ impl Translator {
     /// Drops the messages an echo stands for; whether there were any. After
     /// a stop, Claude takes the messages queued behind it in as one,
     /// joined by newlines, and echoes that once.
+    ///
+    /// Claude takes messages in the order they were sent, so an echo of one
+    /// means those sent before it are in too: they go with it. A missed
+    /// echo then can't leave every later echo matched one message behind.
     fn take_echoed(&mut self, echoed: &str) -> bool {
         if self.unechoed.is_empty() {
             return false;
         }
         let echoed = echoed.trim();
+        let text_at = |i: usize| self.unechoed[i].1.trim();
+        // Where the echo starts: the message it is, else the first it begins
+        // with (an image's echo can carry a note after the text), else the
+        // oldest.
+        let start = (0..self.unechoed.len())
+            .find(|&i| text_at(i) == echoed)
+            .or_else(|| {
+                (0..self.unechoed.len())
+                    .find(|&i| !text_at(i).is_empty() && echoed.starts_with(text_at(i)))
+            })
+            .unwrap_or(0);
         let mut joined = String::new();
         let mut covered = 1;
-        for (i, (_, text)) in self.unechoed.iter().enumerate() {
-            if i > 0 {
+        for (i, (_, text)) in self.unechoed.iter().enumerate().skip(start) {
+            if i > start {
                 joined.push('\n');
             }
             joined.push_str(text.trim());
             if joined == echoed {
-                covered = i + 1;
+                covered = i - start + 1;
                 break;
             }
             if !echoed.starts_with(&joined) {
                 break;
             }
         }
-        self.unechoed.drain(..covered);
+        self.unechoed.drain(..start + covered);
         true
     }
 
@@ -1334,12 +1377,15 @@ impl Translator {
         });
         self.streamed_messages.clear();
         self.denied_tools.clear();
+        let before = self.carried.clone();
         let mut usage = add_usage(self.carried.take(), usage);
         if goes_on {
             self.carried = usage;
             self.awaiting_echo = true;
+            self.parked_result = Some((v.clone(), before));
             return out;
         }
+        self.parked_result = None;
         if let Some(total) = v.get("total_cost_usd").and_then(Value::as_f64) {
             let cost = self.cost_before.map(|before| {
                 // A total below the last one is a count that started over.
@@ -2199,6 +2245,50 @@ mod tests {
             }
         )));
         assert!(!t.turn_active());
+    }
+
+    #[test]
+    fn a_missed_echo_doesnt_hold_the_turn_open() {
+        let echo = |text: &str| {
+            format!(
+                r#"{{"type":"user","isReplay":true,"message":{{"role":"user","content":{}}}}}"#,
+                serde_json::to_string(text).unwrap()
+            )
+        };
+        let mut t = Translator::new();
+        t.start_turn("accept all quests?");
+        t.on_line(&echo("accept all quests?"));
+        t.steer_with("or maybe allow selected?", &[]);
+        t.steer_with("not liking this view", &[]);
+        // The first steer's echo never comes.
+        t.on_line(&echo("not liking this view"));
+        // An echo stands for the messages sent before it too: nothing is
+        // left to wait for, and the turn ends with its result.
+        assert!(completed(&t.on_line(RESULT)));
+        assert!(!t.turn_active());
+
+        // A message whose echo never comes: the turn waits for it, then
+        // gives up and ends as it would have.
+        t.start_turn("x");
+        t.on_line(&echo("x"));
+        t.steer_with("lost", &[]);
+        assert!(!completed(&t.on_line(RESULT)), "the steer is still to come");
+        assert!(t.awaiting_echo());
+        assert!(completed(&t.give_up_echo()));
+        assert!(!t.turn_active());
+        assert!(t.give_up_echo().is_empty(), "only once");
+        // The next message is a turn of its own, and ends with its result.
+        t.start_turn("next");
+        t.on_line(&echo("next"));
+        assert!(completed(&t.on_line(RESULT)));
+        // Had the echo come late after all, it starts a turn of its own.
+        t.start_turn("y");
+        t.on_line(&echo("y"));
+        t.steer_with("late", &[]);
+        t.on_line(RESULT);
+        t.give_up_echo();
+        let out = t.on_line(&echo("late"));
+        assert!(events(&out).is_empty(), "already given up on: not ours");
     }
 
     #[test]

@@ -219,6 +219,14 @@ async fn run(
                     return RunEnd::Eof;
                 }
             }
+            // A turn held open for a message Claude was sent mid-turn: it
+            // echoes one it goes on with right away (after its Stop hooks),
+            // so a quiet Claude has none, and the turn is over.
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if t.awaiting_echo() => {
+                if dispatch(&events, &mut stdin, &mut waiting, t.give_up_echo()).await.is_err() {
+                    return RunEnd::Eof;
+                }
+            }
         }
     }
 }
