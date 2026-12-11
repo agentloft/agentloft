@@ -3,10 +3,10 @@
 //! turn one off). Applied at startup and again whenever the file changes.
 
 use crate::workspace::{
-    AddProject, ApproveOnce, ApproveSession, DenyRequest, FocusSearch, Interrupt, NewChat, NewTab,
-    NewThread, NewWindow, OpenBoard, OpenBtw, OpenContextInspector, OpenInbox, OpenIssues,
-    OpenPalette, OpenPromptLibrary, OpenSettings, Quit, ShowBrowser, ShowChanges, ShowFiles,
-    SteerMessage, TogglePanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
+    AddProject, ApproveOnce, ApproveSession, DenyRequest, FindInThread, FocusSearch, Interrupt,
+    NewChat, NewTab, NewThread, NewWindow, OpenBoard, OpenBtw, OpenContextInspector, OpenInbox,
+    OpenIssues, OpenPalette, OpenPromptLibrary, OpenSettings, Quit, ShowBrowser, ShowChanges,
+    ShowFiles, SteerMessage, TogglePanel, ToggleSidebar, ToggleTerminal, ToggleTheme,
 };
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate};
 use std::collections::BTreeMap;
@@ -173,6 +173,14 @@ pub const SHORTCUTS: &[Shortcut] = &[
         OpenSettings
     ),
     shortcut!("quit", "Quit", "General", "secondary-q", None, Quit),
+    shortcut!(
+        "find",
+        "Find in conversation",
+        "Conversation",
+        "secondary-f",
+        WORKSPACE,
+        FindInThread
+    ),
     shortcut!(
         "steer",
         "Send now (steer the running turn)",
@@ -498,9 +506,18 @@ pub fn apply(cx: &mut App) {
             .context
             .and_then(|c| KeyBindingContextPredicate::parse(c).ok())
             .map(Rc::new);
-        match KeyBinding::load(&keys, (s.action)(), context, false, None, cx) {
+        match KeyBinding::load(&keys, (s.action)(), context.clone(), false, None, cx) {
             Ok(binding) => ours.push(binding),
             Err(err) => tracing::warn!(shortcut = s.id, keys, "invalid shortcut: {err}"),
+        }
+        // On a Mac, Ctrl+F finds too, unless changed (a terminal keeps it:
+        // its own binding is nearer the focus).
+        if s.id == "find"
+            && crate::host::is_mac()
+            && !overrides.contains_key(s.id)
+            && let Ok(binding) = KeyBinding::load("ctrl-f", (s.action)(), context, false, None, cx)
+        {
+            ours.push(binding);
         }
         // In a terminal the Quote keys add its selection to the message
         // (a code block): the terminal's own action, on the same keys.

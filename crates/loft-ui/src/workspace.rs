@@ -56,7 +56,9 @@ actions!(
         OpenIssues,
         OpenPromptLibrary,
         SteerMessage,
-        ConnectToComputer
+        ConnectToComputer,
+        /// Find text in the conversation (`workspace/find.rs`).
+        FindInThread
     ]
 );
 
@@ -64,6 +66,7 @@ actions!(
 mod compose;
 mod device_card;
 mod dictation;
+mod find;
 mod handoff;
 pub use compose::QuoteSelection;
 pub use dictation::Dictate;
@@ -114,6 +117,8 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", FindInThread),
         ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
@@ -146,6 +151,8 @@ pub struct WorkspaceView {
     /// The Kanban Board page, made the first time it is opened.
     board_page: Option<Entity<crate::board::BoardPage>>,
     composers: HashMap<ThreadId, Entity<TextareaState>>,
+    /// The find bar, while open (`workspace/find.rs`).
+    finding: Option<find::Find>,
     /// Dictation into a composer, while it records or is transcribed.
     dictation: Option<dictation::Dictation>,
     /// The dictation key (a lone modifier) is down: since when, and
@@ -413,6 +420,7 @@ impl WorkspaceView {
             inbox_page: None,
             board_page: None,
             composers: HashMap::new(),
+            finding: None,
             dictation: None,
             side_press: None,
             _side_keys: dictation::watch_side_keys(window, cx),
@@ -5527,6 +5535,7 @@ impl WorkspaceView {
             .and_then(|m| m.thread.parent.clone());
         let fork_bar = fork_parent.map(|parent| self.fork_bar(parent, p, cx));
         let turn_map = self.turn_map(&thread, p, cx);
+        let find_bar = self.find_bar(&thread.read(cx).id.clone(), p, cx);
         let ask_forms = self.ask_forms_for(&thread, window, cx);
         let state = thread.read(cx);
         let Some(model) = state.model.as_ref() else {
@@ -5904,6 +5913,7 @@ impl WorkspaceView {
                     .relative()
                     .child(timeline)
                     .children(turn_map)
+                    .children(find_bar)
                     .child({
                         let width = tl_width.clone();
                         let (drawn, visible) = {
@@ -7236,6 +7246,14 @@ impl Render for WorkspaceView {
                 crate::windows::open(None, crate::windows::Placement::Window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewTab, _, cx| this.new_pane(cx)))
+            .on_action(cx.listener(|this, _: &FindInThread, window, cx| this.open_find(window, cx)))
+            // The same keys in a text field (the composer) are its Search,
+            // which a field that can't search hands on.
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::component::input::Search, window, cx| {
+                    this.open_find(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.sidebar_open = true;
                 this.search.update(cx, |s, cx| s.focus(window, cx));

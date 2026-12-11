@@ -904,12 +904,18 @@ pub(crate) fn render_item(
                         .as_ref()
                         .map(|m| m.thread.cwd.clone())
                         .unwrap_or_default();
-                    let body = reply_text_view(
-                        TextView::markdown(
+                    // Its own document once find in the conversation has
+                    // looked in it (to highlight what it found).
+                    let view = match state.markdown.get(&item.id) {
+                        Some(md) => TextView::new(md),
+                        None => TextView::markdown(
                             SharedString::from(format!("user-md-{}", item.id)),
                             sized_images(&user_markdown(text)).into_owned(),
                         )
                         .selectable(true),
+                    };
+                    let body = reply_text_view(
+                        view,
                         cwd,
                         state.model.as_ref().map(|m| m.thread.id.clone()),
                     )

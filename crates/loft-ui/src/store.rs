@@ -4207,6 +4207,33 @@ impl ThreadState {
         }
     }
 
+    /// The Markdown document of item `ix`, a reply or a message of yours,
+    /// made now if it has none yet (find in the conversation highlights
+    /// in it, so it needs one even off screen).
+    pub(crate) fn ensure_markdown_for_item(
+        &mut self,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TextViewState>> {
+        let item = self.model.as_ref()?.items.get(ix)?;
+        if let Some(md) = self.markdown.get(&item.id) {
+            return Some(md.clone());
+        }
+        let (id, text, reply) = match &item.body {
+            ItemBody::AssistantMessage { text } => (item.id.clone(), text.clone(), true),
+            ItemBody::UserMessage { text, .. } => {
+                let (text, _) = crate::thread_ref::split(text);
+                (item.id.clone(), crate::items::user_markdown(&text), false)
+            }
+            _ => return None,
+        };
+        Self::sync_markdown_text(&mut self.markdown, &id, &text, cx);
+        if reply && text.contains('`') {
+            self.ask_which_are_files(&id, &text, cx);
+        }
+        self.markdown.get(&id).cloned()
+    }
+
     /// Lazily parse Markdown for visible assistant messages of a subagent tab.
     pub(crate) fn ensure_markdown_for_parent(&mut self, parent: &ItemId, cx: &mut Context<Self>) {
         let missing: Vec<(ItemId, String)> = self
