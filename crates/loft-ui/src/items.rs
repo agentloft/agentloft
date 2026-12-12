@@ -3264,7 +3264,7 @@ fn render_turn_footer(
         TurnStatus::Failed => (IconName::CircleX, "Failed", p.danger),
         TurnStatus::Running => return div().into_any_element(),
     };
-    let mut parts = vec![label.to_owned()];
+    let mut parts = Vec::new();
     if let Some(u) = &turn.usage {
         if let Some(ms) = u.duration_ms {
             parts.push(format!("{:.1}s", ms as f64 / 1000.0));
@@ -3313,6 +3313,13 @@ fn render_turn_footer(
         .iter()
         .filter_map(|t| t.harness.as_ref())
         .any(|h| h != &turn_harness);
+    let who = turn
+        .model
+        .as_deref()
+        .map(crate::workspace::pretty_model)
+        .or_else(|| {
+            multi_harness.then(|| crate::workspace::harness_name(&turn_harness).to_owned())
+        });
     let fork = idle.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let current = turn_harness.clone();
@@ -3386,18 +3393,24 @@ fn render_turn_footer(
         .items_center()
         .text_xs()
         .text_color(color)
-        .when(multi_harness, |d| {
-            let who = turn
-                .model
-                .as_deref()
-                .map(crate::workspace::pretty_model)
-                .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned());
-            d.child(crate::brand::agent_logo(turn_harness.as_str(), px(12.), p))
-                .child(who)
-                .child("·")
-        })
         .child(Icon::new(icon).xsmall())
-        .child(parts.join(" · "))
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(label)
+                // The model that ran the turn; in a thread several agents
+                // worked in, with that agent's logo (and its name when the
+                // model isn't known).
+                .when_some(who, |d, who| {
+                    d.child("·")
+                        .when(multi_harness, |d| {
+                            d.child(crate::brand::agent_logo(turn_harness.as_str(), px(12.), p))
+                        })
+                        .child(who)
+                })
+                .children(parts.into_iter().flat_map(|part| ["·".to_owned(), part])),
+        )
         .child(
             h_flex()
                 .ml_1()
