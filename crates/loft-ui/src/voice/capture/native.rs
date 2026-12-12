@@ -277,7 +277,13 @@ mod tests {
         std::fs::write(&path, wav_file(48_000, 2, &tone)).unwrap();
 
         let (collector, source) = futures::executor::block_on(start_fake(&path)).unwrap();
-        std::thread::sleep(Duration::from_millis(120));
+        // The feed's clock starts when its thread first runs, which a busy
+        // CI runner can delay by tens of milliseconds: wait for the first
+        // 60 ms of sound rather than a fixed time.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&collector).seconds() < 0.06 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         {
             let c = lock(&collector);
             let seconds = c.seconds();
