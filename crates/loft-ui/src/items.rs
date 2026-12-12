@@ -494,17 +494,31 @@ pub fn render_row(
     {
         crate::view::settle(state, &model.items[*i], cx);
     }
+    // A steer right under another (a folded turn shows them together):
+    // close to it, like the next bubble of one message.
+    let follows_steer = matches!(row, Row::Item(i) if crate::store::is_steer(&model.items, *i))
+        && ix > 0
+        && matches!(state.rows.get(ix - 1), Some(Row::Item(j))
+            if crate::store::is_steer(&model.items, *j));
     let content = match row {
         // Your messages say where they're drawn (the turn map lights the
         // ticks of those in view).
         Row::Item(i) if matches!(model.items[*i].body, ItemBody::UserMessage { .. }) => {
             let drawn = state.drawn_messages.clone();
+            let steer = crate::store::is_steer(&model.items, *i);
             div()
                 .relative()
-                .child(render_item(thread, state, &model.items[*i], p))
+                .child(render_item_spaced(
+                    thread,
+                    state,
+                    &model.items[*i],
+                    p,
+                    !follows_steer,
+                ))
                 // Said while the agent was working: marked as a steer, in
-                // the space a message keeps above itself.
-                .when(crate::store::is_steer(&model.items, *i), |d| {
+                // the space a message keeps above itself. Steers said one
+                // after another share the first one's mark.
+                .when(steer && !follows_steer, |d| {
                     d.child(
                         h_flex()
                             .absolute()
@@ -601,6 +615,7 @@ pub fn render_row(
                 .when(footer, |d| d.pt_0().pb(p.row_gap))
                 .when(after_prose, |d| d.mt(px(-2.)))
                 .when(!footer && !step, |d| d.py(p.row_gap / 2.))
+                .when(follows_steer, |d| d.pt_0())
                 .child(content),
         )
         .into_any_element()
@@ -611,6 +626,18 @@ pub(crate) fn render_item(
     state: &ThreadState,
     item: &Item,
     p: &Palette,
+) -> AnyElement {
+    render_item_spaced(thread, state, item, p, true)
+}
+
+/// `render_item`; `space_above` is the room a message of yours keeps above
+/// itself (none for a steer said right after another).
+fn render_item_spaced(
+    thread: &Entity<ThreadState>,
+    state: &ThreadState,
+    item: &Item,
+    p: &Palette,
+    space_above: bool,
 ) -> AnyElement {
     if crate::ask::is_record(item) {
         return crate::ask::render_record(thread, state, item, p);
@@ -877,7 +904,7 @@ pub(crate) fn render_item(
             v_flex()
                 .items_end()
                 .gap_1p5()
-                .pt_5()
+                .when(space_above, |d| d.pt_5())
                 .when(!attachments.is_empty(), |d| d.child(images))
                 .when(!threads.is_empty(), |d| {
                     d.child(
