@@ -142,6 +142,10 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
 
 pub struct WorkspaceView {
     pub(crate) store: Entity<AppStore>,
+    /// Holds the keyboard when nothing in the window does (a click in the
+    /// conversation lets go of the composer), so the window's own
+    /// shortcuts (Ctrl+`, ⌘B, …) still reach it.
+    focus: gpui_kit::FocusHandle,
     /// The footer's usage button: each agent's plan limits, on hover.
     plan_limits: Entity<crate::plan_limits::PlanLimits>,
     /// The Automations page, made the first time it is opened.
@@ -412,8 +416,10 @@ impl WorkspaceView {
                 this.actions_bar.stale();
                 cx.notify()
             }),
+            cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
         ];
         Self {
+            focus: cx.focus_handle(),
             plan_limits: cx.new(|_| crate::plan_limits::PlanLimits::new(store.clone())),
             store,
             automations_page: None,
@@ -7182,6 +7188,10 @@ impl Render for WorkspaceView {
 
         v_flex()
             .key_context(CONTEXT)
+            // Inside the context, so its keys and actions are the window's,
+            // but on nothing a click can land on: `track_focus` takes every
+            // press under it, which would keep text from being selected.
+            .child(div().absolute().size_0().track_focus(&self.focus))
             // Esc lets go of threads picked together in the sidebar.
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" && !this.multi.is_empty() {
