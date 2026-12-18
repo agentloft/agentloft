@@ -53,7 +53,7 @@ pub(crate) fn local_images(
 
 /// Width ÷ height of the image file at `path`, read from its header
 /// (cached).
-fn image_ratio(path: &std::path::Path) -> Option<f32> {
+pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
     thread_local! {
         static RATIOS: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<f32>>> =
             Default::default();
@@ -845,6 +845,19 @@ fn render_item_spaced(
             let (text, threads) = crate::thread_ref::split(sent);
             let text: &str = &text;
             let mut images = h_flex().gap_2().justify_end().flex_wrap();
+            // The message's pictures open as one gallery.
+            let pics: std::rc::Rc<Vec<crate::image_preview::Pic>> = std::rc::Rc::new(
+                attachments
+                    .iter()
+                    .filter(|a| a.is_image())
+                    .map(|a| crate::image_preview::Pic::File {
+                        path: a.path.clone().into(),
+                        name: a.name.clone(),
+                        thread: Some(item.thread_id.clone()),
+                    })
+                    .collect(),
+            );
+            let mut pic_ix = 0;
             for (ix, a) in attachments.iter().enumerate() {
                 let path = std::path::PathBuf::from(&a.path);
                 if !a.is_image() {
@@ -885,12 +898,10 @@ fn render_item_spaced(
                             .object_fit(gpui_kit::ObjectFit::Cover),
                         )
                         .on_click({
-                            let pic = crate::image_preview::Pic::File {
-                                path: path.clone(),
-                                name: a.name.clone(),
-                                thread: Some(item.thread_id.clone()),
-                            };
-                            move |_, window, cx| crate::image_preview::open(pic.clone(), window, cx)
+                            let (pics, at) = (pics.clone(), pic_ix);
+                            move |_, window, cx| {
+                                crate::image_preview::open_gallery(pics.to_vec(), at, window, cx)
+                            }
                         })
                         .context_menu(crate::image_preview::menu(
                             crate::image_preview::Pic::File {
@@ -900,6 +911,7 @@ fn render_item_spaced(
                             },
                         )),
                 );
+                pic_ix += 1;
             }
             v_flex()
                 .items_end()
@@ -1197,7 +1209,24 @@ fn render_work_header(
     let turn_id = turn.id.clone();
     let thread = thread.clone();
     let clickable = stats.steps > 0;
-    h_flex()
+    // A folded turn still shows the pictures its tools saw.
+    let pictures = (!open && !running)
+        .then(|| {
+            let work: Vec<&Item> = model
+                .items
+                .iter()
+                .filter(|i| i.turn_id.as_ref() == Some(&turn.id) && i.parent_id.is_none())
+                .collect();
+            let first = work.first()?.id.clone();
+            let pics: Vec<_> = work
+                .iter()
+                .flat_map(|i| tool_pics(i, &model.thread.cwd))
+                .collect();
+            (!pics.is_empty())
+                .then(|| crate::image_preview::strip(format!("work-pics-{first}"), pics, p))
+        })
+        .flatten();
+    let header = h_flex()
         .w_full()
         .pt_1()
         .gap_2()
@@ -1231,8 +1260,16 @@ fn render_work_header(
                     .text_color(p.faint_foreground)
                     .child(summary),
             )
-        })
-        .into_any_element()
+        });
+    match pictures {
+        Some(pictures) => v_flex()
+            .w_full()
+            .gap_1()
+            .child(header)
+            .child(pictures)
+            .into_any_element(),
+        None => header.into_any_element(),
+    }
 }
 
 /// Compact bar folding older completed steps in a running turn's rolling window.
@@ -1255,7 +1292,7 @@ fn render_work_rollup(
     );
     let toggle_key = key.clone();
     let thread = thread.clone();
-    h_flex()
+    let bar = h_flex()
         .id(SharedString::from(format!("rollup-{}", key.0)))
         .w_full()
         .items_center()
@@ -1291,8 +1328,20 @@ fn render_work_rollup(
         .on_click(move |_, _, cx| {
             let key = toggle_key.clone();
             thread.update(cx, |t, cx| t.toggle_rollup(key, cx));
-        })
-        .into_any_element()
+        });
+    // Folded steps still show what their tools saw.
+    let pictures = (!expanded && !tool_items.is_empty())
+        .then(|| tool_pictures(&tool_items, &model.thread.cwd, p))
+        .flatten();
+    match pictures {
+        Some(pictures) => v_flex()
+            .w_full()
+            .gap_1()
+            .child(bar)
+            .child(pictures)
+            .into_any_element(),
+        None => bar.into_any_element(),
+    }
 }
 
 /// One paired step on a turn's vertical timeline rail: an optional thought
@@ -1485,6 +1534,11 @@ fn render_work_step(
     }
 
     let cwd = model.thread.cwd.as_str();
+    if !tool_items.is_empty()
+        && let Some(pictures) = tool_pictures(&tool_items, cwd, p)
+    {
+        body = body.child(pictures);
+    }
     for request in open_requests {
         body = body.child(approval_card(request, store, p, cwd, &model.thread.harness));
     }
@@ -2156,10 +2210,75 @@ pub(crate) fn render_tool_group(
             col = col.child(list);
         }
     }
+    if let Some(pictures) = tool_pictures(items, cwd, p) {
+        col = col.child(pictures);
+    }
     for request in open_requests {
         col = col.child(approval_card(request, store, p, cwd, &model.thread.harness));
     }
     col.into_any_element()
+}
+
+/// The pictures a tool call saw: what it answered with (an image file it
+/// read, a screenshot), else, for an agent that says only which image it
+/// looked at, that file.
+pub(crate) fn tool_pics(item: &Item, cwd: &str) -> Vec<crate::image_preview::Pic> {
+    use crate::image_preview::Pic;
+    let ItemBody::ToolCall {
+        tool,
+        tool_kind,
+        input,
+        is_error,
+        images,
+        ..
+    } = &item.body
+    else {
+        return Vec::new();
+    };
+    let thread = Some(item.thread_id.clone());
+    let read = (*tool_kind == ToolKind::FileRead)
+        .then(|| {
+            ["file_path", "path", "notebook_path"]
+                .iter()
+                .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        })
+        .flatten()
+        .filter(|path| !path.trim().is_empty());
+    if !images.is_empty() {
+        let name = read
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tool_label(tool));
+        return images
+            .iter()
+            .filter(|a| a.is_image())
+            .map(|a| Pic::File {
+                path: a.path.clone().into(),
+                name: name.clone(),
+                thread: thread.clone(),
+            })
+            .collect();
+    }
+    if *is_error || item.status != ItemStatus::Completed {
+        return Vec::new();
+    }
+    let Some(path) = read.filter(|path| {
+        let lower = path.to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    }) else {
+        return Vec::new();
+    };
+    let path = std::path::Path::new(cwd).join(path);
+    vec![Pic::file(path, thread)]
+}
+
+/// Thumbnails of what `items` saw, if they saw any pictures.
+fn tool_pictures(items: &[&Item], cwd: &str, p: &Palette) -> Option<AnyElement> {
+    let pics: Vec<_> = items.iter().flat_map(|i| tool_pics(i, cwd)).collect();
+    (!pics.is_empty())
+        .then(|| crate::image_preview::strip(format!("pics-{}", items[0].id), pics, p))
 }
 
 /// Several agents started together (subagents and/or threads): their
@@ -2349,6 +2468,7 @@ pub(crate) fn tool_line(
         input,
         output,
         is_error,
+        ..
     } = &item.body
     else {
         return div().into_any_element();
@@ -3675,6 +3795,7 @@ mod tests {
                 input: serde_json::Value::Null,
                 output: None,
                 is_error: false,
+                images: Vec::new(),
             },
             updated_at_ms: 0,
             parent_id: None,

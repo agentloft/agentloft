@@ -274,6 +274,7 @@ mod tests {
                 input: serde_json::json!({}),
                 output: None,
                 is_error,
+                images: Vec::new(),
             },
             updated_at_ms: 0,
             parent_id: None,

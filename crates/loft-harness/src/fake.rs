@@ -19,6 +19,10 @@
 //!   and finishes;
 //! - contains `suggest:<text>`: after the turn, suggests `<text>` (to the end
 //!   of the line) as the user's next message, the way Claude does;
+//! - contains `see:<n>`: n tool calls that answer with pictures (a `Read`
+//!   of an image and a browser screenshot, by turns), the way Claude's do;
+//! - contains `look:<path>`: views the image at `<path>` (to the end of the
+//!   word) and answers with no picture, the way Codex's `view_image` does;
 //! - contains `fail`: completes the turn as failed;
 //! - contains `limit`: fails the turn the way a used-up plan does.
 //!   `limit:<seconds>` says the limit resets that many seconds from now
@@ -133,6 +137,7 @@ fn start_background_agents(
                 input: serde_json::json!({ "description": name, "prompt": name, "run_in_background": true }),
                 output: None,
                 is_error: false,
+                images: Vec::new(),
             },
         });
         ends.emit(HarnessEvent::ToolOutput {
@@ -140,6 +145,7 @@ fn start_background_agents(
             result: ToolResult {
                 output: "Async agent launched successfully.".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         });
     }
@@ -194,6 +200,7 @@ fn start_background_agents(
                         input: serde_json::json!({ "command": format!("grep -rn step-{round} crates") }),
                         output: None,
                         is_error: false,
+                        images: Vec::new(),
                     },
                 });
                 tokio::time::sleep(step).await;
@@ -203,6 +210,7 @@ fn start_background_agents(
                     tool_result: Some(ToolResult {
                         output: "ok".into(),
                         is_error: false,
+                        images: Vec::new(),
                     }),
                     status: ItemStatus::Completed,
                 });
@@ -259,6 +267,8 @@ async fn run_turn(
         ));
     }
 
+    fake_pictures(ends, turn_no, text);
+
     let (views, slowly) = fake_views(text);
     for (n, spec) in views.iter().enumerate() {
         let id = format!("view-{turn_no}-{n}");
@@ -281,6 +291,7 @@ async fn run_turn(
                 },
                 output: None,
                 is_error: false,
+                images: Vec::new(),
             },
         });
         if streamed {
@@ -314,6 +325,7 @@ async fn run_turn(
                     Err(problem) => format!("Not shown, fix this and call again: {problem}"),
                 },
                 is_error: checked.is_err(),
+                images: Vec::new(),
             }),
             status: if checked.is_ok() {
                 ItemStatus::Completed
@@ -368,6 +380,7 @@ async fn run_turn(
                 input: input.clone(),
                 output: None,
                 is_error: false,
+                images: Vec::new(),
             },
         });
         let req_id = format!("req-{turn_no}");
@@ -447,6 +460,7 @@ async fn run_turn(
                     (false, _) => "denied by user".into(),
                 },
                 is_error: !allowed,
+                images: Vec::new(),
             }),
             status: if allowed {
                 ItemStatus::Completed
@@ -654,4 +668,159 @@ fn fake_questions() -> serde_json::Value {
             "allow_other": true,
         },
     ]})
+}
+
+/// The tool calls `see:<n>` and `look:<path>` ask for.
+fn fake_pictures(ends: &SessionEnds, turn_no: u32, text: &str) {
+    use base64::Engine as _;
+    let word_after = |key: &str| {
+        text.split_whitespace()
+            .find_map(|w| w.strip_prefix(key))
+            .map(str::to_owned)
+    };
+    let n = word_after("see:")
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(12);
+    for i in 0..n {
+        let id = format!("see-{turn_no}-{i}");
+        let (tool, kind, title, input) = if i % 2 == 0 {
+            let path = format!("screens/screen-{}.png", i + 1);
+            (
+                "Read".to_owned(),
+                ToolKind::FileRead,
+                format!("Read {path}"),
+                serde_json::json!({ "file_path": path }),
+            )
+        } else {
+            let tool = "mcp__agentloft__browser_screenshot".to_owned();
+            (
+                tool.clone(),
+                ToolKind::Mcp,
+                tool,
+                serde_json::json!({ "full_page": false }),
+            )
+        };
+        ends.emit(HarnessEvent::ItemStarted {
+            parent: None,
+            native_id: id.clone(),
+            body: ItemBody::ToolCall {
+                tool,
+                tool_kind: kind,
+                title,
+                input,
+                output: None,
+                is_error: false,
+                images: Vec::new(),
+            },
+        });
+        let png = test_picture(640 + 160 * (i as u32 % 3), 400 + 120 * (i as u32 % 2), i);
+        ends.emit(HarnessEvent::ItemCompleted {
+            native_id: id,
+            body: None,
+            tool_result: Some(ToolResult {
+                output: String::new(),
+                is_error: false,
+                images: vec![crate::ToolImage {
+                    mime: "image/png".into(),
+                    data: base64::engine::general_purpose::STANDARD.encode(png),
+                }],
+            }),
+            status: ItemStatus::Completed,
+        });
+    }
+    if let Some(path) = word_after("look:") {
+        let id = format!("look-{turn_no}");
+        ends.emit(HarnessEvent::ItemStarted {
+            parent: None,
+            native_id: id.clone(),
+            body: ItemBody::ToolCall {
+                tool: "ViewImage".into(),
+                tool_kind: ToolKind::FileRead,
+                title: path.clone(),
+                input: serde_json::json!({ "file_path": path }),
+                output: None,
+                is_error: false,
+                images: Vec::new(),
+            },
+        });
+        ends.emit(HarnessEvent::ItemCompleted {
+            native_id: id,
+            body: None,
+            tool_result: None,
+            status: ItemStatus::Completed,
+        });
+    }
+}
+
+/// A PNG to look at: a gradient in the `n`th colour with a grid of fine
+/// lines (so zooming in shows something), uncompressed.
+fn test_picture(width: u32, height: u32, n: usize) -> Vec<u8> {
+    const HUES: [[u8; 3]; 4] = [
+        [70, 130, 230],
+        [230, 120, 60],
+        [60, 180, 120],
+        [180, 80, 200],
+    ];
+    let [r, g, b] = HUES[n % HUES.len()];
+    let mut raw = Vec::with_capacity(((width * 3 + 1) * height) as usize);
+    for y in 0..height {
+        raw.push(0); // no filter
+        for x in 0..width {
+            let line = x % 40 == 0 || y % 40 == 0;
+            let fade = |c: u8| ((c as u32 * (width + x)) / (2 * width)) as u8;
+            let px = if line {
+                [255, 255, 255]
+            } else {
+                [fade(r), fade(g), fade(b)]
+            };
+            raw.extend_from_slice(&px);
+        }
+    }
+    // zlib with stored (uncompressed) blocks.
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        z.push(u8::from(i + 1 == blocks.len()));
+        let len = block.len() as u16;
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(block);
+    }
+    let (mut a, mut b2) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + byte as u32) % 65_521;
+        b2 = (b2 + a) % 65_521;
+    }
+    z.extend_from_slice(&((b2 << 16) | a).to_be_bytes());
+    let crc = |data: &[u8]| {
+        let mut c = 0xffff_ffffu32;
+        for &byte in data {
+            c ^= byte as u32;
+            for _ in 0..8 {
+                c = if c & 1 == 1 {
+                    0xedb8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&crc(&body).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    png
 }

@@ -796,6 +796,10 @@ pub enum ItemBody {
         input: serde_json::Value,
         output: Option<String>,
         is_error: bool,
+        /// Pictures the tool answered with (an image file it read, a
+        /// screenshot), stored by the daemon with the thread's attachments.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<AttachmentRef>,
     },
     Notice {
         level: NoticeLevel,

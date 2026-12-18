@@ -635,6 +635,7 @@ mod tests {
                 ]}),
                 output: None,
                 is_error: false,
+                images: Vec::new(),
             }),
             item(ItemBody::AssistantMessage {
                 text: "Added greet() to main.py.".into(),
@@ -721,6 +722,7 @@ mod tests {
                     input: serde_json::json!({ "command": "cargo test" }),
                     output: Some("ok\n".into()),
                     is_error: false,
+                    images: Vec::new(),
                 },
             ),
             turn_item(

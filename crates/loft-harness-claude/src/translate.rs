@@ -798,6 +798,7 @@ impl Translator {
                                 input,
                                 output: None,
                                 is_error: false,
+                                images: Vec::new(),
                             },
                             parent,
                         })];
@@ -975,6 +976,7 @@ impl Translator {
                             input,
                             output: None,
                             is_error: false,
+                            images: Vec::new(),
                         },
                     }));
                 }
@@ -1033,6 +1035,7 @@ impl Translator {
             let result = ToolResult {
                 output: tool_result_text(block.get("content")),
                 is_error,
+                images: tool_result_images(block.get("content")),
             };
             // A subagent launched in the background: this is its receipt,
             // and it works on until Claude says its task ended.
@@ -1542,6 +1545,16 @@ fn tool_result_text(content: Option<&Value>) -> String {
     }
 }
 
+/// The pictures in a tool result (an image file Read, an MCP screenshot).
+fn tool_result_images(content: Option<&Value>) -> Vec<loft_harness::ToolImage> {
+    content
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(loft_harness::ToolImage::from_block)
+        .collect()
+}
+
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -1906,6 +1919,33 @@ mod tests {
         let mut t = Translator::new();
         let blank = json!({"type": "prompt_suggestion", "suggestion": "  "});
         assert!(t.on_line(&blank.to_string()).is_empty());
+    }
+
+    #[test]
+    fn an_image_read_keeps_the_picture() {
+        // Recorded: Read of a 4×4 PNG. Its result is the picture alone.
+        let (_, out) = replay(include_str!("../fixtures/2.1.345-image-read.jsonl"));
+        let evs = events(&out);
+        let images = evs
+            .iter()
+            .find_map(|e| match e {
+                HarnessEvent::ItemCompleted {
+                    tool_result: Some(result),
+                    ..
+                } => Some(result.images.clone()),
+                _ => None,
+            })
+            .expect("the Read completes");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        assert!(images[0].data.starts_with("iVBORw0KGgo"));
+        assert!(matches!(
+            evs.last(),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            })
+        ));
     }
 
     #[test]

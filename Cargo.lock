@@ -5085,6 +5085,7 @@ name = "loft-harness"
 version = "0.0.11"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "libc",
  "loft-protocol",
  "loft-view",

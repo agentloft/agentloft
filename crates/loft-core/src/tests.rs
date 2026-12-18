@@ -229,6 +229,60 @@ async fn delete_thread_erases_it() {
     assert_eq!(err.code, ErrorCode::NotFound);
 }
 
+/// What a tool answered with in pictures (an image read, a screenshot) is
+/// kept with the thread's attachments and named on the call, and goes when
+/// the thread does.
+#[tokio::test]
+async fn pictures_tools_answer_with_are_kept_with_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let attachments = dir.path().join("attachments");
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            flush_interval: Duration::from_millis(20),
+            attachments_dir: attachments.clone(),
+            ..Default::default()
+        },
+    );
+    let thread = new_thread(&core, dir.path()).await;
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "see:2".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, turn_done).await;
+    let (_, _, items, _) = thread_snapshot(&core, &thread.id);
+    let pictures: Vec<_> = items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::ToolCall { images, .. } => Some(images.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pictures.len(), 2, "{items:?}");
+    for images in &pictures {
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        let path = std::path::Path::new(&images[0].path);
+        assert!(path.starts_with(attachments.join(thread.id.as_str())));
+        assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG"));
+    }
+    // Saved with the call, as clients will load it again.
+    let stored = core.with_store(|s| s.items(&thread.id)).unwrap();
+    assert!(stored.iter().any(|i| matches!(&i.body,
+        ItemBody::ToolCall { images, .. } if images == &pictures[0])));
+
+    core.handle(Request::DeleteThread {
+        thread_id: thread.id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(!attachments.join(thread.id.as_str()).exists());
+}
+
 #[tokio::test]
 async fn second_turn_rejected_while_running_then_interrupt() {
     let f = fixture();
@@ -4086,6 +4140,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
                                     input: serde_json::json!({ "command": "sleep 4 && echo BG_DONE" }),
                                     output: None,
                                     is_error: false,
+                                    images: Vec::new(),
                                 },
                                 parent: None,
                             });
@@ -4165,6 +4220,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
         tool_result: Some(ToolResult {
             output: "BG_DONE".into(),
             is_error: false,
+            images: Vec::new(),
         }),
         status: ItemStatus::Completed,
     })
@@ -5199,6 +5255,7 @@ async fn workspace_snapshot_dedupes_commands_and_indexed_item_pages_match() {
                 input: serde_json::json!({}),
                 output: None,
                 is_error: false,
+                images: Vec::new(),
             },
             updated_at_ms: 10,
             parent_id: None,

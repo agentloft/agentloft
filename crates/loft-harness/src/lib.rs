@@ -138,10 +138,41 @@ pub enum SessionCommand {
     Shutdown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolResult {
     pub output: String,
     pub is_error: bool,
+    /// Pictures the tool answered with (an image file it read, a
+    /// screenshot): the daemon stores them and shows them under the call.
+    pub images: Vec<ToolImage>,
+}
+
+/// A picture in a tool's answer, as the agent got it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    pub mime: String,
+    /// Base64, as agents send it.
+    pub data: String,
+}
+
+impl ToolImage {
+    /// A picture block from any agent's protocol: MCP and ACP
+    /// (`{"type":"image","data","mimeType"}`) or Anthropic's
+    /// (`{"type":"image","source":{"type":"base64","data","media_type"}}`).
+    /// Only the types agents take as pictures (`IMAGE_MIMES`).
+    pub fn from_block(block: &serde_json::Value) -> Option<Self> {
+        if block.get("type").and_then(|t| t.as_str()) != Some("image") {
+            return None;
+        }
+        let source = block.get("source").unwrap_or(block);
+        let s = |k: &str| source.get(k).and_then(|v| v.as_str());
+        let mime = s("mimeType").or_else(|| s("media_type"))?;
+        let data = s("data")?;
+        (loft_protocol::IMAGE_MIMES.contains(&mime) && !data.is_empty()).then(|| ToolImage {
+            mime: mime.to_owned(),
+            data: data.to_owned(),
+        })
+    }
 }
 
 /// A turn stopped by a usage limit, and when that limit resets if the
@@ -353,5 +384,34 @@ pub trait Harness: Send + Sync + 'static {
         _binary: Option<PathBuf>,
     ) -> anyhow::Result<Option<serde_json::Value>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolImage;
+    use serde_json::json;
+
+    #[test]
+    fn picture_blocks_of_every_protocol() {
+        let png = |data: &str| ToolImage {
+            mime: "image/png".into(),
+            data: data.into(),
+        };
+        // MCP and ACP.
+        let mcp = json!({"type": "image", "data": "AAA", "mimeType": "image/png"});
+        assert_eq!(ToolImage::from_block(&mcp), Some(png("AAA")));
+        // Anthropic's (Claude Code's tool results).
+        let anthropic = json!({"type": "image",
+            "source": {"type": "base64", "data": "BBB", "media_type": "image/png"}});
+        assert_eq!(ToolImage::from_block(&anthropic), Some(png("BBB")));
+        // Not pictures agents take, or not pictures at all.
+        for other in [
+            json!({"type": "image", "data": "CCC", "mimeType": "image/svg+xml"}),
+            json!({"type": "image", "data": "", "mimeType": "image/png"}),
+            json!({"type": "text", "text": "hi"}),
+        ] {
+            assert_eq!(ToolImage::from_block(&other), None, "{other}");
+        }
     }
 }

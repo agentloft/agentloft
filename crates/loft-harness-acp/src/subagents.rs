@@ -336,6 +336,7 @@ impl SubagentWatcher {
                                 tool_result: Some(ToolResult {
                                     output: String::new(),
                                     is_error: false,
+                                    images: Vec::new(),
                                 }),
                                 status: ItemStatus::Declined,
                             });
@@ -365,6 +366,7 @@ impl SubagentWatcher {
                             tool_result: Some(ToolResult {
                                 output: String::new(),
                                 is_error: false,
+                                images: Vec::new(),
                             }),
                             status: ItemStatus::Completed,
                         });
@@ -543,6 +545,7 @@ fn kill_subagent(sub: &mut TrackedSubagent) -> Vec<HarnessEvent> {
         tool_result: Some(ToolResult {
             output: String::new(),
             is_error: false,
+            images: Vec::new(),
         }),
         status: ItemStatus::Declined,
     });
@@ -695,6 +698,7 @@ fn poll_child(
                         tool_result: Some(ToolResult {
                             output: cap_output(&report),
                             is_error: failed,
+                            images: Vec::new(),
                         }),
                         status: if failed {
                             ItemStatus::Failed
@@ -721,6 +725,7 @@ fn poll_child(
                         tool_result: Some(ToolResult {
                             output: cap_output(&output),
                             is_error: failed,
+                            images: Vec::new(),
                         }),
                         status: if failed {
                             ItemStatus::Failed
@@ -970,6 +975,7 @@ fn transcript_tool_body(name: &str, args: &Map<String, Value>, cwd: &str) -> Ite
         input: Value::Object(input),
         output: None,
         is_error: false,
+        images: Vec::new(),
     }
 }
 
@@ -1202,7 +1208,7 @@ mod tests {
             e,
             HarnessEvent::ItemCompleted {
                 native_id,
-                tool_result: Some(ToolResult { output, is_error: false }),
+                tool_result: Some(ToolResult { output, is_error: false, .. }),
                 status: ItemStatus::Completed,
                 ..
             } if native_id == "call_sub1:s1:t0" && output == "Command output:\nhi"
@@ -1212,7 +1218,7 @@ mod tests {
             e,
             HarnessEvent::ItemCompleted {
                 native_id,
-                tool_result: Some(ToolResult { output, is_error: false }),
+                tool_result: Some(ToolResult { output, is_error: false, .. }),
                 status: ItemStatus::Completed,
                 ..
             } if native_id == "call_sub1" && output == "Saved icon to /repo/icon.png"
@@ -1256,7 +1262,7 @@ mod tests {
             e,
             HarnessEvent::ItemCompleted {
                 native_id,
-                tool_result: Some(ToolResult { output, is_error: false }),
+                tool_result: Some(ToolResult { output, is_error: false, .. }),
                 status: ItemStatus::Completed,
                 ..
             } if native_id == "call_sub1" && output == "Made it brighter."
@@ -1499,7 +1505,7 @@ mod tests {
             e,
             HarnessEvent::ItemCompleted {
                 native_id,
-                tool_result: Some(ToolResult { output, is_error: true }),
+                tool_result: Some(ToolResult { output, is_error: true, .. }),
                 status: ItemStatus::Failed,
                 ..
             } if native_id == "call_err:s1:t0" && output.contains("HTTP 503")
@@ -1508,7 +1514,7 @@ mod tests {
             e,
             HarnessEvent::ItemCompleted {
                 native_id,
-                tool_result: Some(ToolResult { output, is_error: false }),
+                tool_result: Some(ToolResult { output, is_error: false, .. }),
                 status: ItemStatus::Completed,
                 ..
             } if native_id == "call_err" && output == "Could not render crest."

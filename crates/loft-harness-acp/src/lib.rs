@@ -1846,7 +1846,7 @@ done
             e,
             HarnessEvent::ItemCompleted {
                 native_id,
-                tool_result: Some(loft_harness::ToolResult { output, is_error: false }),
+                tool_result: Some(loft_harness::ToolResult { output, is_error: false, .. }),
                 status: loft_protocol::ItemStatus::Completed,
                 ..
             } if native_id == "call_sub1" && output == "Icon ready"

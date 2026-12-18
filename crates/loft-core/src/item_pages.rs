@@ -191,6 +191,7 @@ mod tests {
             input: serde_json::json!({}),
             output: None,
             is_error: false,
+            images: Vec::new(),
         }
     }
 

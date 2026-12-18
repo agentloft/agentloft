@@ -159,6 +159,7 @@ mod steer_tests {
                 input: serde_json::Value::Null,
                 output: None,
                 is_error: false,
+                images: Vec::new(),
             },
         );
         it.status = status;
