@@ -3,9 +3,29 @@
 //! small `Copy` palette views read once per render (no per-row theme clones).
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Pixels, SharedString, px, rgb};
+use gpui_kit::{App, Hsla, Pixels, SharedString, Window, px, rgb};
 use loft_config::{Paths, UiConfig};
 use std::time::SystemTime;
+
+/// Viewports narrower than this (phones and narrow browser windows) stack
+/// side-by-side panes and rows instead of squeezing them.
+pub(crate) const NARROW_WIDTH: f32 = 640.;
+
+pub(crate) fn is_narrow(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) < NARROW_WIDTH
+}
+
+/// Dialog width capped to the viewport (leaving margin on both sides on a phone).
+pub(crate) fn dialog_width(window: &Window, preferred: f32) -> Pixels {
+    let avail = (f32::from(window.viewport_size().width) - 24.).max(260.);
+    px(preferred.min(avail))
+}
+
+/// Popover width capped to the viewport.
+pub(crate) fn popover_width(window: &Window, preferred: f32) -> Pixels {
+    let avail = (f32::from(window.viewport_size().width) - 16.).max(260.);
+    px(preferred.min(avail))
+}
 
 /// Colors and metrics a view needs for one frame. Built once per render.
 #[derive(Clone)]

@@ -3,7 +3,7 @@
 //! language, how long a model stays in memory, and what tidies transcripts:
 //! nothing, a small model on this computer, or an agent on your plan.
 
-use super::{Field, SettingsView, row, text_input, web::heading};
+use super::{Field, SettingsView, web::heading};
 use crate::theme::Palette;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -90,26 +90,28 @@ impl SettingsView {
             "Press the microphone in the composer (or its shortcut), speak, and press it again, or hold it while you speak with Hold to talk: the text goes into your message to edit or send. Speech is turned into text on this computer by the model below; recordings aren't kept.",
             p,
         ));
-        page = page.child(row(
-            "Show the microphone",
-            "The composer's microphone button. The shortcut works either way.",
-            Switch::new("voice-enabled")
-                .cursor_pointer()
-                .checked(voice.enabled)
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    let value = if *on {
-                        SettingValue::Unset
-                    } else {
-                        SettingValue::Bool(false)
-                    };
-                    this.write(&["voice", "enabled"], value, false, cx);
-                }))
-                .into_any_element(),
-            p,
-        ));
+        page = page.child(
+            self.toggle_row(
+                "Show the microphone",
+                "The composer's microphone button. The shortcut works either way.",
+                Switch::new("voice-enabled")
+                    .cursor_pointer()
+                    .checked(voice.enabled)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        let value = if *on {
+                            SettingValue::Unset
+                        } else {
+                            SettingValue::Bool(false)
+                        };
+                        this.write(&["voice", "enabled"], value, false, cx);
+                    }))
+                    .into_any_element(),
+                p,
+            ),
+        );
         let hold = voice.hold_to_talk();
         let view = cx.entity();
-        page = page.child(row(
+        page = page.child(self.setting_row(
             "Recording",
             "How the microphone and its shortcut record. Toggle: press to start, press again to finish. Hold to talk: records while you hold them, and finishes when you let go.",
             Button::new("voice-mode")
@@ -194,7 +196,7 @@ impl SettingsView {
         let view = cx.entity();
         let current = voice.language.clone();
         page = page
-            .child(row(
+            .child(self.setting_row(
                 "Language",
                 "What you speak. Detect automatically works with models that know several languages; a model that knows one ignores this.",
                 Button::new("voice-language")
@@ -225,10 +227,10 @@ impl SettingsView {
                     .into_any_element(),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Words to spell right",
                 "Names and terms the model should get right, separated by commas (models that take hints use them).",
-                text_input(&self.input(Field::VoiceWords)),
+                self.text_field(Field::VoiceWords),
                 p,
             ));
 
@@ -238,11 +240,12 @@ impl SettingsView {
                 "A model is loaded when you dictate and unloaded once it has gone unused for a while, giving its memory back.",
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Unload the model",
                 &loaded_hint(&status),
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
                     .when(!status.loaded.is_empty(), |d| {
                         d.child(
                             Button::new("voice-unload")
@@ -266,7 +269,7 @@ impl SettingsView {
                 "Tidies the transcript before it goes in: punctuation, numbers, filler words, and corrections like \"make it 42, sorry, 24\". Only text is sent, never the recording. If it fails, the text goes in as heard; Skip does the same without waiting.",
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Tidy with",
                 &cleanup_hint(&voice.cleanup),
                 self.cleanup_picker(&voice, &status, cx),
@@ -289,10 +292,10 @@ impl SettingsView {
             )));
         }
         if voice.cleanup.trim() != "off" && !voice.cleanup.trim().is_empty() {
-            page = page.child(row(
+            page = page.child(self.setting_row(
                 "Cleanup instructions",
                 "Added to the instructions, e.g. \"Use British spelling\" or \"Keep it informal\".",
-                text_input(&self.input(Field::VoiceInstructions)),
+                self.text_field(Field::VoiceInstructions),
                 p,
             ));
         }
@@ -363,12 +366,13 @@ impl SettingsView {
         } else {
             "Click, then press the keys."
         };
-        row(
+        self.setting_row(
             "Dictation key",
             hint,
             h_flex()
                 .gap_1()
                 .items_center()
+                .flex_wrap()
                 .when(reset, |d| {
                     d.child(
                         Button::new("dictate-keys-reset")
@@ -607,60 +611,71 @@ impl SettingsView {
             .status
             .as_ref()
             .is_some_and(|s| s.loaded.contains(&model.id));
-        h_flex()
-            .gap_4()
-            .items_center()
-            .py_2p5()
-            .border_b_1()
-            .border_color(p.border.opacity(0.6))
+        let info = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_0p5()
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .child(super::selectable(model.name.clone())),
-                            )
-                            .when(model.recommended, |d| d.child(badge("Recommended", p)))
-                            .when(model.live, |d| d.child(badge("Live preview", p)))
-                            .when(loaded, |d| d.child(badge("In memory", p))),
-                    )
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .child(super::selectable(model.description.clone())),
+                            .text_sm()
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(super::selectable(model.name.clone())),
                     )
-                    .when(!facts.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.faint_foreground)
-                                .child(super::selectable(facts.join(" · "))),
-                        )
-                    })
-                    .when_some(model.error.clone(), |d, err| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.danger)
-                                .child(super::selectable(err)),
-                        )
-                    }),
+                    .when(model.recommended, |d| d.child(badge("Recommended", p)))
+                    .when(model.live, |d| d.child(badge("Live preview", p)))
+                    .when(loaded, |d| d.child(badge("In memory", p))),
             )
-            .child(div().flex_none().child(control))
-            .into_any_element()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(super::selectable(model.description.clone())),
+            )
+            .when(!facts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.faint_foreground)
+                        .child(super::selectable(facts.join(" · "))),
+                )
+            })
+            .when_some(model.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.danger)
+                        .child(super::selectable(err)),
+                )
+            });
+        if self.narrow {
+            v_flex()
+                .gap_2()
+                .py_2p5()
+                .border_b_1()
+                .border_color(p.border.opacity(0.6))
+                .child(info)
+                .child(control)
+                .into_any_element()
+        } else {
+            h_flex()
+                .gap_4()
+                .items_center()
+                .py_2p5()
+                .border_b_1()
+                .border_color(p.border.opacity(0.6))
+                .child(info)
+                .child(div().flex_none().child(control))
+                .into_any_element()
+        }
     }
 
     fn use_voice_model(&mut self, kind: &str, id: &str, cx: &mut Context<Self>) {

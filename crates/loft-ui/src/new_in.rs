@@ -116,7 +116,7 @@ fn open_at(
     let publish = cx.new(|_| false);
     store.update(cx, |s, cx| s.ensure_github_login(cx));
     let store = store.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let (current, state) = at.read(cx).clone();
         let query = state.read(cx).query(cx).to_string();
         let publishing = *publish.read(cx);
@@ -246,11 +246,12 @@ fn open_at(
             at.clone(),
             toggle_pin.clone(),
         );
+        let narrow = crate::theme::is_narrow(window);
         dialog
-            .w(px(640.))
+            .w(crate::theme::dialog_width(window, 640.))
             .p_0()
             .overflow_hidden()
-            .margin_top(px(96.))
+            .margin_top(px(if narrow { 24. } else { 96. }))
             .close_button(false)
             .child(
                 div()

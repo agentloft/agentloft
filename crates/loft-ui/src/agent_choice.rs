@@ -64,7 +64,7 @@ impl AgentChoice {
 }
 
 impl Render for AgentChoice {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let (agents, models, models_note) = {
             let store = self.store.read(cx);
@@ -183,7 +183,12 @@ impl Render for AgentChoice {
                 cx,
             ));
         }
-        v_flex().w(px(420.)).gap_2().p_2().child(tabs).child(list)
+        v_flex()
+            .w(crate::theme::popover_width(window, 420.))
+            .gap_2()
+            .p_2()
+            .child(tabs)
+            .child(list)
     }
 }
 

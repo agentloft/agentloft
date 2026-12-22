@@ -4,7 +4,7 @@
 //! branches left over from threads that are gone or archived, to remove
 //! the ones whose work is in the main branch.
 
-use super::{SettingsView, row, segmented, web::heading};
+use super::{SettingsView, segmented, web::heading};
 use crate::press::ClaimsPress as _;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -65,13 +65,13 @@ impl SettingsView {
                 "A worktree whose work is all in its base branch (merged back, or its pull request merged) and has nothing uncommitted can go without losing anything. The thread stays: its next message makes a new worktree, in the same folder, from the base as it is then.",
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Clean up merged worktrees",
                 "Offer: the thread offers to. Automatically: once nothing runs there. Off: worktrees stay until their thread is archived.",
                 mode,
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Delete the branch too",
                 "Also when archiving or deleting a thread. Its last commit stays on the thread, to restore it.",
                 switch(
@@ -82,7 +82,7 @@ impl SettingsView {
                 ),
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Delete the remote branch",
                 "Only when you click Clean up, never automatically, and once its pull request is merged and the remote branch is where the thread pushed it. GitHub can also do this for you.",
                 switch(
@@ -93,7 +93,7 @@ impl SettingsView {
                 ),
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Archive the thread after cleaning up",
                 "Off: the thread stays in the sidebar.",
                 switch(
@@ -152,18 +152,31 @@ impl SettingsView {
                 let landed = landed.clone();
                 s.update(cx, |s, cx| s.remove_worktree_leftovers(landed, cx));
             });
-        page = page.child(
-            h_flex()
-                .items_end()
-                .gap_2()
-                .child(div().flex_1().min_w_0().child(heading(
-                    "Left over",
-                    "Worktrees and branches no active thread works in: from deleted threads, archived ones, or before cleaning up existed. Only those whose work is in the main branch can be removed here.",
-                    p,
-                )))
-                .child(div().flex_none().child(refresh))
-                .child(div().flex_none().child(clean_all)),
+        let leftover_head = heading(
+            "Left over",
+            "Worktrees and branches no active thread works in: from deleted threads, archived ones, or before cleaning up existed. Only those whose work is in the main branch can be removed here.",
+            p,
         );
+        if self.narrow {
+            page = page.child(
+                v_flex().gap_2().child(leftover_head).child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(refresh)
+                        .child(clean_all),
+                ),
+            );
+        } else {
+            page = page.child(
+                h_flex()
+                    .items_end()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(leftover_head))
+                    .child(div().flex_none().child(refresh))
+                    .child(div().flex_none().child(clean_all)),
+            );
+        }
         let Some(leftovers) = leftovers else {
             return page
                 .child(
@@ -200,7 +213,7 @@ impl SettingsView {
                         .child(project_name(&l.project_id)),
                 );
             }
-            page = page.child(leftover_row(ix, l, &self.store, p));
+            page = page.child(leftover_row(ix, l, &self.store, self.narrow, p));
         }
         page.into_any_element()
     }
@@ -212,6 +225,7 @@ fn leftover_row(
     ix: usize,
     l: &WorktreeLeftover,
     store: &gpui_kit::Entity<crate::store::AppStore>,
+    narrow: bool,
     p: &Palette,
 ) -> AnyElement {
     let folder = l.path.as_ref().map(|path| {
@@ -259,6 +273,48 @@ fn leftover_row(
                 store.update(cx, |s, cx| s.remove_worktree_leftovers(one, cx));
             })
     });
+    let kind_text = if archived {
+        format!("{what} · archived thread")
+    } else {
+        what.to_owned()
+    };
+    if narrow {
+        return h_flex()
+            .gap_2()
+            .items_center()
+            .py_2()
+            .border_b_1()
+            .border_color(p.border.opacity(0.6))
+            .child(
+                Icon::new(icon)
+                    .xsmall()
+                    .text_color(p.muted_foreground)
+                    .flex_none(),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .font_family(p.mono.clone())
+                            .child(name),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .text_xs()
+                            .child(div().text_color(p.faint_foreground).child(kind_text))
+                            .child(div().text_color(color).child(state)),
+                    ),
+            )
+            .when_some(remove, |d, remove| d.child(remove))
+            .into_any_element();
+    }
     h_flex()
         .gap_2()
         .items_center()
@@ -285,11 +341,7 @@ fn leftover_row(
                 .flex_none()
                 .text_xs()
                 .text_color(p.faint_foreground)
-                .child(if archived {
-                    format!("{what} · archived thread")
-                } else {
-                    what.to_owned()
-                }),
+                .child(kind_text),
         )
         .child(div().flex_none().text_xs().text_color(color).child(state))
         .when_some(remove, |d, remove| d.child(remove))

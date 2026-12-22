@@ -2,7 +2,7 @@
 //! opens that project's page (name, pin, defaults for new threads,
 //! removal).
 
-use super::{Field, SettingsView, row, text_input};
+use super::{Field, SettingsView};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -135,16 +135,16 @@ impl SettingsView {
         v_flex()
             // Which folders projects come from is the desktop app's to set.
             .when(!crate::host::IS_WEB, |d| {
-                d.child(row(
+                d.child(self.setting_row(
                     "New projects go in",
                     "Where a project made from a name is created (a folder named after it). Empty: ~/.agentloft/projects.",
-                    text_input(&self.input(Field::NewProjectsDir)),
+                    self.text_field(Field::NewProjectsDir),
                     p,
                 ))
-                .child(row(
+                .child(self.setting_row(
                     "Add project starts in",
                     "Where Add Project's folder browser opens, and where clones go. Empty: your home folder.",
-                    text_input(&self.input(Field::ProjectsDir)),
+                    self.text_field(Field::ProjectsDir),
                     p,
                 ))
             })
@@ -216,6 +216,7 @@ impl SettingsView {
         if let Some(agent) = project.defaults.agent.clone() {
             self.store.update(cx, |s, cx| s.ensure_models(agent, cx));
         }
+        let narrow = self.narrow;
         let card = |title: &str, body: gpui_kit::Div| {
             v_flex()
                 .gap_2()
@@ -227,7 +228,7 @@ impl SettingsView {
                         .child(title.to_owned()),
                 )
                 .child(
-                    body.px_4()
+                    body.px(if narrow { px(12.) } else { px(16.) })
                         .rounded(px(10.))
                         .border_1()
                         .border_color(p.border),
@@ -319,6 +320,7 @@ impl SettingsView {
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .flex_wrap()
                     .child(
                         div()
                             .text_lg()
@@ -328,6 +330,8 @@ impl SettingsView {
                     .child(
                         h_flex()
                             .id("project-reveal")
+                            .min_w_0()
+                            .max_w_full()
                             .gap_1()
                             .items_center()
                             .px_2()
@@ -337,8 +341,13 @@ impl SettingsView {
                             .text_color(p.muted_foreground)
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                            .child(crate::workspace::tilde_path_str(&project.root_path))
-                            .child(Icon::new(IconName::FolderOpen).xsmall())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(crate::workspace::tilde_path_str(&project.root_path)),
+                            )
+                            .child(Icon::new(IconName::FolderOpen).xsmall().flex_none())
                             .on_click({
                                 let path = std::path::PathBuf::from(&project.root_path);
                                 move |_, _, cx| cx.reveal_path(&path)
@@ -348,25 +357,25 @@ impl SettingsView {
             .child(card(
                 "Project",
                 v_flex()
-                    .child(row(
+                    .child(self.setting_row(
                         "Name",
                         "How it shows in the sidebar and pickers.",
                         match name_input {
                             Some(input) => div()
-                                .w(px(260.))
+                                .map(|d| if narrow { d.w_full() } else { d.w(px(260.)) })
                                 .child(Input::new(&input).small())
                                 .into_any_element(),
                             None => div().into_any_element(),
                         },
                         p,
                     ))
-                    .child(row(
+                    .child(self.setting_row(
                         "Project icon",
                         &icon_hint,
                         self.icon_controls(&project, p, cx),
                         p,
                     ))
-                    .child(row(
+                    .child(self.toggle_row(
                         "Pin",
                         "Pinned projects come first in the sidebar and project pickers.",
                         Switch::new("project-pin")
@@ -383,13 +392,13 @@ impl SettingsView {
             .child(card(
                 "New threads",
                 v_flex()
-                    .child(row(
+                    .child(self.setting_row(
                         "Agent and model",
                         "What new threads in this project start with. Default: your last choice and each agent's defaults.",
                         self.agent_menus(&project, &agents, p, cx),
                         p,
                     ))
-                    .child(row(
+                    .child(self.setting_row(
                         "Workspace",
                         "Where new threads in this project work.",
                         self.workspace_menu(&project, p, cx),
@@ -398,7 +407,7 @@ impl SettingsView {
             ))
             .child(card(
                 "Danger",
-                v_flex().child(row(
+                v_flex().child(self.setting_row(
                     "Remove project",
                     &format!("Deletes {what}. Files on disk are not touched."),
                     remove,
@@ -553,7 +562,7 @@ impl SettingsView {
                     menu
                 })
         };
-        let mut out = h_flex().gap_2().child(agent_btn);
+        let mut out = h_flex().gap_2().flex_wrap().child(agent_btn);
         if d.agent.is_some() {
             let model = d.model.as_ref().and_then(|m| {
                 models

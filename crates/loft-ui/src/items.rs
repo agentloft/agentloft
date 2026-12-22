@@ -599,6 +599,7 @@ pub fn render_row(
         && ix > 0
         && matches!(state.rows.get(ix - 1), Some(Row::Item(i))
             if matches!(model.items[*i].body, ItemBody::AssistantMessage { .. }));
+    let narrow = crate::theme::is_narrow(window);
     div()
         .w_full()
         .flex()
@@ -607,7 +608,7 @@ pub fn render_row(
             div()
                 .w_full()
                 .max_w(p.content_width)
-                .px_6()
+                .px(if narrow { px(12.) } else { px(24.) })
                 // The footer sits right under the reply it belongs to (the
                 // Markdown view already ends with paragraph spacing).
                 // Connected timeline steps keep their padding inside so the

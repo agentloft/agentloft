@@ -113,10 +113,11 @@ impl SettingsView {
         let start = today - chrono::Days::new(29);
         self.usage.from = Some(epoch_day(start));
         self.usage.to = Some(epoch_day(today));
+        let narrow = self.narrow;
         let picker = cx.new(|cx| {
             let mut state = DatePickerState::range(window, cx)
                 .date_format("%b %-d, %Y")
-                .number_of_months(2);
+                .number_of_months(if narrow { 1 } else { 2 });
             state.set_date((start, today), window, cx);
             state
         });
@@ -165,11 +166,12 @@ impl SettingsView {
             }
             Some(r) => {
                 let range = range_words(&r);
+                let narrow = self.narrow;
                 page = page
-                    .child(hero(&r, metric, &range, p))
+                    .child(hero(&r, metric, &range, narrow, p))
                     .child(day_chart(&r, metric, p))
                     .child(heading("Totals", "", p))
-                    .child(totals(&r["range"], p))
+                    .child(totals(&r["range"], narrow, p))
                     .child(heading(
                         match metric {
                             Metric::Tokens => "Tokens by type",
@@ -226,47 +228,60 @@ impl SettingsView {
             DateRangePreset::date_time("All time", DateTime::Range(None, None)),
         ];
         let metric = self.usage.metric;
-        h_flex()
-            .gap_2()
-            .items_center()
-            .pb_2()
-            .child(segmented(
-                "usage-metric",
-                &[
-                    ("Tokens", metric == Metric::Tokens),
-                    ("Cost", metric == Metric::Cost),
-                ],
-                p,
-                cx,
-                |this, ix, cx| {
-                    this.usage.metric = if ix == 0 {
-                        Metric::Tokens
-                    } else {
-                        Metric::Cost
-                    };
-                    cx.notify();
-                },
-            ))
-            .child(div().flex_1())
-            .child(
-                div().w(px(250.)).child(
-                    DatePicker::new(picker)
-                        .small()
-                        .placeholder("All time")
-                        .presets(presets),
-                ),
-            )
-            .child(
-                Button::new("usage-refresh")
-                    .cursor_pointer()
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RotateCcw)
-                    .tooltip("Refresh")
-                    .loading(self.usage.loading)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(true, cx))),
-            )
-            .into_any_element()
+        let metric_ctl = segmented(
+            "usage-metric",
+            &[
+                ("Tokens", metric == Metric::Tokens),
+                ("Cost", metric == Metric::Cost),
+            ],
+            p,
+            cx,
+            |this, ix, cx| {
+                this.usage.metric = if ix == 0 {
+                    Metric::Tokens
+                } else {
+                    Metric::Cost
+                };
+                cx.notify();
+            },
+        );
+        let date_picker = DatePicker::new(picker)
+            .small()
+            .placeholder("All time")
+            .presets(presets);
+        let refresh = Button::new("usage-refresh")
+            .cursor_pointer()
+            .ghost()
+            .xsmall()
+            .icon(IconName::RotateCcw)
+            .tooltip("Refresh")
+            .loading(self.usage.loading)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_usage(true, cx)));
+        if self.narrow {
+            v_flex()
+                .gap_2()
+                .pb_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(metric_ctl)
+                        .child(div().flex_1())
+                        .child(refresh),
+                )
+                .child(div().w_full().child(date_picker))
+                .into_any_element()
+        } else {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .pb_2()
+                .child(metric_ctl)
+                .child(div().flex_1())
+                .child(div().w(px(250.)).child(date_picker))
+                .child(refresh)
+                .into_any_element()
+        }
     }
 
     /// The breakdown table and its tabs.
@@ -288,15 +303,24 @@ impl SettingsView {
                 cx.notify();
             },
         );
+        let header = if self.narrow {
+            v_flex()
+                .gap_2()
+                .pb_1()
+                .child(heading("Breakdown", "", p))
+                .child(tabs)
+                .into_any_element()
+        } else {
+            h_flex()
+                .items_end()
+                .gap_3()
+                .child(div().flex_1().child(heading("Breakdown", "", p)))
+                .child(tabs)
+                .into_any_element()
+        };
         v_flex()
-            .child(
-                h_flex()
-                    .items_end()
-                    .gap_3()
-                    .child(div().flex_1().child(heading("Breakdown", "", p)))
-                    .child(tabs),
-            )
-            .child(table(r, by, metric, p))
+            .child(header)
+            .child(table(r, by, metric, self.narrow, p))
             .into_any_element()
     }
 }
@@ -309,7 +333,12 @@ fn segmented(
     cx: &mut Context<SettingsView>,
     pick: impl Fn(&mut SettingsView, usize, &mut Context<SettingsView>) + Clone + 'static,
 ) -> AnyElement {
-    let mut row = h_flex().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(p.muted);
+    let mut row = h_flex()
+        .flex_wrap()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(p.muted);
     for (ix, (label, active)) in options.iter().copied().enumerate() {
         let pick = pick.clone();
         row = row.child(
@@ -481,7 +510,7 @@ fn agent_color(id: &str, p: &Palette) -> Hsla {
 
 /// The total in big, then each agent: its threads, share and the other
 /// measure.
-fn hero(r: &Value, metric: Metric, range: &str, p: &Palette) -> AnyElement {
+fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> AnyElement {
     let all = &r["range"];
     let total = metric.of(all);
     let priced = cost(all).is_some();
@@ -520,31 +549,71 @@ fn hero(r: &Value, metric: Metric, range: &str, p: &Palette) -> AnyElement {
             Metric::Tokens => "tokens",
             Metric::Cost => "cost",
         };
+        let threads_text = match n(a, "threads") {
+            1 => "1 thread".to_owned(),
+            k => format!("{k} threads"),
+        };
         let sub = match (metric, cost(a)) {
-            (Metric::Cost, None) => "No price known for its model".to_owned(),
-            _ => std::iter::once(format!("{} of {what}", percent(share)))
-                .chain(other)
-                .collect::<Vec<_>>()
-                .join(" · "),
+            (Metric::Cost, None) => {
+                if narrow {
+                    format!("{threads_text} · No price known for its model")
+                } else {
+                    "No price known for its model".to_owned()
+                }
+            }
+            _ => {
+                let mut parts = Vec::new();
+                if narrow {
+                    parts.push(threads_text.clone());
+                }
+                parts.push(format!("{} of {what}", percent(share)));
+                if let Some(other) = other {
+                    parts.push(other);
+                }
+                parts.join(" · ")
+            }
         };
         agents = agents.child(
             v_flex()
+                .w_full()
+                .min_w_0()
                 .gap_0p5()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_2()
                         .items_center()
-                        .child(div().size(px(8.)).rounded_full().bg(agent_color(id, p)))
-                        .child(crate::brand::agent_logo(id, px(14.), p))
-                        .child(div().text_sm().child(agent_name(id)))
-                        .child(div().text_xs().text_color(p.faint_foreground).child(
-                            match n(a, "threads") {
-                                1 => "1 thread".to_owned(),
-                                k => format!("{k} threads"),
-                            },
-                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(agent_color(id, p)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(crate::brand::agent_logo(id, px(14.), p)),
+                        )
+                        .child(div().min_w_0().truncate().text_sm().child(agent_name(id)))
+                        .when(!narrow, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(p.faint_foreground)
+                                    .child(threads_text),
+                            )
+                        })
                         .child(div().flex_1())
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(value)),
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(value),
+                        ),
                 )
                 .child(
                     div()
@@ -556,6 +625,8 @@ fn hero(r: &Value, metric: Metric, range: &str, p: &Palette) -> AnyElement {
         );
     }
     v_flex()
+        .w_full()
+        .min_w_0()
         .child(
             div()
                 .text_3xl()
@@ -564,11 +635,12 @@ fn hero(r: &Value, metric: Metric, range: &str, p: &Palette) -> AnyElement {
         )
         .child(
             h_flex()
+                .flex_wrap()
                 .gap_1()
                 .items_center()
                 .text_xs()
                 .text_color(p.muted_foreground)
-                .child(note)
+                .child(div().min_w_0().child(note))
                 .when(metric == Metric::Cost && priced, |d| {
                     d.child("· API estimate").child(
                         div()
@@ -736,12 +808,11 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
 }
 
 /// Processed, cached, uncached, written to cache, output; and the cost.
-fn totals(range: &Value, p: &Palette) -> AnyElement {
+fn totals(range: &Value, narrow: bool, p: &Palette) -> AnyElement {
     let cell = |label: &str, value: String| {
         v_flex()
-            .w(relative(0.3))
+            .min_w_0()
             .gap_0p5()
-            .whitespace_nowrap()
             .child(
                 div()
                     .text_xs()
@@ -750,8 +821,9 @@ fn totals(range: &Value, p: &Palette) -> AnyElement {
             )
             .child(div().text_lg().child(value))
     };
-    h_flex()
-        .flex_wrap()
+    div()
+        .grid()
+        .grid_cols(if narrow { 2 } else { 3 })
         .gap_x_4()
         .gap_y_3()
         .pt_1()
@@ -826,7 +898,7 @@ fn by_type(range: &Value, metric: Metric, p: &Palette) -> AnyElement {
 }
 
 /// Rows of # · name (its share underneath) · cost · share · tokens.
-fn table(r: &Value, by: By, metric: Metric, p: &Palette) -> AnyElement {
+fn table(r: &Value, by: By, metric: Metric, narrow: bool, p: &Palette) -> AnyElement {
     let mut rows: Vec<Value> = match by {
         By::Model => r["models"].as_array().cloned().unwrap_or_default(),
         By::Agent => r["agents"].as_array().cloned().unwrap_or_default(),
@@ -868,20 +940,23 @@ fn table(r: &Value, by: By, metric: Metric, p: &Palette) -> AnyElement {
             .text_color(color)
             .child(text)
     };
-    let mut list = v_flex().pt_1().child(
-        h_flex()
-            .gap_3()
-            .pb_1p5()
-            .border_b_1()
-            .border_color(p.border)
-            .text_xs()
-            .text_color(p.muted_foreground)
-            .child(div().w(px(20.)).child("#"))
-            .child(div().flex_1().child(by.label()))
-            .child(num(80., "Cost".into(), p.muted_foreground))
-            .child(num(56., "Share".into(), p.muted_foreground))
-            .child(num(64., "Tokens".into(), p.muted_foreground)),
-    );
+    let mut list = v_flex().pt_1();
+    if !narrow {
+        list = list.child(
+            h_flex()
+                .gap_3()
+                .pb_1p5()
+                .border_b_1()
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(div().w(px(20.)).child("#"))
+                .child(div().flex_1().child(by.label()))
+                .child(num(80., "Cost".into(), p.muted_foreground))
+                .child(num(56., "Share".into(), p.muted_foreground))
+                .child(num(64., "Tokens".into(), p.muted_foreground)),
+        );
+    }
     for (ix, row) in rows.iter().enumerate() {
         let key = row["key"].as_str().unwrap_or_default();
         let (agent, name, sub) = match by {
@@ -921,63 +996,134 @@ fn table(r: &Value, by: By, metric: Metric, p: &Palette) -> AnyElement {
         };
         let value = metric.of(row);
         let color = agent.as_deref().map_or(p.accent, |a| agent_color(a, p));
-        list = list.child(
-            h_flex()
-                .gap_3()
-                .items_center()
-                .py_2()
-                .border_b_1()
-                .border_color(p.border.opacity(0.6))
-                .text_sm()
-                .child(
-                    div()
-                        .w(px(20.))
-                        .text_color(p.faint_foreground)
-                        .child((ix + 1).to_string()),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .min_w_0()
-                                .children(
-                                    agent
-                                        .as_deref()
-                                        .map(|a| crate::brand::agent_logo(a, px(13.), p)),
-                                )
-                                .child(div().min_w_0().truncate().child(name))
-                                .children(sub.map(|s| {
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(p.faint_foreground)
-                                        .child(s)
-                                })),
-                        )
-                        // Its share, as a line under the name.
-                        .child(
-                            div().h(px(2.)).w_full().child(
+        let cost_str = cost(row).map(dollars).unwrap_or_else(|| "—".into());
+        let share_str = percent(value / total);
+        let tok_str = tokens(n(row, "tokens"));
+        if narrow {
+            let (primary, secondary) = match metric {
+                Metric::Tokens => (tok_str, format!("{cost_str} · {share_str}")),
+                Metric::Cost => (cost_str, format!("{tok_str} · {share_str}")),
+            };
+            list = list.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.border.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .text_sm()
+                            .child(
                                 div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(relative((value / top) as f32 * 0.6))
-                                    .bg(color),
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(p.faint_foreground)
+                                    .child(format!("{}.", ix + 1)),
+                            )
+                            .children(agent.as_deref().map(|a| {
+                                div()
+                                    .flex_none()
+                                    .child(crate::brand::agent_logo(a, px(13.), p))
+                            }))
+                            .child(div().flex_1().min_w_0().truncate().child(name))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(primary),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .when_some(sub, |d, s| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(p.faint_foreground)
+                                        .child(s),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(div().flex_none().child(secondary)),
+                    )
+                    .child(
+                        div().h(px(2.)).w_full().child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .w(relative((value / top) as f32))
+                                .bg(color),
                         ),
-                )
-                .child(num(
-                    80.,
-                    cost(row).map(dollars).unwrap_or_else(|| "—".into()),
-                    p.foreground,
-                ))
-                .child(num(56., percent(value / total), p.muted_foreground))
-                .child(num(64., tokens(n(row, "tokens")), p.foreground)),
-        );
+                    ),
+            );
+        } else {
+            list = list.child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.border.opacity(0.6))
+                    .text_sm()
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .text_color(p.faint_foreground)
+                            .child((ix + 1).to_string()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .min_w_0()
+                                    .children(
+                                        agent
+                                            .as_deref()
+                                            .map(|a| crate::brand::agent_logo(a, px(13.), p)),
+                                    )
+                                    .child(div().min_w_0().truncate().child(name))
+                                    .children(sub.map(|s| {
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(p.faint_foreground)
+                                            .child(s)
+                                    })),
+                            )
+                            // Its share, as a line under the name.
+                            .child(
+                                div().h(px(2.)).w_full().child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(relative((value / top) as f32 * 0.6))
+                                        .bg(color),
+                                ),
+                            ),
+                    )
+                    .child(num(80., cost_str, p.foreground))
+                    .child(num(56., share_str, p.muted_foreground))
+                    .child(num(64., tok_str, p.foreground)),
+            );
+        }
     }
     list.into_any_element()
 }
@@ -1035,6 +1181,9 @@ fn limits_card(agent: &str, name: &str, state: Limits<'_>, p: &Palette) -> AnyEl
         }
     };
     v_flex()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .mt_2()
         .p_3()
         .gap_1()
@@ -1044,18 +1193,27 @@ fn limits_card(agent: &str, name: &str, state: Limits<'_>, p: &Palette) -> AnyEl
         .bg(p.elevated)
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .gap_2()
                 .items_center()
                 .pb_1()
-                .child(crate::brand::agent_logo(agent, px(14.), p))
                 .child(
                     div()
+                        .flex_none()
+                        .child(crate::brand::agent_logo(agent, px(14.), p)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .child(name.to_owned()),
                 )
                 .children(plan.map(|plan| {
                     div()
+                        .flex_none()
                         .px_1p5()
                         .rounded(px(5.))
                         .bg(p.accent_soft)

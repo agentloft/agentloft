@@ -506,7 +506,7 @@ impl Render for FolderPicker {
             "Add this folder"
         };
         v_flex()
-            .w(px(620.))
+            .w_full()
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 cx.stop_propagation();
                 this.move_by(-1, cx);

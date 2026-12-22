@@ -217,8 +217,9 @@ impl InboxPage {
 }
 
 impl Render for InboxPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        let narrow = crate::theme::is_narrow(window);
         let store = self.store.read(cx);
         let all = collect_entries(store);
         let read_count = all.iter().filter(|e| e.read).count();
@@ -254,7 +255,12 @@ impl Render for InboxPage {
             (Filter::Issues, format!("PRs & Errors ({issues_count})")),
             (Filter::Completed, format!("Completed ({completed_count})")),
         ];
-        let mut tabs = h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.muted);
+        let mut tabs = h_flex()
+            .flex_wrap()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(p.muted);
         for (f, label) in filters {
             let active = self.filter == f;
             tabs = tabs.child(
@@ -280,7 +286,7 @@ impl Render for InboxPage {
         }
 
         let header = v_flex()
-            .px_6()
+            .px(if narrow { px(16.) } else { px(24.) })
             .pt_5()
             .pb_3()
             .gap_3()
@@ -289,6 +295,7 @@ impl Render for InboxPage {
             .child(
                 h_flex()
                     .items_center()
+                    .flex_wrap()
                     .gap_2()
                     .child(Icon::new(IconName::Inbox).small().text_color(p.accent))
                     .child(
@@ -364,7 +371,7 @@ impl Render for InboxPage {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_6()
+            .px(if narrow { px(16.) } else { px(24.) })
             .py_4()
             .gap_2();
 
@@ -415,7 +422,7 @@ impl Render for InboxPage {
                     None
                 };
 
-                let mut actions = h_flex().gap_1p5().items_center().flex_none();
+                let mut actions = h_flex().gap_1p5().items_center().flex_wrap().flex_none();
                 if let Some((req_id, _)) = approval {
                     let tid_a = tid.clone();
                     let rid_a = req_id.clone();
@@ -561,83 +568,111 @@ impl Render for InboxPage {
                     );
                 }
 
-                list = list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("inbox-row-{}", tid.as_str())))
-                        .p_3()
-                        .gap_3()
-                        .items_center()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.elevated)
-                        .when(entry.read, |d| d.opacity(0.6))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store
-                                .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
-                        }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(30.))
-                                .rounded(px(8.))
-                                .bg(badge_col.opacity(0.14))
-                                .text_color(badge_col)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Icon::new(badge_icon).small()),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .truncate()
-                                                .child(entry.thread.title.clone()),
-                                        )
-                                        .when(!entry.project_name.is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_none()
-                                                    .px_1p5()
-                                                    .py(px(1.))
-                                                    .rounded(px(5.))
-                                                    .bg(p.muted)
-                                                    .text_size(px(11.))
-                                                    .text_color(p.muted_foreground)
-                                                    .child(entry.project_name.clone()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(badge_col)
-                                                .child(badge_text),
-                                        ),
-                                )
-                                .child(
+                let icon_box = div()
+                    .flex_none()
+                    .size(px(30.))
+                    .rounded(px(8.))
+                    .bg(badge_col.opacity(0.14))
+                    .text_color(badge_col)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(badge_icon).small());
+                let details = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(entry.thread.title.clone()),
+                            )
+                            .when(!entry.project_name.is_empty(), |d| {
+                                d.child(
                                     div()
-                                        .text_xs()
+                                        .flex_none()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(p.muted)
+                                        .text_size(px(11.))
                                         .text_color(p.muted_foreground)
-                                        .truncate()
-                                        .child(summary),
-                                ),
-                        )
-                        .child(actions),
-                );
+                                        .child(entry.project_name.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(badge_col)
+                                    .child(badge_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child(summary),
+                    );
+                if narrow {
+                    list = list.child(
+                        v_flex()
+                            .id(SharedString::from(format!("inbox-row-{}", tid.as_str())))
+                            .p_3()
+                            .gap_2p5()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.elevated)
+                            .when(entry.read, |d| d.opacity(0.6))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(p.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.store
+                                    .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .child(icon_box)
+                                    .child(details),
+                            )
+                            .child(actions),
+                    );
+                } else {
+                    list = list.child(
+                        h_flex()
+                            .id(SharedString::from(format!("inbox-row-{}", tid.as_str())))
+                            .p_3()
+                            .gap_3()
+                            .items_center()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.elevated)
+                            .when(entry.read, |d| d.opacity(0.6))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(p.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.store
+                                    .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
+                            }))
+                            .child(icon_box)
+                            .child(details)
+                            .child(actions),
+                    );
+                }
             }
         }
 

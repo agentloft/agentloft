@@ -186,7 +186,7 @@ pub fn open_gallery(pics: Vec<Pic>, start: usize, window: &mut Window, cx: &mut 
             let viewport = window.viewport_size();
             dialog
                 .centered()
-                .w(px((f32::from(viewport.width) * 0.92).clamp(420., 1800.)))
+                .w(px((f32::from(viewport.width) * 0.92).clamp(280., 1800.)))
                 .p_0()
                 .overflow_hidden()
                 .close_button(false)

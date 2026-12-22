@@ -175,7 +175,7 @@ fn remaining_from_used(used: f64) -> f32 {
     (100. - used).clamp(0., 100.) as f32
 }
 
-/// A limit: label, reset time, remaining percent and its bar.
+/// A limit: label, remaining percent, optional reset time, and its bar.
 fn limit_row(
     label: String,
     reset: Option<String>,
@@ -184,34 +184,43 @@ fn limit_row(
     p: &Palette,
 ) -> AnyElement {
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_1p5()
         .py_1()
         .child(
-            h_flex()
-                .gap_2()
-                .text_sm()
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_0p5()
                 .child(
-                    div()
-                        .flex_1()
+                    h_flex()
+                        .w_full()
                         .min_w_0()
-                        .truncate()
-                        .text_color(p.muted_foreground)
-                        .child(label),
+                        .gap_2()
+                        .items_baseline()
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.muted_foreground)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{}%", pct.round() as i64)),
+                        ),
                 )
                 .children(reset.map(|r| {
                     div()
                         .text_xs()
                         .text_color(p.faint_foreground)
                         .child(format!("Resets {r}"))
-                }))
-                .child(
-                    div()
-                        .w(px(40.))
-                        .flex()
-                        .justify_end()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(format!("{}%", pct.round() as i64)),
-                ),
+                })),
         )
         .child(meter(
             pct / 100.,
@@ -829,9 +838,11 @@ fn usage_body(
             .pb_1()
             .gap_1()
             .items_center()
+            .flex_wrap()
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(140.))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child("What's using your limits?"),
@@ -950,10 +961,16 @@ fn usage_body(
                                 .text_color(p.muted_foreground)
                                 .child(name),
                         )
-                        .child(div().w(px(140.)).child(meter(pct / 100., p.accent, p)))
                         .child(
                             div()
-                                .w(px(40.))
+                                .w(px(96.))
+                                .flex_none()
+                                .child(meter(pct / 100., p.accent, p)),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .flex_none()
                                 .flex()
                                 .justify_end()
                                 .child(format!("{}%", pct as i64)),

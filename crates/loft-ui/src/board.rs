@@ -83,8 +83,10 @@ impl BoardPage {
 }
 
 impl Render for BoardPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        let narrow = crate::theme::is_narrow(window);
+        let mobile_col_w = (f32::from(window.viewport_size().width) - 48.).clamp(240., 320.);
         let store = self.store.read(cx);
         let projects: Vec<(ProjectId, String)> = store
             .workspace
@@ -182,7 +184,7 @@ impl Render for BoardPage {
         }
 
         let header = v_flex()
-            .px_6()
+            .px(if narrow { px(16.) } else { px(24.) })
             .pt_5()
             .pb_3()
             .gap_3()
@@ -208,7 +210,7 @@ impl Render for BoardPage {
             .flex_1()
             .min_h_0()
             .overflow_x_scroll()
-            .p_4()
+            .p(if narrow { px(12.) } else { px(16.) })
             .gap_3()
             .items_start();
 
@@ -222,8 +224,13 @@ impl Render for BoardPage {
             };
 
             let mut col_el = v_flex()
-                .flex_1()
-                .min_w(px(240.))
+                .map(|d| {
+                    if narrow {
+                        d.flex_none().w(px(mobile_col_w))
+                    } else {
+                        d.flex_1().min_w(px(240.))
+                    }
+                })
                 .h_full()
                 .rounded(px(10.))
                 .bg(p.sidebar)

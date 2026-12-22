@@ -3255,10 +3255,10 @@ impl WorkspaceView {
         self._subs.push(sub);
         let focus = picker.read(cx).focus_handle(cx);
         let content = picker.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, _| {
             let dialog = dialog.centered();
             dialog
-                .w(px(620.))
+                .w(theme::dialog_width(window, 620.))
                 .p_0()
                 .close_button(false)
                 .child(content.clone())
@@ -4373,7 +4373,7 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&mut self, phone: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let (projects, all_threads, conn, unread, collapsed) = {
             let store = self.store.read(cx);
             (
@@ -4813,7 +4813,7 @@ impl WorkspaceView {
                     .child(crate::brand::app_icon(px(18.)))
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
                     .child(div().flex_1().min_w_0().truncate().child(status))
-                    .child(self.usage_button(p, cx))
+                    .child(self.usage_button(phone, p, cx))
                     .child(icon_button(
                         "toggle-theme",
                         if dark { IconName::Sun } else { IconName::Moon },
@@ -4851,7 +4851,7 @@ impl WorkspaceView {
     /// The footer's usage button: plan limits in a card on hover (and the
     /// lowest remaining percent beside the icon once known); a click opens
     /// Settings ▸ Usage.
-    fn usage_button(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn usage_button(&self, phone: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let limits = self.plan_limits.clone();
         // Redrawn when the answers arrive (the percent beside the icon).
         let remaining = limits.read(cx).lowest_remaining();
@@ -4872,12 +4872,16 @@ impl WorkspaceView {
             .child(Icon::new(IconName::Gauge).small())
             .children(remaining.map(|pct| format!("{}%", pct.round() as i64)))
             // Asked as the pointer arrives, so the card opens with answers.
-            .on_hover(move |hovered, _, cx| {
-                if *hovered {
-                    limits.update(cx, |l, cx| l.refresh_if_stale(cx));
-                }
+            // On a phone, tapping opens Settings ▸ Usage directly without
+            // leaving a hover tooltip floating over it.
+            .when(!phone, |d| {
+                d.on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        limits.update(cx, |l, cx| l.refresh_if_stale(cx));
+                    }
+                })
+                .tooltip(move |_, _| card.clone().into())
             })
-            .tooltip(move |_, _| card.clone().into())
             .on_click(cx.listener(|this, _, _, cx| {
                 crate::settings::open(
                     this.store.clone(),
@@ -5204,6 +5208,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_thread = title.is_some();
+        let narrow = theme::is_narrow(window);
         let actions = title
             .as_ref()
             .and_then(|(_, thread)| self.actions_control(thread, p, cx));
@@ -5213,15 +5218,15 @@ impl WorkspaceView {
             .moves_window()
             .h(px(HEADER_HEIGHT))
             .flex_shrink_0()
-            .px_4()
+            .px(if narrow { px(10.) } else { px(16.) })
             // Windows' buttons sit in the corner, flush with the edge.
             .when(crate::title_bar::DRAWS_CONTROLS, |d| d.pr_0())
-            .gap_2()
+            .gap(if narrow { px(4.) } else { px(8.) })
             .items_center()
             .border_b_1()
             .border_color(p.border)
             // Room for the traffic lights, growing as the sidebar slides shut.
-            .when(self.sidebar_amount < 1., |d| {
+            .when(!narrow && self.sidebar_amount < 1., |d| {
                 d.pl(px(
                     16. + (TRAFFIC_LIGHTS_INSET - 16.) * (1. - self.sidebar_amount)
                 ))
@@ -5240,21 +5245,23 @@ impl WorkspaceView {
             .when_some(title, |d, (project, thread)| {
                 let chip = harness_name(&thread.harness).to_owned();
                 let title = thread.title.clone();
-                let branch_chip = match &thread.workspace {
-                    ThreadWorkspace::Worktree { branch, .. } => {
-                        Some(chip_label(IconName::GitBranch, branch.clone(), p))
-                    }
-                    ThreadWorkspace::NewWorktree { .. } => Some(chip_label(
-                        IconName::GitBranch,
-                        "New worktree".to_owned(),
-                        p,
-                    )),
-                    // Cleaned up; the next message makes a new one.
-                    ThreadWorkspace::Released { base, .. } => {
-                        Some(chip_label(IconName::GitMerge, format!("In {base}"), p))
-                    }
-                    ThreadWorkspace::Local => None,
-                };
+                let branch_chip = (!narrow)
+                    .then(|| match &thread.workspace {
+                        ThreadWorkspace::Worktree { branch, .. } => {
+                            Some(chip_label(IconName::GitBranch, branch.clone(), p))
+                        }
+                        ThreadWorkspace::NewWorktree { .. } => Some(chip_label(
+                            IconName::GitBranch,
+                            "New worktree".to_owned(),
+                            p,
+                        )),
+                        // Cleaned up; the next message makes a new one.
+                        ThreadWorkspace::Released { base, .. } => {
+                            Some(chip_label(IconName::GitMerge, format!("In {base}"), p))
+                        }
+                        ThreadWorkspace::Local => None,
+                    })
+                    .flatten();
                 let pr_badge = thread.pull_request.as_ref().map(|pr| {
                     crate::pull_request::badge(pr, thread.id.clone(), self.store.clone(), p)
                 });
@@ -5264,13 +5271,15 @@ impl WorkspaceView {
                         .min_w_0()
                         .gap_1p5()
                         .text_sm()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(p.muted_foreground)
-                                .child(crate::settings::selectable(project)),
-                        )
-                        .child(div().text_color(p.faint_foreground).child("/"))
+                        .when(!narrow, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(p.muted_foreground)
+                                    .child(crate::settings::selectable(project)),
+                            )
+                            .child(div().text_color(p.faint_foreground).child("/"))
+                        })
                         .child(
                             div()
                                 .min_w_0()
@@ -5279,22 +5288,24 @@ impl WorkspaceView {
                                 .child(crate::settings::selectable(title)),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .px_2()
-                        .py(px(3.))
-                        .rounded(px(7.))
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(crate::brand::agent_logo(
-                            thread.harness.as_str(),
-                            px(12.),
-                            p,
-                        ))
-                        .child(chip),
-                )
+                .when(!narrow, |d| {
+                    d.child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded(px(7.))
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(crate::brand::agent_logo(
+                                thread.harness.as_str(),
+                                px(12.),
+                                p,
+                            ))
+                            .child(chip),
+                    )
+                })
                 .children(branch_chip)
                 .children(pr_badge)
             })
@@ -5541,7 +5552,7 @@ impl WorkspaceView {
             .and_then(|m| m.thread.parent.clone());
         let fork_bar = fork_parent.map(|parent| self.fork_bar(parent, p, cx));
         let turn_map = self.turn_map(&thread, p, cx);
-        let find_bar = self.find_bar(&thread.read(cx).id.clone(), p, cx);
+        let find_bar = self.find_bar(&thread.read(cx).id.clone(), p, window, cx);
         let ask_forms = self.ask_forms_for(&thread, window, cx);
         let state = thread.read(cx);
         let Some(model) = state.model.as_ref() else {
@@ -5676,9 +5687,11 @@ impl WorkspaceView {
         let harness = model.thread.harness.clone();
         let scroller_state = state.scroller.clone();
         let following = scroller_state.read(cx).is_following_tail();
+        let narrow = theme::is_narrow(window);
         // Clear of the details card floating over the right margin.
         let inset = self.details_inset;
-        let pad = px(24. + inset);
+        let side_pad = if narrow { 12. } else { 24. };
+        let pad = px(side_pad + inset);
         let pending = self
             .attachments
             .get(&thread_id)
@@ -5706,7 +5719,7 @@ impl WorkspaceView {
                 // a line wraps onto the next.
                 .w_full()
                 .min_w_0()
-                .px_6()
+                .px(px(side_pad))
                 // Centred on the column left clear of the details card,
                 // like the composer below.
                 .pr(pad)
@@ -5957,9 +5970,9 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .px_6()
+                    .px(px(side_pad))
                     .pr(pad)
-                    .pb_5()
+                    .pb(if narrow { px(12.) } else { px(20.) })
                     .pt_1()
                     .flex()
                     .justify_center()
@@ -6197,7 +6210,7 @@ impl WorkspaceView {
                                                     .flex_none()
                                                     .gap_2()
                                                     .items_center()
-                                                    .when(offers_suggestion, |d| {
+                                                    .when(!narrow && offers_suggestion, |d| {
                                                         d.child(
                                                             div()
                                                                 .text_xs()
@@ -6208,16 +6221,19 @@ impl WorkspaceView {
                                                                 )),
                                                         )
                                                     })
-                                                    .when(running && !stop_hint.is_empty(), |d| {
-                                                        d.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.faint_foreground)
-                                                                .child(format!(
-                                                                    "{stop_hint} to stop"
-                                                                )),
-                                                        )
-                                                    })
+                                                    .when(
+                                                        !narrow && running && !stop_hint.is_empty(),
+                                                        |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.faint_foreground)
+                                                                    .child(format!(
+                                                                        "{stop_hint} to stop"
+                                                                    )),
+                                                            )
+                                                        },
+                                                    )
                                                     .children(
                                                         self.dictation_controls(&thread_id, p, cx),
                                                     )
@@ -6695,8 +6711,9 @@ impl WorkspaceView {
                 .offset(px(8.))
                 .p_0()
                 .trigger(trigger)
-                .content(move |_, _, cx| {
+                .content(move |_, window, cx| {
                     let p = Palette::of(cx);
+                    let card_w = theme::popover_width(window, 340.);
                     let stats = thread_stats(&store, &id, cx).unwrap_or_default();
                     let fraction = stats.fraction();
                     let color = context_color(fraction, &p);
@@ -6730,7 +6747,7 @@ impl WorkspaceView {
                     .collect::<Vec<_>>()
                     .join(" · ");
                     v_flex()
-                        .w(px(340.))
+                        .w(card_w)
                         .rounded(px(12.))
                         .overflow_hidden()
                         .child(
@@ -6926,6 +6943,8 @@ impl WorkspaceView {
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .flex_wrap()
+                    .justify_center()
                     .child(
                         Icon::new(if ok {
                             IconName::CircleCheck
@@ -6954,6 +6973,7 @@ impl WorkspaceView {
         }
         v_flex()
             .flex_1()
+            .px_4()
             .items_center()
             .justify_center()
             .gap_3()
@@ -6961,12 +6981,14 @@ impl WorkspaceView {
             .child(
                 div()
                     .text_xl()
+                    .text_center()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Welcome to Agentloft"),
             )
             .child(
                 div()
                     .text_sm()
+                    .text_center()
                     .text_color(p.muted_foreground)
                     .child(if has_projects {
                         "Pick a thread on the left, or start a new one."
@@ -6978,6 +7000,8 @@ impl WorkspaceView {
                 h_flex()
                     .gap_2()
                     .pt_2()
+                    .flex_wrap()
+                    .justify_center()
                     .child(pill_button(
                         "welcome-add",
                         IconName::FolderPlus,
@@ -7180,7 +7204,7 @@ impl Render for WorkspaceView {
                 .h_full()
                 .w(px(self.sidebar_width * side))
                 .overflow_hidden()
-                .child(self.render_sidebar(&p, cx))
+                .child(self.render_sidebar(phone, &p, cx))
         });
         let panel_amount = self.panel_slide.update(show_panel && !maximized, window);
         let panel_sliding = panel_amount > 0. && panel_amount < 1.;
@@ -8952,12 +8976,12 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
     let lines = text.lines().count();
     let size = human_bytes(text.len());
     let body = crate::items::plain_markdown(&text);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let dialog = dialog.centered();
         let p = Palette::of(cx);
         let copy_text = text.clone();
         dialog
-            .w(px(760.))
+            .w(theme::dialog_width(window, 760.))
             .title(format!("Pasted text · {lines} lines · {size}"))
             .child(
                 div()

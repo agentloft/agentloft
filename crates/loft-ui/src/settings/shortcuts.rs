@@ -123,6 +123,7 @@ impl SettingsView {
                     )
                 }),
         );
+        let narrow = self.narrow;
         for group in keymap::GROUPS {
             page = page.child(
                 div()
@@ -134,7 +135,13 @@ impl SettingsView {
                     .child(group.to_uppercase()),
             );
             for (_, label, keys) in keymap::FIXED.iter().filter(|(g, ..)| g == group) {
-                page = page.child(shortcut_row(label, None, fixed_keys(keys, p), p));
+                page = page.child(shortcut_row(
+                    label,
+                    None,
+                    fixed_keys(keys, narrow, p),
+                    narrow,
+                    p,
+                ));
             }
             for s in SHORTCUTS.iter().filter(|s| s.group == *group) {
                 page = page.child(self.editable_row(s, p, cx));
@@ -159,9 +166,10 @@ impl SettingsView {
             .unwrap_or_default();
         let note = (!clashes.is_empty()).then(|| format!("Also used by {}", clashes.join(", ")));
 
+        let narrow = self.narrow;
         let cap = h_flex()
             .id(SharedString::from(format!("keys-{id}")))
-            .min_w(px(96.))
+            .min_w(px(if narrow { 72. } else { 96. }))
             .h(px(28.))
             .px_2()
             .justify_center()
@@ -231,43 +239,55 @@ impl SettingsView {
         let controls = h_flex()
             .gap_1()
             .items_center()
-            // Fixed slots, so the keys line up down the page.
-            .child(div().w(px(26.)).when(keys.is_some() && !recording, |d| {
-                d.child(
-                    icon_button("clear", IconName::X, "Turn off", true).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.set_keys(id, SettingValue::Str(String::new()), cx)
-                        },
-                    )),
-                )
-            }))
-            .child(div().w(px(26.)).when(custom && !recording, |d| {
+            // Fixed slots on desktop so keys align; on mobile omit empty slots.
+            .when(!narrow, |d| {
+                d.child(div().w(px(26.)).when(keys.is_some() && !recording, |d| {
+                    d.child(
+                        icon_button("clear", IconName::X, "Turn off", true).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.set_keys(id, SettingValue::Str(String::new()), cx)
+                            },
+                        )),
+                    )
+                }))
+                .child(div().w(px(26.)).when(custom && !recording, |d| {
+                    d.child(
+                        icon_button("reset", IconName::RotateCcw, "Back to the default", false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_keys(id, SettingValue::Unset, cx)
+                            })),
+                    )
+                }))
+            })
+            .when(narrow && custom && !recording, |d| {
                 d.child(
                     icon_button("reset", IconName::RotateCcw, "Back to the default", false)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_keys(id, SettingValue::Unset, cx)
                         })),
                 )
-            }))
+            })
             .child(cap);
-        shortcut_row(s.label, note, controls.into_any_element(), p)
+        shortcut_row(s.label, note, controls.into_any_element(), narrow, p)
     }
 }
 
-fn fixed_keys(keys: &str, p: &Palette) -> AnyElement {
+fn fixed_keys(keys: &str, narrow: bool, p: &Palette) -> AnyElement {
     h_flex()
         .gap_1()
         .items_center()
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.faint_foreground)
-                .mr_1()
-                .child("Built in"),
-        )
+        .when(!narrow, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(p.faint_foreground)
+                    .mr_1()
+                    .child("Built in"),
+            )
+        })
         .child(
             h_flex()
-                .min_w(px(96.))
+                .min_w(px(if narrow { 72. } else { 96. }))
                 .h(px(28.))
                 .px_2()
                 .justify_center()
@@ -282,10 +302,16 @@ fn fixed_keys(keys: &str, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-fn shortcut_row(label: &str, note: Option<String>, control: AnyElement, p: &Palette) -> AnyElement {
+fn shortcut_row(
+    label: &str,
+    note: Option<String>,
+    control: AnyElement,
+    narrow: bool,
+    p: &Palette,
+) -> AnyElement {
     h_flex()
         .group("shortcut-row")
-        .gap_6()
+        .gap(if narrow { px(12.) } else { px(24.) })
         .items_center()
         .py(px(7.))
         .border_b_1()

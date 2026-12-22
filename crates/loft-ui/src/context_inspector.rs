@@ -37,12 +37,13 @@ pub fn open(
 ) {
     let view =
         cx.new(|cx| ContextInspectorView::new(store, project_id, project_name, thread_id, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        let narrow = crate::theme::is_narrow(window);
         dialog
-            .w(px(660.))
+            .w(crate::theme::dialog_width(window, 660.))
             .p_0()
             .overflow_hidden()
-            .margin_top(px(72.))
+            .margin_top(px(if narrow { 24. } else { 72. }))
             .close_button(false)
             .child(view.clone())
     });

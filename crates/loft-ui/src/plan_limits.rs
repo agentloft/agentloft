@@ -125,8 +125,9 @@ fn note(text: impl Into<gpui_kit::SharedString>, p: &Palette) -> AnyElement {
 }
 
 impl Render for PlanLimits {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        let card_width = crate::theme::popover_width(window, 320.);
         let mut card = v_flex().gap_3();
         if self.limits.is_empty() {
             card = card.child(note(
@@ -172,10 +173,23 @@ impl Render for PlanLimits {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(crate::brand::agent_logo(agent, px(14.), &p))
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                            .min_w_0()
+                            .child(div().flex_none().child(crate::brand::agent_logo(
+                                agent,
+                                px(14.),
+                                &p,
+                            )))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name),
+                            )
                             .children(plan.map(|plan| {
                                 div()
+                                    .flex_none()
                                     .px_1p5()
                                     .rounded(px(5.))
                                     .bg(p.accent_soft)
@@ -191,7 +205,7 @@ impl Render for PlanLimits {
         div().child(
             v_flex()
                 .m_3()
-                .w(px(320.))
+                .w(card_width)
                 .p_3()
                 .gap_3()
                 .font_family(cx.theme().font_family.clone())

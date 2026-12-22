@@ -409,8 +409,9 @@ impl AutomationsPage {
 }
 
 impl Render for AutomationsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        let narrow = crate::theme::is_narrow(window);
         let (automations, threads) = {
             let store = self.store.read(cx);
             (
@@ -435,13 +436,14 @@ impl Render for AutomationsPage {
             .w_full()
             .max_w(px(760.))
             .mx_auto()
-            .px_6()
-            .pt_8()
+            .px(if narrow { px(16.) } else { px(24.) })
+            .pt(if narrow { px(20.) } else { px(32.) })
             .pb_16()
             .gap_4()
             .child(
                 h_flex()
                     .items_start()
+                    .flex_wrap()
                     .gap_4()
                     .child(
                         v_flex()
@@ -475,13 +477,14 @@ impl Render for AutomationsPage {
                     }),
             );
         if editing == Some(None) {
-            column = column.child(self.render_editor(&p, cx));
+            column = column.child(self.render_editor(narrow, &p, cx));
         }
         if automations.is_empty() && editing.is_none() {
             column = column.child(
                 v_flex()
                     .items_center()
                     .gap_2()
+                    .px_4()
                     .py_12()
                     .rounded(px(12.))
                     .border_1()
@@ -491,10 +494,11 @@ impl Render for AutomationsPage {
                             .size(px(28.))
                             .text_color(p.faint_foreground),
                     )
-                    .child(div().text_sm().child("No automations yet"))
+                    .child(div().text_sm().text_center().child("No automations yet"))
                     .child(
                         div()
                             .text_xs()
+                            .text_center()
                             .text_color(p.muted_foreground)
                             .child("A daily dependency check, a nightly test run, a weekly summary of what changed…"),
                     ),
@@ -502,7 +506,7 @@ impl Render for AutomationsPage {
         }
         for a in &automations {
             if editing.as_ref() == Some(&Some(a.id.clone())) {
-                column = column.child(self.render_editor(&p, cx));
+                column = column.child(self.render_editor(narrow, &p, cx));
                 continue;
             }
             let mut runs: Vec<&Thread> = threads
@@ -512,7 +516,7 @@ impl Render for AutomationsPage {
             runs.sort_by_key(|t| std::cmp::Reverse(t.created_at_ms));
             let total = runs.len();
             runs.truncate(RECENT_RUNS);
-            column = column.child(self.render_card(a, &runs, total, &p, cx));
+            column = column.child(self.render_card(a, &runs, total, narrow, &p, cx));
         }
         div()
             .id("automations-page")
@@ -528,6 +532,7 @@ impl AutomationsPage {
         a: &Automation,
         runs: &[&Thread],
         total: usize,
+        narrow: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -689,70 +694,84 @@ impl AutomationsPage {
                 .into_any_element()
         };
 
+        let head_icon = div()
+            .mt(px(2.))
+            .size(px(30.))
+            .flex_none()
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if on { p.accent.opacity(0.14) } else { p.hover })
+            .text_color(if on { p.accent } else { p.muted_foreground })
+            .child(Icon::new(IconName::Clock).small());
+        let head_info = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .when(!on, |d| d.text_color(p.muted_foreground))
+                    .child(a.spec.name.clone()),
+            )
+            .child(meta)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if on { p.foreground } else { p.faint_foreground })
+                    .child(when),
+            )
+            .when_some(a.last_error.clone(), |d, err| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .text_xs()
+                        .text_color(p.danger)
+                        .child(Icon::new(IconName::CircleAlert).xsmall())
+                        .child(div().min_w_0().truncate().child(err)),
+                )
+            });
+        let head: AnyElement = if narrow {
+            v_flex()
+                .gap_2p5()
+                .px_3p5()
+                .py_3()
+                .child(
+                    h_flex()
+                        .gap_2p5()
+                        .items_start()
+                        .child(head_icon)
+                        .child(head_info),
+                )
+                .child(h_flex().flex_wrap().child(actions))
+                .into_any_element()
+        } else {
+            h_flex()
+                .gap_3()
+                .items_start()
+                .px_4()
+                .py_3()
+                .child(head_icon)
+                .child(head_info)
+                .child(actions)
+                .into_any_element()
+        };
         let mut card = v_flex()
             .rounded(px(12.))
             .border_1()
             .border_color(p.border)
             .bg(p.elevated)
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .px_4()
-                    .py_3()
-                    .child(
-                        div()
-                            .mt(px(2.))
-                            .size(px(30.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(if on { p.accent.opacity(0.14) } else { p.hover })
-                            .text_color(if on { p.accent } else { p.muted_foreground })
-                            .child(Icon::new(IconName::Clock).small()),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .when(!on, |d| d.text_color(p.muted_foreground))
-                                    .child(a.spec.name.clone()),
-                            )
-                            .child(meta)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if on { p.foreground } else { p.faint_foreground })
-                                    .child(when),
-                            )
-                            .when_some(a.last_error.clone(), |d, err| {
-                                d.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(p.danger)
-                                        .child(Icon::new(IconName::CircleAlert).xsmall())
-                                        .child(div().min_w_0().truncate().child(err)),
-                                )
-                            }),
-                    )
-                    .child(actions),
-            )
+            .child(head)
             .child(
                 div()
-                    .px_4()
+                    .px(if narrow { px(14.) } else { px(16.) })
                     .pb_3()
-                    .pl(px(58.))
+                    .when(!narrow, |d| d.pl(px(58.)))
                     .text_xs()
                     .text_color(p.muted_foreground)
                     .line_clamp(2)
@@ -829,7 +848,7 @@ impl AutomationsPage {
             .into_any_element()
     }
 
-    fn render_editor(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor(&self, narrow: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(e) = &self.editor else {
             return div().into_any_element();
         };
@@ -863,11 +882,11 @@ impl AutomationsPage {
         let project_btn = Select::new(&e.project)
             .small()
             .cursor_pointer()
-            .w(px(220.))
+            .map(|d| if narrow { d.w_full() } else { d.w(px(220.)) })
             .icon(IconName::Folder)
             .placeholder("Pick a project")
             .search_placeholder("Search projects")
-            .menu_width(px(320.))
+            .menu_width(px(if narrow { 280. } else { 320. }))
             .menu_max_h(px(320.));
 
         // Schedule.
@@ -952,6 +971,7 @@ impl AutomationsPage {
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .flex_wrap()
                     .child(div().text_sm().text_color(p.muted_foreground).child("Every"))
                     .child(div().w(px(72.)).child(Input::new(&e.every).small()))
                     .child(
@@ -986,7 +1006,11 @@ impl AutomationsPage {
             }
             Kind::Cron => v_flex()
                 .gap_1()
-                .child(div().w(px(220.)).child(Input::new(&e.cron).small()))
+                .child(
+                    div()
+                        .map(|d| if narrow { d.w_full() } else { d.w(px(220.)) })
+                        .child(Input::new(&e.cron).small()),
+                )
                 .child(
                     div()
                         .text_xs()

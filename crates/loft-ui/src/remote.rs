@@ -210,7 +210,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let state = cx.new(|cx| CommandState::new(window, cx));
     let configured = Rc::new(ssh_config_hosts());
     let focus = state.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let query = state.read(cx).query(cx).to_string();
         let rows = Rc::new(rows(&query, &recent(cx), &configured));
         let p = Palette::of(cx);
@@ -252,11 +252,12 @@ pub fn open(window: &mut Window, cx: &mut App) {
             );
         let forget_rows = rows.clone();
         let forget_state = state.clone();
+        let narrow = crate::theme::is_narrow(window);
         dialog
-            .w(px(560.))
+            .w(crate::theme::dialog_width(window, 560.))
             .p_0()
             .overflow_hidden()
-            .margin_top(px(96.))
+            .margin_top(px(if narrow { 24. } else { 96. }))
             .close_button(false)
             .child(
                 div()

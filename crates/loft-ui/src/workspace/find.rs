@@ -360,6 +360,7 @@ impl WorkspaceView {
         &self,
         thread: &ThreadId,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let find = self.finding.as_ref().filter(|f| &f.thread == thread)?;
@@ -379,13 +380,15 @@ impl WorkspaceView {
                 .cursor_pointer()
                 .tooltip(tip)
         };
+        let narrow = crate::theme::is_narrow(window);
+        let find_w = crate::theme::popover_width(window, 340.);
         Some(
             h_flex()
                 .id("find-in-thread")
                 .absolute()
                 .top_2()
-                .right(px(20.))
-                .w(px(340.))
+                .right(if narrow { px(8.) } else { px(20.) })
+                .w(find_w)
                 .h(px(36.))
                 .pl_3()
                 .pr_1()

@@ -232,7 +232,7 @@ impl BranchPicker {
 }
 
 impl Render for BranchPicker {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::input::{Enter, Escape, MoveDown, MoveUp};
         let p = Palette::of(cx);
         let (rows, base, list) = self.rows(cx);
@@ -301,7 +301,7 @@ impl Render for BranchPicker {
             );
         }
         v_flex()
-            .w(px(360.))
+            .w(crate::theme::popover_width(window, 360.))
             .rounded(px(12.))
             .overflow_hidden()
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {

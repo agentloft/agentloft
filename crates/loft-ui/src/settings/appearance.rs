@@ -2,7 +2,7 @@
 //! your own), a theme editor, "design one with Claude", and the finer
 //! controls (accent, contrast, sizes, fonts).
 
-use super::{ACCENTS, Field, SettingsView, row, segmented, text_input};
+use super::{ACCENTS, Field, SettingsView, segmented};
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::theme::{self, Palette};
@@ -337,7 +337,7 @@ impl SettingsView {
         let contrast = themes::contrast_factor(&ui.contrast);
 
         // Mode: three little windows painted in the current theme.
-        let mut modes = h_flex().gap_3();
+        let mut modes = div().grid().grid_cols(3).gap_3();
         if let Some(theme) = &current {
             let (light, dark) = (theme.swatch(false, contrast), theme.swatch(true, contrast));
             for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
@@ -351,6 +351,7 @@ impl SettingsView {
                     v_flex()
                         .id(SharedString::from(format!("mode-{value}")))
                         .flex_1()
+                        .min_w_0()
                         .gap_1p5()
                         .p_1p5()
                         .rounded(px(12.))
@@ -378,87 +379,102 @@ impl SettingsView {
         }
 
         // Theme gallery.
-        let mut grid = div().grid().grid_cols(3).gap_3();
+        let mut grid = div()
+            .grid()
+            .grid_cols(if self.narrow { 2 } else { 3 })
+            .gap_3();
         for theme in &self.studio.themes {
             grid = grid.child(self.theme_card(theme, &ui.palette, contrast, p, cx));
         }
-        let header = h_flex()
-            .justify_between()
-            .items_center()
-            .pt_6()
-            .pb_3()
+        let theme_actions = h_flex()
+            .gap_2()
+            .flex_wrap()
             .child(
-                v_flex()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Themes"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted_foreground)
-                            .child("Each has a light and a dark side; the mode above picks one."),
-                    ),
+                pill_button("design-theme", IconName::Sparkles, "Design with AI", p).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        if this.studio.describe.is_none() {
+                            let input = cx.new(|cx| {
+                                InputState::new(window, cx).placeholder(
+                                    "e.g. “amber terminal on warm charcoal”, “Nordic winter”",
+                                )
+                            });
+                            this._subs.push(cx.subscribe_in(
+                                &input,
+                                window,
+                                |this, _, event, window, cx| {
+                                    if let InputEvent::PressEnter { .. } = event {
+                                        this.generate_theme(window, cx);
+                                    }
+                                },
+                            ));
+                            input.update(cx, |s, cx| s.focus(window, cx));
+                            this.studio.describe = Some(input);
+                            if this.studio.choice.is_none() {
+                                let store = this.store.clone();
+                                let choice =
+                                    cx.new(|cx| crate::agent_choice::AgentChoice::new(store, cx));
+                                this._subs.push(cx.subscribe(&choice, |this, _, _, cx| {
+                                    this.studio.choice_open = false;
+                                    cx.notify();
+                                }));
+                                this.studio.choice = Some(choice);
+                            }
+                        } else {
+                            this.studio.describe = None;
+                        }
+                        cx.notify();
+                    }),
+                ),
             )
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        pill_button("design-theme", IconName::Sparkles, "Design with AI", p)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.studio.describe.is_none() {
-                                    let input = cx.new(|cx| {
-                                        InputState::new(window, cx).placeholder(
-                                        "e.g. “amber terminal on warm charcoal”, “Nordic winter”",
-                                    )
-                                    });
-                                    this._subs.push(cx.subscribe_in(
-                                        &input,
-                                        window,
-                                        |this, _, event, window, cx| {
-                                            if let InputEvent::PressEnter { .. } = event {
-                                                this.generate_theme(window, cx);
-                                            }
-                                        },
-                                    ));
-                                    input.update(cx, |s, cx| s.focus(window, cx));
-                                    this.studio.describe = Some(input);
-                                    if this.studio.choice.is_none() {
-                                        let store = this.store.clone();
-                                        let choice = cx.new(|cx| {
-                                            crate::agent_choice::AgentChoice::new(store, cx)
-                                        });
-                                        this._subs.push(cx.subscribe(&choice, |this, _, _, cx| {
-                                            this.studio.choice_open = false;
-                                            cx.notify();
-                                        }));
-                                        this.studio.choice = Some(choice);
-                                    }
-                                } else {
-                                    this.studio.describe = None;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        pill_button("new-theme", IconName::Plus, "New theme", p).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                let base = this
-                                    .studio
-                                    .themes
-                                    .iter()
-                                    .find(|t| t.id == this.config.ui.palette)
-                                    .or(this.studio.themes.first())
-                                    .cloned();
-                                if let Some(base) = base {
-                                    this.fork_theme(&base, window, cx);
-                                }
-                            }),
-                        ),
-                    ),
+                pill_button("new-theme", IconName::Plus, "New theme", p).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        let base = this
+                            .studio
+                            .themes
+                            .iter()
+                            .find(|t| t.id == this.config.ui.palette)
+                            .or(this.studio.themes.first())
+                            .cloned();
+                        if let Some(base) = base {
+                            this.fork_theme(&base, window, cx);
+                        }
+                    },
+                )),
             );
+        let theme_heading = v_flex()
+            .min_w_0()
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Themes"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child("Each has a light and a dark side; the mode above picks one."),
+            );
+        let header: AnyElement = if self.narrow {
+            v_flex()
+                .gap_2p5()
+                .pt_6()
+                .pb_3()
+                .child(theme_heading)
+                .child(theme_actions)
+                .into_any_element()
+        } else {
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .pt_6()
+                .pb_3()
+                .child(theme_heading.flex_1())
+                .child(theme_actions.flex_none())
+                .into_any_element()
+        };
 
         let chooser = self.studio.choice.clone().map(|choice| {
             use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -484,34 +500,62 @@ impl SettingsView {
         });
         let describe = self.studio.describe.clone().map(|input| {
             let generating = self.studio.generating;
-            h_flex()
-                .gap_2()
-                .items_center()
-                .mb_3()
-                .p_3()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(p.accent.opacity(0.5))
-                .bg(p.accent_soft)
-                .child(Icon::new(IconName::Sparkles).small().text_color(p.accent))
-                .child(div().flex_1().child(Input::new(&input).small()))
-                .children(chooser)
-                .child(if generating {
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(Spinner::new().xsmall())
-                        .child("Mixing colours…")
-                        .into_any_element()
-                } else {
-                    pill_button("generate-theme", IconName::ArrowRight, "Design", p)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.generate_theme(window, cx)),
-                        )
-                        .into_any_element()
-                })
+            let action = if generating {
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child("Mixing colours…")
+                    .into_any_element()
+            } else {
+                pill_button("generate-theme", IconName::ArrowRight, "Design", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.generate_theme(window, cx)))
+                    .into_any_element()
+            };
+            if self.narrow {
+                v_flex()
+                    .gap_2()
+                    .mb_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.5))
+                    .bg(p.accent_soft)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(IconName::Sparkles).small().text_color(p.accent))
+                            .child(div().flex_1().min_w_0().child(Input::new(&input).small())),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .justify_end()
+                            .children(chooser)
+                            .child(action),
+                    )
+                    .into_any_element()
+            } else {
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .mb_3()
+                    .p_3()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.5))
+                    .bg(p.accent_soft)
+                    .child(Icon::new(IconName::Sparkles).small().text_color(p.accent))
+                    .child(div().flex_1().min_w_0().child(Input::new(&input).small()))
+                    .children(chooser)
+                    .child(action)
+                    .into_any_element()
+            }
         });
         let note = self.studio.note.clone().map(|(error, text)| {
             div()
@@ -619,26 +663,26 @@ impl SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Interface"),
             )
-            .child(row(
+            .child(self.setting_row(
                 "Accent",
                 "Buttons, highlights and links. Keep the theme's own or pick one.",
                 swatches.into_any_element(),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Contrast",
                 "How strongly borders and secondary text stand out.",
                 contrast_ctl,
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Sidebar",
                 "Threads: one list, most recent first, each with its project. Projects: threads grouped under their project.",
                 sidebar,
                 p,
             ))
-            .child(row("Density", "Spacing in the conversation.", density, p))
-            .child(row(
+            .child(self.setting_row("Density", "Spacing in the conversation.", density, p))
+            .child(self.setting_row(
                 "Conversation width",
                 "Maximum width of the conversation column.",
                 self.stepper(
@@ -661,13 +705,13 @@ impl SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Typography"),
             )
-            .child(row(
+            .child(self.setting_row(
                 "Text size",
                 "Base size of the interface and conversation.",
                 self.stepper("font_size", ui.font_size, 11., 20., 1., "px", p, cx),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Code text size",
                 "Code blocks, tool output, diffs and the terminal.",
                 self.stepper(
@@ -682,16 +726,16 @@ impl SettingsView {
                 ),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Interface font",
                 "Any installed font family.",
-                text_input(&self.input(Field::UiFont)),
+                self.text_field(Field::UiFont),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Monospace font",
                 "For code, diffs and the terminal.",
-                text_input(&self.input(Field::MonoFont)),
+                self.text_field(Field::MonoFont),
                 p,
             ))
             .into_any_element()
@@ -819,7 +863,11 @@ impl SettingsView {
                 this.rebuild_fields(window, cx);
             }),
         );
-        let mut fields = div().grid().grid_cols(2).gap_x_4().gap_y_2();
+        let mut fields = div()
+            .grid()
+            .grid_cols(if self.narrow { 1 } else { 2 })
+            .gap_x_4()
+            .gap_y_2();
         for ((key, label), (_, input)) in TOKENS.iter().zip(&ed.fields) {
             let color = themes::parse_color(&input.read(cx).value())
                 .map(|c| rgb(c).into())
@@ -842,31 +890,52 @@ impl SettingsView {
                     .child(div().w(px(110.)).child(Input::new(input).small())),
             );
         }
+        let done_btn = pill_button("done-editing", IconName::Check, "Done", p).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.studio.editing = None;
+                cx.notify();
+            }),
+        );
+        let editor_header: AnyElement = if self.narrow {
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(IconName::SquarePen).small().text_color(p.accent))
+                        .child(div().flex_1().min_w_0().child(Input::new(&ed.name).small())),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .justify_between()
+                        .child(variant)
+                        .child(done_btn),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(Icon::new(IconName::SquarePen).small().text_color(p.accent))
+                .child(div().w(px(220.)).child(Input::new(&ed.name).small()))
+                .child(div().flex_1())
+                .child(variant)
+                .child(done_btn)
+                .into_any_element()
+        };
         v_flex()
             .mb_3()
-            .p_4()
+            .p(if self.narrow { px(12.) } else { px(16.) })
             .gap_3()
             .rounded(px(12.))
             .border_1()
             .border_color(p.border)
             .bg(p.muted)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(Icon::new(IconName::SquarePen).small().text_color(p.accent))
-                    .child(div().w(px(220.)).child(Input::new(&ed.name).small()))
-                    .child(div().flex_1())
-                    .child(variant)
-                    .child(
-                        pill_button("done-editing", IconName::Check, "Done", p).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.studio.editing = None;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
+            .child(editor_header)
             .child(fields)
             .child(div().text_xs().text_color(p.muted_foreground).child(
                 "Type a colour and press ⏎ to see it. Colours you don't set are mixed \
@@ -882,8 +951,22 @@ fn theme_tile(light: &Swatch, dark: &Swatch) -> AnyElement {
         .h(px(70.))
         .rounded(px(8.))
         .overflow_hidden()
-        .child(div().flex_1().h_full().child(mini_body(light)))
-        .child(div().flex_1().h_full().child(mini_body(dark)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .h_full()
+                .child(mini_body(light)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .h_full()
+                .child(mini_body(dark)),
+        )
         .into_any_element()
 }
 
@@ -967,8 +1050,22 @@ fn mini_window(s: &Swatch, split: Option<&Swatch>) -> AnyElement {
     let body = match split {
         Some(dark) => h_flex()
             .size_full()
-            .child(div().flex_1().h_full().child(mini_body(s)))
-            .child(div().flex_1().h_full().child(mini_body(dark)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h_full()
+                    .child(mini_body(s)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h_full()
+                    .child(mini_body(dark)),
+            )
             .into_any_element(),
         None => mini_body(s),
     };

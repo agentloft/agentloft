@@ -276,7 +276,9 @@ impl SettingsView {
         let models_loading = store.is_models_loading(&HarnessId(id.into()));
         let models_note = store.models_note(&HarnessId(id.into()));
 
-        // The list.
+        // The list (sidebar on desktop, wrapped chip selector on mobile).
+        let narrow = self.narrow;
+        let mut mobile_chips = h_flex().gap_1p5().flex_wrap();
         let mut list = v_flex().w(px(176.)).flex_none().gap_1();
         for (aid, name) in AGENTS {
             let h = agent_config(&self.config, aid);
@@ -295,6 +297,51 @@ impl SettingsView {
             };
             let active = aid == id;
             let update = updates.get(aid).filter(|_| h.enabled);
+            let dot_color = if !h.enabled {
+                p.border
+            } else if update.is_some() {
+                p.accent
+            } else if ok {
+                p.success
+            } else {
+                p.warning
+            };
+            if narrow {
+                mobile_chips = mobile_chips.child(
+                    h_flex()
+                        .id(SharedString::from(format!("agent-{aid}")))
+                        .gap_1p5()
+                        .items_center()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.border })
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(p.selected))
+                        .when(!active, |d| d.bg(p.elevated).hover(|d| d.bg(p.hover)))
+                        .child(crate::brand::agent_logo(aid, px(15.), p))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .when(!h.enabled, |d| d.text_color(p.muted_foreground))
+                                .child(name),
+                        )
+                        .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.agents.selected = aid;
+                            this.store
+                                .update(cx, |s, cx| s.ensure_models(HarnessId(aid.into()), cx));
+                            cx.notify();
+                        })),
+                );
+                continue;
+            }
             list = list.child(
                 h_flex()
                     .id(SharedString::from(format!("agent-{aid}")))
@@ -324,15 +371,7 @@ impl SettingsView {
                                     .items_center()
                                     .text_xs()
                                     .text_color(p.muted_foreground)
-                                    .child(div().size(px(6.)).rounded_full().bg(if !h.enabled {
-                                        p.border
-                                    } else if update.is_some() {
-                                        p.accent
-                                    } else if ok {
-                                        p.success
-                                    } else {
-                                        p.warning
-                                    }))
+                                    .child(div().size(px(6.)).rounded_full().bg(dot_color))
                                     .child(match update {
                                         _ if !h.enabled => "Off".to_owned(),
                                         Some(u) => format!("{line} → v{}", u.version),
@@ -447,6 +486,7 @@ impl SettingsView {
         let header = h_flex()
             .gap_3()
             .items_center()
+            .flex_wrap()
             .pb_3()
             .border_b_1()
             .border_color(p.border)
@@ -572,7 +612,12 @@ impl SettingsView {
                     .iter()
                     .map(|e| (e.clone(), crate::model_picker::effort_label(e).to_owned())),
             );
-            let mut seg = h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.muted);
+            let mut seg = h_flex()
+                .flex_wrap()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(8.))
+                .bg(p.muted);
             for (value, label) in options {
                 let active = h.default_effort == value;
                 seg = seg.child(
@@ -656,12 +701,17 @@ impl SettingsView {
                     })),
             );
         }
-        let permissions = h_flex().gap_2().items_center().child(strip).child(
-            div()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(crate::workspace::mode_label(current_mode)),
-        );
+        let permissions = h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(strip)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_foreground)
+                    .child(crate::workspace::mode_label(current_mode)),
+            );
 
         // Environment rows.
         let mut env = v_flex().gap_1p5();
@@ -725,60 +775,108 @@ impl SettingsView {
         for m in &models {
             let shown = !hidden.contains(&m.id);
             let mid = m.id.clone();
-            model_rows = model_rows.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .h(px(34.))
-                    .px_2()
-                    .rounded(px(7.))
-                    .hover(|d| d.bg(p.hover))
-                    .child(crate::brand::agent_logo(id, px(14.), p))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(!shown, |d| d.text_color(p.muted_foreground))
-                            .child(m.display_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(p.mono.clone())
-                            .text_color(p.faint_foreground)
-                            .child(m.id.clone()),
-                    )
-                    .child(div().flex_1())
-                    .when(!m.efforts.is_empty(), |d| {
-                        d.child(
+            let toggle = Switch::new(SharedString::from(format!("show-{}", m.id)))
+                .small()
+                .checked(shown)
+                .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                    let mut hidden = agent_config(&this.config, this.agents.selected).hidden_models;
+                    hidden.retain(|x| x != &mid);
+                    if !on {
+                        hidden.push(mid.clone());
+                    }
+                    let key = this.agent_key("hidden_models");
+                    let v = if hidden.is_empty() {
+                        SettingValue::Unset
+                    } else {
+                        SettingValue::List(hidden)
+                    };
+                    this.write(&key, v, false, cx);
+                }));
+            if narrow {
+                let mut sub = m.id.clone();
+                if !m.efforts.is_empty() {
+                    sub.push_str(&format!(" · {} efforts", m.efforts.len()));
+                }
+                model_rows = model_rows.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .py_2()
+                        .px_1()
+                        .rounded(px(7.))
+                        .hover(|d| d.bg(p.hover))
+                        .child(
                             div()
-                                .text_xs()
-                                .text_color(p.faint_foreground)
-                                .child(format!("{} efforts", m.efforts.len())),
+                                .flex_none()
+                                .child(crate::brand::agent_logo(id, px(14.), p)),
                         )
-                    })
-                    .child(
-                        Switch::new(SharedString::from(format!("show-{}", m.id)))
-                            .small()
-                            .checked(shown)
-                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                                let mut hidden =
-                                    agent_config(&this.config, this.agents.selected).hidden_models;
-                                hidden.retain(|x| x != &mid);
-                                if !on {
-                                    hidden.push(mid.clone());
-                                }
-                                let key = this.agent_key("hidden_models");
-                                let v = if hidden.is_empty() {
-                                    SettingValue::Unset
-                                } else {
-                                    SettingValue::List(hidden)
-                                };
-                                this.write(&key, v, false, cx);
-                            })),
-                    ),
-            );
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .when(!shown, |d| d.text_color(p.muted_foreground))
+                                        .child(m.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_family(p.mono.clone())
+                                        .text_color(p.faint_foreground)
+                                        .child(sub),
+                                ),
+                        )
+                        .child(div().flex_none().child(toggle)),
+                );
+            } else {
+                model_rows = model_rows.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .min_h(px(34.))
+                        .px_2()
+                        .rounded(px(7.))
+                        .hover(|d| d.bg(p.hover))
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(crate::brand::agent_logo(id, px(14.), p)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(!shown, |d| d.text_color(p.muted_foreground))
+                                .child(m.display_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(p.mono.clone())
+                                .text_color(p.faint_foreground)
+                                .child(m.id.clone()),
+                        )
+                        .child(div().flex_1())
+                        .when(!m.efforts.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(p.faint_foreground)
+                                    .child(format!("{} efforts", m.efforts.len())),
+                            )
+                        })
+                        .child(div().flex_none().child(toggle)),
+                );
+            }
         }
 
         let section = |title: &'static str, hint: &'static str| {
@@ -878,7 +976,8 @@ impl SettingsView {
         let detail = v_flex()
             .flex_1()
             .min_w_0()
-            .p_5()
+            .w_full()
+            .p(if narrow { px(14.) } else { px(20.) })
             .rounded(px(14.))
             .border_1()
             .border_color(p.border)
@@ -1020,13 +1119,22 @@ impl SettingsView {
             )
             .child(model_rows);
 
-        h_flex()
-            .items_start()
-            .gap_4()
-            .pt_2()
-            .child(list)
-            .child(detail)
-            .into_any_element()
+        if narrow {
+            v_flex()
+                .gap_3()
+                .pt_1()
+                .child(mobile_chips)
+                .child(detail)
+                .into_any_element()
+        } else {
+            h_flex()
+                .items_start()
+                .gap_4()
+                .pt_2()
+                .child(list)
+                .child(detail)
+                .into_any_element()
+        }
     }
 
     fn default_model_menu(

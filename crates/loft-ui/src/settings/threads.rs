@@ -6,7 +6,7 @@
 //! (`[threads] resume_at_reset`). And whether the empty composer offers
 //! the agent's guess at the next message (`[threads] suggest_next`).
 
-use super::{Field, SettingsView, agents::AGENTS, row, text_input, web::heading};
+use super::{Field, SettingsView, agents::AGENTS, web::heading};
 use crate::theme::Palette;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -85,7 +85,7 @@ impl SettingsView {
             })
             .into_any_element();
 
-        let mut page = v_flex().child(row(
+        let mut page = v_flex().child(self.toggle_row(
             "Generate titles",
             "After your first message, an agent names the thread in a few words. Off: the first line of the message is the title.",
             Switch::new("titles-generate")
@@ -104,22 +104,22 @@ impl SettingsView {
         ));
         if generate {
             page = page
-                .child(row(
+                .child(self.setting_row(
                     "Title agent",
                     "Which agent writes titles. Same as the thread: the agent the thread runs on.",
                     picker,
                     p,
                 ))
-                .child(row(
+                .child(self.setting_row(
                     "Title model",
                     "Leave empty for a small, fast model: Haiku for Claude Code, the agent's default for the others.",
-                    text_input(&self.input(Field::TitleModel)),
+                    self.text_field(Field::TitleModel),
                     p,
                 ))
-                .child(row(
+                .child(self.setting_row(
                     "Title instructions",
                     "Added to the request, e.g. \"Write titles in English\" or \"Use lowercase\".",
-                    text_input(&self.input(Field::TitleInstructions)),
+                    self.text_field(Field::TitleInstructions),
                     p,
                 ));
         }
@@ -129,7 +129,7 @@ impl SettingsView {
                 "After each turn, the empty composer shows what you will likely send next. Tab puts it in, to send or edit.",
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Suggest the next message",
                 "The thread's agent is asked once after each turn, a small request: Claude on Haiku, others on the thread's model.",
                 Switch::new("threads-suggest-next")
@@ -152,7 +152,7 @@ impl SettingsView {
                 "A thread whose agent runs out of its plan's usage stops and says when the limit resets.",
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Carry on when the limit resets",
                 "Limited threads go on by themselves a minute after the reset, then send what was queued. Off: each thread offers it on its own.",
                 Switch::new("threads-resume-at-reset")
@@ -175,7 +175,7 @@ impl SettingsView {
             "Archived threads leave the sidebar and wait under Archived, where you can bring them back.",
             p,
         ));
-        page = page.child(row(
+        page = page.child(self.setting_row(
             "Delete archived threads",
             "Deletes a thread for good this long after it was archived: its conversation, worktree, checkpoints and attachments. Its branch is kept.",
             self.archive_picker(cx),
@@ -184,10 +184,10 @@ impl SettingsView {
         let days = self.config.threads.delete_archived_after_days;
         let preset = ARCHIVE_PRESETS.iter().any(|(d, _)| *d == days);
         if self.archive_custom || !preset {
-            page = page.child(row(
+            page = page.child(self.setting_row(
                 "Days",
                 "How many days after archiving, up to 3650. Press Enter to save; empty or 0 is never.",
-                text_input(&self.input(Field::ArchiveDays)),
+                self.text_field(Field::ArchiveDays),
                 p,
             ));
         }

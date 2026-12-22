@@ -110,12 +110,16 @@ pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
 /// Settings over the main window's content (see [`overlay`]).
 fn open_in_window(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
     if let Some(view) = cx.try_global::<SettingsOverlay>().map(|o| o.0.clone()) {
-        if let Some(section) = section {
-            view.update(cx, |v, cx| {
+        view.update(cx, |v, cx| {
+            if let Some(section) = section {
                 v.section = section;
-                cx.notify();
-            });
-        }
+                v.mobile_nav_open = false;
+                v.scroll.set_offset(point(px(0.), px(0.)));
+            } else {
+                v.mobile_nav_open = true;
+            }
+            cx.notify();
+        });
         return;
     }
     let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
@@ -129,6 +133,9 @@ fn open_in_window(store: Entity<AppStore>, section: Option<Section>, cx: &mut Ap
                 let mut view = SettingsView::new(store.clone(), window, cx);
                 if let Some(section) = section {
                     view.section = section;
+                    view.mobile_nav_open = false;
+                } else {
+                    view.mobile_nav_open = true;
                 }
                 view
             });
@@ -182,6 +189,7 @@ pub fn open_project(store: Entity<AppStore>, project: loft_protocol::ProjectId, 
     open(store, Some(Section::Projects), cx);
     if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
         let _ = view.update(cx, |v, cx| {
+            v.mobile_nav_open = false;
             v.open_project(project);
             cx.notify();
         });
@@ -196,6 +204,7 @@ pub fn open_agent(store: Entity<AppStore>, harness: &str, cx: &mut App) {
     };
     if let Some(view) = cx.try_global::<SettingsWindow>().map(|w| w.1.clone()) {
         let _ = view.update(cx, |v, cx| {
+            v.mobile_nav_open = false;
             v.agents.selected = agent.0;
             cx.notify();
         });
@@ -683,6 +692,11 @@ pub struct SettingsView {
     focus: gpui_kit::FocusHandle,
     store: Entity<AppStore>,
     section: Section,
+    /// On narrow viewports (phones), whether the section menu is shown
+    /// instead of the selected section's content.
+    mobile_nav_open: bool,
+    /// Updated on every render from the window viewport width.
+    pub(super) narrow: bool,
     config: Config,
     inputs: Vec<(Field, Entity<InputState>)>,
     error: Option<String>,
@@ -772,6 +786,8 @@ impl SettingsView {
             focus: cx.focus_handle(),
             store,
             section: Section::Appearance,
+            mobile_nav_open: false,
+            narrow: theme::is_narrow(window),
             config,
             inputs,
             error,
@@ -946,25 +962,25 @@ impl SettingsView {
         );
         let dir = self.store.read(cx).paths().worktrees_dir();
         v_flex()
-            .child(row(
+            .child(self.setting_row(
                 "New threads",
                 "Ask: pick per thread (local preselected). Worktree: every new thread gets its own git worktree.",
                 mode,
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Branch prefix",
                 "Worktree branches are named <prefix>/<slug>.",
-                text_input(&self.input(Field::BranchPrefix)),
+                self.text_field(Field::BranchPrefix),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Location",
                 "Where worktrees are created.",
-                path_link("wt-dir", dir, p, cx),
+                self.path_link("wt-dir", dir, p, cx),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Per-project setup",
                 "Commit .agentloft/config.toml to a repo: [worktree] setup = \"npm ci\" runs before the agent starts; copy = [\".env*\"] lists untracked files to bring along.",
                 div()
@@ -1030,6 +1046,7 @@ impl SettingsView {
         let update_ctl = h_flex()
             .gap_2()
             .items_center()
+            .flex_wrap()
             .when_some(download_url, |d, url| {
                 d.child(
                     gpui_kit::component::button::Button::new("download-app-update")
@@ -1078,26 +1095,176 @@ impl SettingsView {
                             ),
                     ),
             )
-            .child(row("Updates", &update_hint, update_ctl, p))
-            .child(row(
+            .child(self.setting_row("Updates", &update_hint, update_ctl, p))
+            .child(self.setting_row(
                 "Settings file",
                 "Everything here is stored in config.toml; edit it directly if you prefer.",
-                path_link("cfg", config_file, p, cx),
+                self.path_link("cfg", config_file, p, cx),
                 p,
             ))
-            .child(row(
+            .child(self.setting_row(
                 "Data",
                 "Threads, events and logs.",
-                path_link("home", paths.home.clone(), p, cx),
+                self.path_link("home", paths.home.clone(), p, cx),
                 p,
             ))
             .into_any_element()
+    }
+
+    /// A setting row: side-by-side on desktop, stacked on narrow viewports so
+    /// wide controls (text inputs, segmented controls, pickers) never crush
+    /// the label or overflow the screen.
+    pub(super) fn setting_row(
+        &self,
+        label: &str,
+        hint: &str,
+        control: AnyElement,
+        p: &Palette,
+    ) -> AnyElement {
+        if self.narrow {
+            v_flex()
+                .gap_2p5()
+                .py_3()
+                .border_b_1()
+                .border_color(p.border.opacity(0.6))
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(selectable(label.to_owned())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted_foreground)
+                                .child(selectable(hint.to_owned())),
+                        ),
+                )
+                .child(div().w_full().min_w_0().child(control))
+                .into_any_element()
+        } else {
+            row(label, hint, control, p).into_any_element()
+        }
+    }
+
+    /// A setting row whose control is a compact toggle (such as a `Switch`):
+    /// stays inline on mobile with tighter spacing.
+    pub(super) fn toggle_row(
+        &self,
+        label: &str,
+        hint: &str,
+        control: AnyElement,
+        p: &Palette,
+    ) -> AnyElement {
+        h_flex()
+            .gap(if self.narrow { px(12.) } else { px(24.) })
+            .items_center()
+            .py_3()
+            .border_b_1()
+            .border_color(p.border.opacity(0.6))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(selectable(label.to_owned())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(selectable(hint.to_owned())),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(control))
+            .into_any_element()
+    }
+
+    pub(super) fn text_field(&self, field: Field) -> AnyElement {
+        let state = self.input(field);
+        if self.narrow {
+            div()
+                .w_full()
+                .child(Input::new(&state).small())
+                .into_any_element()
+        } else {
+            text_input(&state)
+        }
+    }
+
+    pub(super) fn path_link(
+        &self,
+        id: &'static str,
+        path: std::path::PathBuf,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = crate::workspace::tilde_path(&path);
+        h_flex()
+            .id(id)
+            .gap_1p5()
+            .items_center()
+            .map(|d| {
+                if self.narrow {
+                    d.max_w_full()
+                } else {
+                    d.max_w(px(320.))
+                }
+            })
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .text_sm()
+            .text_color(p.muted_foreground)
+            .cursor_pointer()
+            .hover(|d| d.bg(p.hover).text_color(p.foreground))
+            .child(div().min_w_0().truncate().child(shown))
+            .child(Icon::new(IconName::FolderOpen).xsmall().flex_none())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if path.is_file() {
+                    cx.open_with_system(&path);
+                } else {
+                    cx.reveal_path(&path);
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn render_section_body(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.section {
+            Section::Appearance => self.appearance(p, window, cx),
+            Section::Agents => self.agents_page(p, window, cx),
+            Section::Threads => self.threads_page(p, cx),
+            Section::Voice => self.voice_page(p, cx),
+            Section::Projects => self.projects_page(p, window, cx),
+            Section::Worktrees => self.worktrees(p, cx),
+            Section::Browser => self.browser_page(p, cx),
+            Section::Shortcuts => self.shortcuts_page(p, cx),
+            Section::Usage => self.usage_page(p, window, cx),
+            Section::Web => self.web_page(p, cx),
+            Section::Computers => self.computers_page(p, window, cx),
+            Section::About => self.about(p, cx),
+        }
     }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        let narrow = theme::is_narrow(window);
+        self.narrow = narrow;
         // Laid out once first, so the end is known; then again until the
         // page has settled (lists fill in as answers come).
         let frames = DEV_SCROLL_END.get();
@@ -1108,6 +1275,243 @@ impl Render for SettingsView {
             }
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
+        // In a window of its own the title bar closes it; drawn inside the
+        // main window (the browser) it brings its own way out.
+        let in_window = crate::host::IS_WEB;
+
+        // Phone / narrow viewport: master-detail navigation so the sidebar
+        // never steals half the screen from the settings page.
+        if narrow {
+            if self.mobile_nav_open {
+                let mut list = v_flex().gap_1().p_3();
+                for section in Section::all() {
+                    let active = section == self.section;
+                    list = list.child(
+                        h_flex()
+                            .id(section.label())
+                            .gap_3()
+                            .items_center()
+                            .px_3()
+                            .py_2p5()
+                            .rounded(px(10.))
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| {
+                                d.bg(p.selected)
+                                    .text_color(p.foreground)
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(!active, |d| {
+                                d.text_color(p.foreground).hover(|d| d.bg(p.hover))
+                            })
+                            .child(Icon::new(section.icon()).small().text_color(if active {
+                                p.accent
+                            } else {
+                                p.muted_foreground
+                            }))
+                            .child(div().flex_1().min_w_0().child(section.label()))
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .xsmall()
+                                    .text_color(p.faint_foreground),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.section = section;
+                                this.mobile_nav_open = false;
+                                this.scroll.set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            })),
+                    );
+                }
+                return v_flex()
+                    .size_full()
+                    .bg(p.background)
+                    .text_color(p.foreground)
+                    .track_focus(&self.focus)
+                    .when(in_window, |d| {
+                        d.on_key_down(|event: &gpui_kit::KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                close(cx);
+                            }
+                        })
+                    })
+                    .child(
+                        h_flex()
+                            .id("settings-mobile-nav-header")
+                            .w_full()
+                            .h(px(52.))
+                            .flex_shrink_0()
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(p.border)
+                            .when(in_window, |d| {
+                                d.child(
+                                    h_flex()
+                                        .id("settings-close")
+                                        .gap_1p5()
+                                        .items_center()
+                                        .px_2()
+                                        .py(px(6.))
+                                        .rounded(px(7.))
+                                        .text_sm()
+                                        .text_color(p.muted_foreground)
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                        .child(Icon::new(IconName::ArrowLeft).small())
+                                        .child("Back")
+                                        .on_click(|_, _, cx| close(cx)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Settings"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-mobile-nav-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .when(in_window, |d| {
+                        d.child(
+                            div().p_3().border_t_1().border_color(p.border).child(
+                                h_flex()
+                                    .id("settings-sign-out")
+                                    .gap_2()
+                                    .items_center()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.))
+                                    .text_sm()
+                                    .text_color(p.muted_foreground)
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .child(Icon::new(IconName::LogOut).small())
+                                    .child("Sign out of this browser")
+                                    .on_click(|_, _, _| crate::host::sign_out()),
+                            ),
+                        )
+                    })
+                    .into_any_element();
+            }
+
+            let body = self.render_section_body(&p, window, cx);
+            return v_flex()
+                .size_full()
+                .bg(p.background)
+                .text_color(p.foreground)
+                .track_focus(&self.focus)
+                .when(in_window, |d| {
+                    d.on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.mobile_nav_open = true;
+                            cx.notify();
+                        }
+                    }))
+                })
+                .child(
+                    h_flex()
+                        .id("settings-titlebar")
+                        .w_full()
+                        .h(px(52.))
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(
+                            h_flex()
+                                .id("settings-nav-back")
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .px_2()
+                                .py(px(6.))
+                                .rounded(px(7.))
+                                .text_sm()
+                                .text_color(p.muted_foreground)
+                                .cursor_pointer()
+                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                .child(Icon::new(IconName::ChevronLeft).small())
+                                .child("Settings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mobile_nav_open = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(selectable(self.section.label())),
+                        )
+                        .when(in_window, |d| {
+                            d.child(
+                                div()
+                                    .id("settings-close")
+                                    .flex_none()
+                                    .size(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(7.))
+                                    .text_color(p.muted_foreground)
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                    .child(Icon::new(IconName::X).small())
+                                    .on_click(|_, _, cx| close(cx)),
+                            )
+                        }),
+                )
+                .when_some(self.error.clone(), |d, err| {
+                    d.child(
+                        div().w_full().px_4().pt_3().child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.))
+                                .text_sm()
+                                .bg(p.danger_soft)
+                                .text_color(p.danger)
+                                .child(err),
+                        ),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .id("settings-scroll")
+                        .track_scroll(&self.scroll)
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex_none()
+                                .px_4()
+                                .pt_3()
+                                .pb_8()
+                                .child(body),
+                        ),
+                )
+                .into_any_element();
+        }
+
         let mut nav = v_flex().gap_0p5().px_2();
         for section in Section::all() {
             let active = section == self.section;
@@ -1130,27 +1534,12 @@ impl Render for SettingsView {
                     .child(section.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = section;
+                        this.scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     })),
             );
         }
-        let body = match self.section {
-            Section::Appearance => self.appearance(&p, window, cx),
-            Section::Agents => self.agents_page(&p, window, cx),
-            Section::Threads => self.threads_page(&p, cx),
-            Section::Voice => self.voice_page(&p, cx),
-            Section::Projects => self.projects_page(&p, window, cx),
-            Section::Worktrees => self.worktrees(&p, cx),
-            Section::Browser => self.browser_page(&p, cx),
-            Section::Shortcuts => self.shortcuts_page(&p, cx),
-            Section::Usage => self.usage_page(&p, window, cx),
-            Section::Web => self.web_page(&p, cx),
-            Section::Computers => self.computers_page(&p, window, cx),
-            Section::About => self.about(&p, cx),
-        };
-        // In a window of its own the title bar closes it; drawn inside the
-        // main window (the browser) it brings its own way out.
-        let in_window = crate::host::IS_WEB;
+        let body = self.render_section_body(&p, window, cx);
         h_flex()
             .size_full()
             .bg(p.background)
@@ -1296,6 +1685,7 @@ impl Render for SettingsView {
                             ),
                     ),
             )
+            .into_any_element()
     }
 }
 
@@ -1350,37 +1740,6 @@ pub(super) fn text_input(state: &Entity<InputState>) -> AnyElement {
         .into_any_element()
 }
 
-pub(super) fn path_link(
-    id: &'static str,
-    path: std::path::PathBuf,
-    p: &Palette,
-    cx: &mut Context<SettingsView>,
-) -> AnyElement {
-    let shown = crate::workspace::tilde_path(&path);
-    h_flex()
-        .id(id)
-        .gap_1p5()
-        .items_center()
-        .max_w(px(320.))
-        .px_2()
-        .py_1()
-        .rounded(px(6.))
-        .text_sm()
-        .text_color(p.muted_foreground)
-        .cursor_pointer()
-        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-        .child(div().truncate().child(shown))
-        .child(Icon::new(IconName::FolderOpen).xsmall())
-        .on_click(cx.listener(move |_, _, _, cx| {
-            if path.is_file() {
-                cx.open_with_system(&path);
-            } else {
-                cx.reveal_path(&path);
-            }
-        }))
-        .into_any_element()
-}
-
 fn segmented(
     id: &'static str,
     options: &[(&'static str, &'static str)],
@@ -1389,7 +1748,12 @@ fn segmented(
     on_select: impl Fn(&&'static str, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_select = std::rc::Rc::new(on_select);
-    let mut row = h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.muted);
+    let mut row = h_flex()
+        .flex_wrap()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(p.muted);
     for (value, label) in options {
         let active = current == *value;
         let on_select = on_select.clone();

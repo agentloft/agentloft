@@ -80,7 +80,7 @@ pub fn open_with(
     let found = cx.new(|_| Found::default());
     let focus = state.clone();
     let store = store.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let view = view.clone();
         // What's typed also searches every thread's messages: those hits
         // go after the threads whose titles match.
@@ -126,11 +126,12 @@ pub fn open_with(
                     esc_state.update(cx, |s, cx| s.set_query("", window, cx));
                 }
             });
+        let narrow = crate::theme::is_narrow(window);
         dialog
-            .w(px(640.))
+            .w(crate::theme::dialog_width(window, 640.))
             .p_0()
             .overflow_hidden()
-            .margin_top(px(96.))
+            .margin_top(px(if narrow { 24. } else { 96. }))
             .close_button(false)
             .child(
                 esc.child(

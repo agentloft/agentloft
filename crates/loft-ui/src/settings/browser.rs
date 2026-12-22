@@ -2,7 +2,7 @@
 //! tab opens, whether agents' input there is human-like, and which browser
 //! shows pages in the web client.
 
-use super::{Field, SettingsView, row, text_input, web::heading};
+use super::{Field, SettingsView, web::heading};
 use crate::theme::Palette;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -75,24 +75,24 @@ impl SettingsView {
             })
             .into_any_element();
 
-        let mut page = v_flex().child(row(
+        let mut page = v_flex().child(self.setting_row(
             "Search engine",
             "Used when you type words in the address bar instead of an address.",
             picker,
             p,
         ));
         if custom {
-            page = page.child(row(
+            page = page.child(self.setting_row(
                 "Search address",
                 "The address to search with. Put %s where your words go.",
-                text_input(&self.input(Field::BrowserSearch)),
+                self.text_field(Field::BrowserSearch),
                 p,
             ));
         }
-        page = page.child(row(
+        page = page.child(self.setting_row(
             "Home page",
             "Opens in each new browser tab. Leave it empty for a blank tab.",
-            text_input(&self.input(Field::BrowserHome)),
+            self.text_field(Field::BrowserHome),
             p,
         ));
         page = page
@@ -101,7 +101,7 @@ impl SettingsView {
                 "Agents use the thread's browser tab with the mouse and keyboard, as you would.",
                 p,
             ))
-            .child(row(
+            .child(self.toggle_row(
                 "Human-like input",
                 "The pointer moves along curved paths, typing and scrolling are paced like a person's. A little slower, and sites are less likely to take the agent for a bot.",
                 Switch::new("browser-human-input")
@@ -128,10 +128,10 @@ impl SettingsView {
                     "There the browser tab shows pages loaded by a browser on this computer.",
                     p,
                 ))
-                .child(row(
+                .child(self.setting_row(
                     "Browser app",
                     "The path of the browser to run. Leave it empty to use Chrome, Chromium, Edge or Brave, whichever is installed.",
-                    text_input(&self.input(Field::BrowserApp)),
+                    self.text_field(Field::BrowserApp),
                     p,
                 ));
         }
