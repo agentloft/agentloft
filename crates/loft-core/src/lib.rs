@@ -2881,6 +2881,28 @@ impl Core {
         harness: HarnessId,
         model: Option<String>,
     ) -> CoreResult<Response> {
+        self.ask_once_as(None, prompt, harness, model).await
+    }
+
+    /// [`Self::ask_once`] with a fixed role for the model (a constant, never
+    /// the user's text: Claude takes it on its command line). Claude's own
+    /// system prompt makes it a helpful assistant, which pulls a task like
+    /// "write the user's next message" back into the assistant's voice, so
+    /// for Claude it replaces that prompt (`--system-prompt`); the other
+    /// CLIs have no such flag and get it ahead of the prompt.
+    pub(crate) async fn ask_once_as(
+        &self,
+        system: Option<&'static str>,
+        prompt: String,
+        harness: HarnessId,
+        model: Option<String>,
+    ) -> CoreResult<Response> {
+        let prompt = match system {
+            Some(system) if harness.as_str() != HarnessId::CLAUDE => {
+                format!("{system}\n\n{prompt}")
+            }
+            _ => prompt,
+        };
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), &harness);
         let env = agent_env(&base_env, &hcfg);
@@ -2923,6 +2945,9 @@ impl Core {
                     }
                     // A user default of high effort would take minutes here.
                     // No session: these don't belong in `claude --resume`.
+                    if let Some(system) = system {
+                        cmd.args(["--system-prompt", system]);
+                    }
                     cmd.args(["--effort", "low"]).args([
                         "--no-session-persistence",
                         "--tools",

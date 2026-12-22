@@ -2743,7 +2743,11 @@ impl ThreadActor {
         let harness = self.thread.harness.clone();
         let model = crate::suggestions::model(&harness, self.thread.model.as_deref());
         tokio::spawn(async move {
-            let text = match core.ask_once(prompt, harness.clone(), model).await {
+            let system = Some(crate::suggestions::SYSTEM);
+            let text = match core
+                .ask_once_as(system, prompt, harness.clone(), model)
+                .await
+            {
                 Ok(Response::Text { text }) => {
                     tracing::debug!(%thread_id, answer = %text, "suggestion asked");
                     crate::suggestions::clean(&text)

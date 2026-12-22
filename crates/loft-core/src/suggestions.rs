@@ -18,11 +18,17 @@ const MAX_REPLY_CHARS: usize = 4_000;
 /// A longer answer is not a message someone would type next.
 const MAX_CHARS: usize = 300;
 
-const PROMPT: &str = "A user is working with a coding agent. Predict the next message the user will send.
+/// The model's role (Claude's system prompt). Without it Haiku answered as
+/// the agent it is: "Did it open okay? Can you play the full 60 seconds?"
+/// offered as the user's next message.
+pub(crate) const SYSTEM: &str = "You predict the next message a person will send to their coding agent, for the autocomplete of a chat app. You never talk to the person and never write as the agent.";
 
-Reply with that message only, written the way the user writes: short (usually under 12 words), concrete, and something they would actually want next, such as a follow-up the agent offered, a check of the work (run the tests, try it), or the obvious next step. No quotes, no label, no explanation.
+/// Comes after the exchange: what is read last is what the model follows.
+const PROMPT: &str = "Write the next message this person will send to the agent. They give the instructions; the agent does the work and reports back. So the message asks the agent to do or answer something new: a follow-up the agent offered, a check of its work, or the obvious next step. Write in the person's voice, never the agent's: the agent asks \"Did that work for you?\" or \"Want me to add tests?\"; the person says \"add tests too\" or \"now make it faster\". Don't ask about something the agent's reply already answers.
 
-If the agent asked the user a question, answer it the way the user most likely would. If there is no clear next step, reply with nothing at all.";
+Write it the way this person writes: short (usually under 12 words), concrete, in their language. Reply with the message only: no quotes, no label, no explanation.
+
+If the agent asked the person a question, answer it the way they most likely would. If there is no clear next step, reply with nothing at all.";
 
 /// Agents the core can ask for a one-off answer (`Core::ask_once`).
 pub(crate) fn can_ask(harness: &HarnessId) -> bool {
@@ -53,7 +59,9 @@ pub(crate) fn prompt(prompt: &str, reply: &str) -> String {
     } else {
         &prompt
     };
-    format!("{PROMPT}\n\n<user>\n{prompt}\n</user>\n\n<agent>\n{cut}{reply}\n</agent>")
+    format!(
+        "Here is the last exchange between a person and the coding agent working for them.\n\n<user>\n{prompt}\n</user>\n\n<agent>\n{cut}{reply}\n</agent>\n\n{PROMPT}"
+    )
 }
 
 /// The suggestion in an agent's reply, without quotes or a label; `None`
@@ -118,11 +126,12 @@ mod tests {
     fn prompt_has_the_exchange_and_the_end_of_a_long_reply() {
         let p = prompt("  add a --verbose flag ", "Added it. No tests yet.");
         assert!(p.contains("<user>\nadd a --verbose flag\n</user>"));
-        assert!(p.ends_with("<agent>\nAdded it. No tests yet.\n</agent>"));
+        assert!(p.contains("<agent>\nAdded it. No tests yet.\n</agent>\n\n"));
+        assert!(p.ends_with(PROMPT));
         let long = format!("{}THE END", "x".repeat(10_000));
         let p = prompt("", &long);
         assert!(p.contains("(the agent went on by itself)"));
-        assert!(p.contains("<agent>\n…") && p.ends_with("THE END\n</agent>"));
+        assert!(p.contains("<agent>\n…") && p.contains("THE END\n</agent>"));
         assert!(p.len() < 6_000);
     }
 
