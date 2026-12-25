@@ -13,7 +13,7 @@ tokio.workspace = true
 futures.workspace = true
 # QuickJS (MIT), compiled from C by its build script. Only the daemon's core
 # uses this crate: nothing the web client builds may depend on it.
-rquickjs = { version = "0.14", default-features = false, features = ["std"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
 
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]

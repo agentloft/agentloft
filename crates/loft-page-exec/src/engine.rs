@@ -16,7 +16,7 @@ use std::time::Instant;
 use loft_page_script::BrowserCommand;
 use rquickjs::context::EvalOptions;
 use rquickjs::promise::PromiseState;
-use rquickjs::{Context, Ctx, Function, IntoJs, Object, Persistent, Promise, Runtime, Value};
+use rquickjs::{Context, Ctx, Function, IntoJs, Object, Persistent, Promise, Runtime, Value, qjs};
 use serde_json::Value as Json;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -292,6 +292,25 @@ fn run(
     end
 }
 
+/// Run one queued job; `false`: none was waiting. rquickjs only offers
+/// `drain_jobs`, which runs until the queue is empty: a script that keeps
+/// queueing jobs, whatever they throw, would never be stopped.
+#[allow(unsafe_code)]
+fn run_job(ctx: &Ctx<'_>) -> bool {
+    let mut ran_in = std::ptr::null_mut();
+    // SAFETY: `ctx` is only usable while its runtime is alive and locked, and
+    // `ran_in` outlives the call that writes to it.
+    let result = unsafe {
+        let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+        qjs::JS_ExecutePendingJob(runtime, &mut ran_in)
+    };
+    if result < 0 {
+        // What the job threw stays pending on the runtime until it is taken.
+        let _ = ctx.catch();
+    }
+    result != 0
+}
+
 /// The prelude's functions the engine calls.
 struct Api<'js> {
     start: Function<'js>,
@@ -476,7 +495,7 @@ impl<'js> Session<'js> {
     ) -> bool {
         let clock = &self.shared.clock;
         loop {
-            while !clock.stopped() && self.ctx.execute_pending_job() {}
+            while !clock.stopped() && run_job(&self.ctx) {}
             if clock.stopped() || self.shared.gone.get() {
                 return false;
             }

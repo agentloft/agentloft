@@ -710,6 +710,27 @@ async fn a_loop_that_never_awaits_is_stopped() {
     assert_eq!(report.state.as_deref(), Some("{\"mark\":\"x\"}"));
 }
 
+/// Each job is short and none is ever the last: only looking between jobs
+/// ends it, since a job stopped half-way is caught and queued again.
+#[tokio::test]
+async fn jobs_that_keep_queueing_jobs_are_stopped() {
+    let fake = Fake::default();
+    let started = Instant::now();
+    let report = run(
+        Script {
+            timeout: Duration::from_secs(30),
+            ..script(
+                "const again = () => Promise.resolve().then(again, again).catch(again); \
+                 again(); await new Promise(() => {})",
+            )
+        },
+        &fake,
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(report.is_error, "{}", report.text);
+}
+
 #[tokio::test]
 async fn the_overall_time_limit_ends_the_run() {
     let fake = Fake::default();
