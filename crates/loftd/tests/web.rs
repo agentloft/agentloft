@@ -352,6 +352,20 @@ async fn off_unless_enabled() {
     daemon.shutdown().await;
 }
 
+/// Nothing takes connections at `addr` any more. Not asked just once: the
+/// tests beside this one can hold a freed port for a moment (a daemon of
+/// theirs given the same one, a child process caught between fork and exec).
+async fn stops_answering(addr: SocketAddr) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect(addr).await.is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{addr} still takes connections"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn listens_on_loopback_and_follows_the_config() {
     let f = start().await;
@@ -367,7 +381,8 @@ async fn listens_on_loopback_and_follows_the_config() {
     let local = f.local().await;
     local.request(Request::ReloadConfig).await.unwrap();
     assert!(!f.daemon.web.status().running);
-    assert!(TcpStream::connect(f.addr).await.is_err());
+    assert!(f.daemon.web.local_addr().is_none());
+    stops_answering(f.addr).await;
     // …and on again brings it back.
     std::fs::write(f.paths.config_file(), "[web]\nenabled = true\nport = 0\n").unwrap();
     local.request(Request::ReloadConfig).await.unwrap();
