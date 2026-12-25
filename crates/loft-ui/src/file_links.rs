@@ -71,18 +71,47 @@ pub(crate) fn link_file_target(target: &str, cwd: &str) -> Option<String> {
 }
 
 /// A Markdown link's target as a path on the computer the daemon runs on,
-/// when this one can't look there: any absolute path, or one relative to
-/// `cwd` (not `~/`, whose home is that computer's). Links with a scheme
-/// (`https:`, `mailto:`) aren't paths.
+/// when this one can't look there: any absolute path, `file://` URL, or one
+/// relative to `cwd` (not `~/`, whose home is that computer's). Other links
+/// with a scheme (`https:`, `mailto:`) aren't paths.
 pub(crate) fn link_path_target(target: &str, cwd: &str) -> Option<String> {
     let target = target.trim();
-    let first = target.split('/').next().unwrap_or("");
-    if target.starts_with("~/") || target.starts_with('#') || first.contains(':') {
-        return None;
-    }
+    let decoded;
+    let target = if let Some(rest) = target.strip_prefix("file://") {
+        let rest = rest.split_once('#').map_or(rest, |(head, _)| head);
+        if rest.contains('%') {
+            decoded = percent_decode_path(rest)?;
+            decoded.as_str()
+        } else {
+            rest
+        }
+    } else {
+        let first = target.split('/').next().unwrap_or("");
+        if target.starts_with("~/") || target.starts_with('#') || first.contains(':') {
+            return None;
+        }
+        target
+    };
     // Nothing to look at: a trailing `:line` is a line, not a name.
     let path = line_suffix(target).map_or(target, |at| &target[..at]);
     file_link(path, cwd, |_| true).map(|l| l.open)
+}
+
+fn percent_decode_path(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// `code` as a link, if it is the path of a file (alone, or followed by
@@ -451,9 +480,21 @@ mod tests {
         // don't exist, so it never matches.)
         assert_eq!(link_file_target("/does/not/exist.rs", "/w/proj"), None);
         assert_eq!(link_file_target("https://pi.dev", "/w/proj"), None);
-        // On another computer, paths are taken at their word.
+        // On another computer, paths and `file://` URLs are taken at their word.
         assert_eq!(
             link_path_target("/srv/app/main.rs:12", "/srv/app").as_deref(),
+            Some("main.rs")
+        );
+        assert_eq!(
+            link_path_target(
+                "file:///Users/me/Application%20Support/shot.png",
+                "/srv/app"
+            )
+            .as_deref(),
+            Some("/Users/me/Application Support/shot.png")
+        );
+        assert_eq!(
+            link_path_target("file:///srv/app/main.rs#L10-L20", "/srv/app").as_deref(),
             Some("main.rs")
         );
         assert_eq!(link_path_target("https://pi.dev/x", "/srv/app"), None);

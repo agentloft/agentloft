@@ -392,6 +392,67 @@ mod attachment_tests {
         assert_eq!(super::file_extension("x.p/../df"), "bin");
         assert_eq!(super::file_extension("a.tar.gz"), "gz");
     }
+
+    #[tokio::test]
+    async fn local_path_attachments_are_referenced_without_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("demo.mp4");
+        let file = std::fs::File::create(&video).unwrap();
+        file.set_len(25 * 1024 * 1024).unwrap();
+        drop(file);
+
+        let store = loft_store::Store::open_in_memory().unwrap();
+        let opts = crate::CoreOptions {
+            attachments_dir: dir.path().join("attachments"),
+            ..crate::CoreOptions::default()
+        };
+        let core = crate::Core::new(store, vec![], opts);
+        let thread_id = loft_protocol::ThreadId::new();
+
+        let stored = core
+            .store_attachments(
+                &thread_id,
+                vec![loft_protocol::Attachment {
+                    name: "demo.mp4".into(),
+                    mime: "video/mp4".into(),
+                    data: Default::default(),
+                    path: Some(video.to_string_lossy().into_owned()),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].path, video.to_string_lossy());
+        assert_eq!(stored[0].mime, "video/mp4");
+        assert!(!dir.path().join("attachments").exists());
+
+        // Relative paths and missing files are rejected.
+        let rel = core
+            .store_attachments(
+                &thread_id,
+                vec![loft_protocol::Attachment {
+                    name: "demo.mp4".into(),
+                    mime: "video/mp4".into(),
+                    data: Default::default(),
+                    path: Some("demo.mp4".into()),
+                }],
+            )
+            .await;
+        assert!(rel.is_err());
+
+        let missing = core
+            .store_attachments(
+                &thread_id,
+                vec![loft_protocol::Attachment {
+                    name: "gone.mp4".into(),
+                    mime: "video/mp4".into(),
+                    data: Default::default(),
+                    path: Some(dir.path().join("gone.mp4").to_string_lossy().into_owned()),
+                }],
+            )
+            .await;
+        assert!(missing.is_err());
+    }
 }
 
 fn internal(e: impl std::fmt::Display) -> ErrorBody {
@@ -643,6 +704,39 @@ impl Core {
         let dir = self.opts.attachments_dir.join(thread_id.as_str());
         let mut stored = Vec::new();
         for mut a in attachments {
+            if let Some(raw_path) = a.path {
+                let path = PathBuf::from(&raw_path);
+                if !path.is_absolute() {
+                    return Err(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        format!("`{}` must be an absolute path", a.name),
+                    ));
+                }
+                let check_path = path.clone();
+                let is_file = tokio::task::spawn_blocking(move || {
+                    std::fs::metadata(&check_path).map(|m| m.is_file())
+                })
+                .await
+                .map_err(internal)?
+                .unwrap_or(false);
+                if !is_file {
+                    return Err(ErrorBody::new(
+                        ErrorCode::BadRequest,
+                        format!("`{}` could not be read", a.name),
+                    ));
+                }
+                // Path-referenced attachments always go to the agent as file
+                // paths, never inline image blocks.
+                if a.mime.starts_with("image/") || a.mime.is_empty() {
+                    a.mime = "application/octet-stream".into();
+                }
+                stored.push(loft_protocol::AttachmentRef {
+                    name: a.name,
+                    mime: a.mime,
+                    path: raw_path,
+                });
+                continue;
+            }
             let ext = match a.mime.as_str() {
                 "image/png" => "png".to_owned(),
                 "image/jpeg" => "jpg".to_owned(),

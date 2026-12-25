@@ -74,15 +74,7 @@ impl Pic {
                 let size = imagesize::blob_size(image.bytes()).ok()?;
                 (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
             }
-            Pic::File { path, thread, .. } => {
-                if thread
-                    .as_ref()
-                    .is_some_and(crate::host::thread_is_elsewhere)
-                {
-                    return None;
-                }
-                crate::items::image_ratio(path)
-            }
+            Pic::File { path, thread, .. } => crate::host::image_ratio(path, thread.as_ref()),
         }
     }
 

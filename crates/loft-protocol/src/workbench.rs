@@ -310,14 +310,20 @@ pub struct HarnessUpdate {
 }
 
 /// A file uploaded with a message (stored by the daemon): an image, or any
-/// other file (a PDF, a document) the agent is given the path of.
+/// other file (a PDF, a document, a video) the agent is given the path of.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Attachment {
     pub name: String,
     /// `image/png`, `image/jpeg`, `image/gif` or `image/webp` for a picture
     /// (`IMAGE_MIMES`); anything else is a file.
     pub mime: String,
+    #[serde(default)]
     pub data: Bytes,
+    /// A file already on the daemon's disk (local desktop sessions only;
+    /// remote sessions may not set this). When set, `data` is ignored and
+    /// the daemon validates the path directly without copying the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// An action on a single file in a thread's git working tree.

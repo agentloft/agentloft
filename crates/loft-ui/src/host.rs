@@ -75,6 +75,16 @@ pub fn decode_jpeg(
     })
 }
 
+/// Largest image fetched across the wire from a daemon (in chunks when it
+/// exceeds one `ReadPath` reply).
+const MAX_IMAGE_FETCH: u64 = 25 * 1024 * 1024;
+
+/// Width ÷ height of an image from its bytes.
+fn blob_ratio(bytes: &[u8]) -> Option<f32> {
+    let size = imagesize::blob_size(bytes).ok()?;
+    (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
+}
+
 /// An image's format from its first bytes, else from its file name.
 pub fn image_format(path: &Path, bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
     use gpui_kit::ImageFormat as F;
@@ -239,15 +249,27 @@ mod imp {
         {
             let key = format!("{}\u{0}{}", thread.as_str(), path.display());
             let (path, thread) = (path.to_path_buf(), thread.clone());
-            return elsewhere::picture(key, path.clone(), client, move || {
+            return elsewhere::picture(key, path.clone(), client, move |offset| {
                 loft_protocol::Request::ReadPath {
                     path: path.to_string_lossy().into_owned(),
-                    thread_id: Some(thread),
-                    offset: 0,
+                    thread_id: Some(thread.clone()),
+                    offset,
                 }
             });
         }
         Some(path.to_path_buf().into())
+    }
+
+    /// Width ÷ height of the image at `path`: read from disk for a local
+    /// thread, or from the cached bytes once fetched for a remote one.
+    pub fn image_ratio(path: &Path, thread: Option<&ThreadId>) -> Option<f32> {
+        if let Some(thread) = thread
+            && elsewhere::client_of_thread(thread).is_some()
+        {
+            let key = format!("{}\u{0}{}", thread.as_str(), path.display());
+            return elsewhere::ratio(&key);
+        }
+        crate::items::image_ratio(path)
     }
 
     /// Something to draw a project's icon with, if it has one.
@@ -259,8 +281,10 @@ mod imp {
                 project.icon.as_deref().unwrap_or("")
             );
             let id = project.id.clone();
-            return elsewhere::picture(key, PathBuf::new(), client, move || {
-                loft_protocol::Request::ProjectIcon { project_id: id }
+            return elsewhere::picture(key, PathBuf::new(), client, move |_| {
+                loft_protocol::Request::ProjectIcon {
+                    project_id: id.clone(),
+                }
             });
         }
         crate::project_icon::image(project).map(Into::into)
@@ -313,7 +337,7 @@ mod imp {
 
         enum Picture {
             Loading,
-            Ready(Arc<gpui_kit::Image>, usize),
+            Ready(Arc<gpui_kit::Image>, usize, Option<f32>),
             Missing,
         }
 
@@ -391,7 +415,7 @@ mod imp {
                     if !key.starts_with("project-icon\u{0}") {
                         return true;
                     }
-                    if let Picture::Ready(_, len) = picture {
+                    if let Picture::Ready(_, len, _) = picture {
                         freed += *len;
                     }
                     false
@@ -400,16 +424,23 @@ mod imp {
             });
         }
 
+        pub fn ratio(key: &str) -> Option<f32> {
+            with(|e| match e.images.get(key) {
+                Some(Picture::Ready(_, _, ratio)) => *ratio,
+                _ => None,
+            })
+        }
+
         /// The picture cached under `key`; if there is none yet, `request`
         /// is sent for it and the windows redraw when it arrives.
         pub fn picture(
             key: String,
             name: PathBuf,
             client: Option<Client>,
-            request: impl FnOnce() -> Request,
+            request: impl Fn(u64) -> Request + 'static,
         ) -> Option<gpui_kit::ImageSource> {
             let cached = with(|e| match e.images.get(&key) {
-                Some(Picture::Ready(image, _)) => Some(Some(image.clone())),
+                Some(Picture::Ready(image, _, _)) => Some(Some(image.clone())),
                 Some(Picture::Loading | Picture::Missing) => Some(None),
                 None => None,
             });
@@ -420,30 +451,47 @@ mod imp {
                 return None;
             };
             with(|e| e.images.insert(key.clone(), Picture::Loading));
-            let pending = client.request(request());
             app.spawn(async move |cx| {
-                let picture = match pending.await {
-                    Ok(Response::File { file }) if !file.truncated => {
-                        let name = if name.as_os_str().is_empty() {
-                            PathBuf::from(&file.abs_path)
-                        } else {
-                            name
-                        };
-                        match image_format(&name, &file.bytes.0) {
-                            Some(format) => {
-                                let len = file.bytes.0.len();
-                                Picture::Ready(
-                                    Arc::new(gpui_kit::Image::from_bytes(format, file.bytes.0)),
-                                    len,
-                                )
+                let picture = match client.request(request(0)).await {
+                    Ok(Response::File { mut file }) => {
+                        while file.truncated && file.size <= MAX_IMAGE_FETCH {
+                            let next = file.bytes.0.len() as u64;
+                            match client.request(request(next)).await {
+                                Ok(Response::File { file: more })
+                                    if more.offset == next && !more.bytes.0.is_empty() =>
+                                {
+                                    file.bytes.0.extend(more.bytes.0);
+                                    file.truncated = more.truncated;
+                                }
+                                _ => break,
                             }
-                            None => Picture::Missing,
+                        }
+                        if file.truncated {
+                            Picture::Missing
+                        } else {
+                            let name = if name.as_os_str().is_empty() {
+                                PathBuf::from(&file.abs_path)
+                            } else {
+                                name
+                            };
+                            match image_format(&name, &file.bytes.0) {
+                                Some(format) => {
+                                    let len = file.bytes.0.len();
+                                    let ratio = blob_ratio(&file.bytes.0);
+                                    Picture::Ready(
+                                        Arc::new(gpui_kit::Image::from_bytes(format, file.bytes.0)),
+                                        len,
+                                        ratio,
+                                    )
+                                }
+                                None => Picture::Missing,
+                            }
                         }
                     }
                     _ => Picture::Missing,
                 };
                 with(|e| {
-                    if let Picture::Ready(_, len) = &picture {
+                    if let Picture::Ready(_, len, _) = &picture {
                         if e.image_bytes + len > MAX_IMAGE_BYTES {
                             e.images.retain(|_, p| !matches!(p, Picture::Ready(..)));
                             e.image_bytes = 0;
@@ -496,7 +544,7 @@ mod imp {
 
     enum Picture {
         Loading,
-        Ready(Arc<gpui_kit::Image>, usize),
+        Ready(Arc<gpui_kit::Image>, usize, Option<f32>),
         Missing,
     }
 
@@ -760,7 +808,13 @@ mod imp {
 
     pub fn set_client(client: Option<Client>) {
         let connected = client.is_some();
-        let already = with(|h| std::mem::replace(&mut h.client, client).is_some());
+        let already = with(|h| {
+            if connected {
+                // What failed before reconnect may load now.
+                h.images.retain(|_, p| !matches!(p, Picture::Missing));
+            }
+            std::mem::replace(&mut h.client, client).is_some()
+        });
         if !connected || already {
             return;
         }
@@ -780,16 +834,23 @@ mod imp {
         .detach();
     }
 
+    fn image_key(path: &Path, thread: Option<&ThreadId>) -> String {
+        match thread {
+            Some(thread) => format!("{}\u{0}{}", thread.as_str(), path.display()),
+            None => path.to_string_lossy().into_owned(),
+        }
+    }
+
     /// The picture cached under `key`; if there is none yet, `request` is
     /// sent for it and the windows redraw when it arrives. `name` helps
     /// tell its format.
     fn picture(
         key: String,
         name: PathBuf,
-        request: impl FnOnce() -> Request,
+        request: impl Fn(u64) -> Request + 'static,
     ) -> Option<gpui_kit::ImageSource> {
         let cached = with(|h| match h.images.get(&key) {
-            Some(Picture::Ready(image, _)) => Some(Some(image.clone())),
+            Some(Picture::Ready(image, _, _)) => Some(Some(image.clone())),
             Some(Picture::Loading | Picture::Missing) => Some(None),
             None => None,
         });
@@ -800,31 +861,48 @@ mod imp {
             return None;
         };
         with(|h| h.images.insert(key.clone(), Picture::Loading));
-        let pending = client.request(request());
         app.spawn(async move |cx| {
-            let picture = match pending.await {
-                Ok(Response::File { file }) if !file.truncated => {
-                    // The daemon says where it found it (a project's icon).
-                    let name = if name.as_os_str().is_empty() {
-                        PathBuf::from(&file.abs_path)
-                    } else {
-                        name
-                    };
-                    match image_format(&name, &file.bytes.0) {
-                        Some(format) => {
-                            let len = file.bytes.0.len();
-                            Picture::Ready(
-                                Arc::new(gpui_kit::Image::from_bytes(format, file.bytes.0)),
-                                len,
-                            )
+            let picture = match client.request(request(0)).await {
+                Ok(Response::File { mut file }) => {
+                    while file.truncated && file.size <= MAX_IMAGE_FETCH {
+                        let next = file.bytes.0.len() as u64;
+                        match client.request(request(next)).await {
+                            Ok(Response::File { file: more })
+                                if more.offset == next && !more.bytes.0.is_empty() =>
+                            {
+                                file.bytes.0.extend(more.bytes.0);
+                                file.truncated = more.truncated;
+                            }
+                            _ => break,
                         }
-                        None => Picture::Missing,
+                    }
+                    if file.truncated {
+                        Picture::Missing
+                    } else {
+                        // The daemon says where it found it (a project's icon).
+                        let name = if name.as_os_str().is_empty() {
+                            PathBuf::from(&file.abs_path)
+                        } else {
+                            name
+                        };
+                        match image_format(&name, &file.bytes.0) {
+                            Some(format) => {
+                                let len = file.bytes.0.len();
+                                let ratio = blob_ratio(&file.bytes.0);
+                                Picture::Ready(
+                                    Arc::new(gpui_kit::Image::from_bytes(format, file.bytes.0)),
+                                    len,
+                                    ratio,
+                                )
+                            }
+                            None => Picture::Missing,
+                        }
                     }
                 }
                 _ => Picture::Missing,
             };
             with(|h| {
-                if let Picture::Ready(_, len) = &picture {
+                if let Picture::Ready(_, len, _) = &picture {
                     if h.image_bytes + len > MAX_IMAGE_BYTES {
                         h.images.retain(|_, p| !matches!(p, Picture::Ready(..)));
                         h.image_bytes = 0;
@@ -840,14 +918,22 @@ mod imp {
     }
 
     pub fn image(path: &Path, thread: Option<&ThreadId>) -> Option<gpui_kit::ImageSource> {
-        let key = match (path.is_absolute(), thread) {
-            (true, _) | (false, None) => path.to_string_lossy().into_owned(),
-            (false, Some(thread)) => format!("{}\u{0}{}", thread.as_str(), path.display()),
-        };
-        picture(key, path.to_path_buf(), || Request::ReadPath {
-            path: path.to_string_lossy().into_owned(),
-            thread_id: thread.cloned(),
-            offset: 0,
+        let key = image_key(path, thread);
+        let path_str = path.to_string_lossy().into_owned();
+        let thread = thread.cloned();
+        picture(key, path.to_path_buf(), move |offset| Request::ReadPath {
+            path: path_str.clone(),
+            thread_id: thread.clone(),
+            offset,
+        })
+    }
+
+    /// Width ÷ height of a cached image fetched from the daemon.
+    pub fn image_ratio(path: &Path, thread: Option<&ThreadId>) -> Option<f32> {
+        let key = image_key(path, thread);
+        with(|h| match h.images.get(&key) {
+            Some(Picture::Ready(_, _, ratio)) => *ratio,
+            _ => None,
         })
     }
 
@@ -860,8 +946,9 @@ mod imp {
             project.id.as_str(),
             project.icon.as_deref().unwrap_or("")
         );
-        picture(key, PathBuf::new(), || Request::ProjectIcon {
-            project_id: project.id.clone(),
+        let id = project.id.clone();
+        picture(key, PathBuf::new(), move |_| Request::ProjectIcon {
+            project_id: id.clone(),
         })
     }
 
@@ -872,7 +959,7 @@ mod imp {
                 if !key.starts_with(PROJECT_ICON) {
                     return true;
                 }
-                if let Picture::Ready(_, len) = picture {
+                if let Picture::Ready(_, len, _) = picture {
                     freed += *len;
                 }
                 false
@@ -933,5 +1020,20 @@ mod tests {
             Some(F::Svg)
         );
         assert_eq!(image_format(Path::new("notes.txt"), b"hello"), None);
+    }
+
+    #[test]
+    fn blob_ratio_reads_png_dimensions() {
+        // Minimal 16×8 PNG header (IHDR width=16, height=8).
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, // signature
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', // IHDR
+            0x00, 0x00, 0x00, 0x10, // width = 16
+            0x00, 0x00, 0x00, 0x08, // height = 8
+            0x08, 0x02, 0x00, 0x00, 0x00, // bit depth, color, etc.
+        ];
+        png.extend_from_slice(&[0u8; 4]);
+        assert_eq!(blob_ratio(&png), Some(2.0));
+        assert_eq!(blob_ratio(b"not an image"), None);
     }
 }

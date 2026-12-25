@@ -53,6 +53,7 @@ pub(crate) fn local_images(
 
 /// Width ÷ height of the image file at `path`, read from its header
 /// (cached).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
     thread_local! {
         static RATIOS: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<f32>>> =
@@ -192,9 +193,11 @@ pub(crate) fn reply_text_view(
             {
                 return crate::video::player(id, path, window, cx);
             }
+            let w = (REPLY_IMAGE_WIDTH as f32)
+                .min((f32::from(window.viewport_size().width) - 48.).max(160.));
             let frame = div()
                 .id(id)
-                .w(px(REPLY_IMAGE_WIDTH as f32))
+                .w(px(w))
                 .max_w_full()
                 .rounded(px(10.))
                 .overflow_hidden()
@@ -207,13 +210,13 @@ pub(crate) fn reply_text_view(
                     // element otherwise takes the picture's pixel height and
                     // leaves it floating in a tall box.
                     let ratio = local_image_path(&image.src, &render_cwd)
-                        .and_then(|path| image_ratio(&path))
+                        .and_then(|path| crate::host::image_ratio(&path, image_thread.as_ref()))
                         .unwrap_or(1.);
-                    let w = REPLY_IMAGE_WIDTH as f32;
                     gpui_kit::img(local_images(render_cwd.clone(), image_thread.clone())(
                         &gpui_kit::SharedUri::from(image.src.clone()),
                     ))
                     .w(px(w))
+                    .max_w_full()
                     .h(px(w / ratio))
                     .object_fit(gpui_kit::ObjectFit::Contain)
                 });

@@ -15,8 +15,10 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    ErrorBody, ErrorCode, FileContent, FsRoot, Request, Response, ThreadId, Topic,
+    ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus, Request, Response, ThreadId,
+    ToolKind, Topic,
 };
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -110,6 +112,166 @@ fn real_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Undo `%XX` escapes in a `file://` URL path (leaving `+` literal).
+fn percent_decode_path(value: &str) -> Option<String> {
+    if !value.contains('%') {
+        return Some(value.to_owned());
+    }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Strip `file://` (decoding `%XX` escapes when present) from a path or URL.
+fn strip_file_url(raw: &str) -> std::borrow::Cow<'_, str> {
+    match raw.strip_prefix("file://") {
+        Some(rest) => percent_decode_path(rest)
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or(std::borrow::Cow::Borrowed(rest)),
+        None => std::borrow::Cow::Borrowed(raw),
+    }
+}
+
+/// Where a trailing `:12` or `:12:5` line suffix starts.
+fn line_suffix(path: &str) -> Option<usize> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (head, last) = path.rsplit_once(':')?;
+    if !digits(last) {
+        return None;
+    }
+    match head.rsplit_once(':') {
+        Some((prefix, line)) if digits(line) => Some(prefix.len()),
+        _ => Some(head.len()),
+    }
+}
+
+/// Whether `target` looks like a local path or `file://` URL rather than a
+/// web, mail, data or fragment link.
+fn is_local_target(target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() || target.starts_with('#') || target.starts_with("data:") {
+        return false;
+    }
+    if target.starts_with("file://") {
+        return true;
+    }
+    !target.contains("://") && !target.to_ascii_lowercase().starts_with("mailto:")
+}
+
+/// Local file/image targets referenced by Markdown links/images (`[…](target)`,
+/// `![…](target)`) or `<img src="target">` tags in an assistant message,
+/// skipping fenced code blocks and inline code spans.
+fn markdown_local_targets(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut rest = line;
+        let mut in_code = false;
+        while !rest.is_empty() {
+            if rest.starts_with('`') {
+                in_code = !in_code;
+                rest = &rest[1..];
+                continue;
+            }
+            if !in_code && rest.starts_with("](") {
+                let after = &rest[2..];
+                let dest = if let Some(inner) = after.strip_prefix('<') {
+                    inner.find(">)").map(|end| (&inner[..end], end + 4))
+                } else {
+                    after.find(')').map(|end| {
+                        let raw = after[..end].trim();
+                        let target = raw.split_whitespace().next().unwrap_or("");
+                        (target, end + 3)
+                    })
+                };
+                if let Some((target, advance)) = dest {
+                    if is_local_target(target) {
+                        out.push(target.to_owned());
+                    }
+                    rest = &rest[advance..];
+                    continue;
+                }
+            }
+            if !in_code
+                && rest.len() >= 4
+                && rest[..4].eq_ignore_ascii_case("<img")
+                && let Some(close) = rest.find('>')
+            {
+                let tag = &rest[..close + 1];
+                let lower = tag.to_ascii_lowercase();
+                if let Some(at) = lower.find(" src=") {
+                    let val = &tag[at + 5..];
+                    if let Some(quote) = val.chars().next().filter(|c| *c == '"' || *c == '\'')
+                        && let Some(end) = val[1..].find(quote)
+                    {
+                        let target = &val[1..1 + end];
+                        if is_local_target(target) {
+                            out.push(target.to_owned());
+                        }
+                    }
+                }
+                rest = &rest[close + 1..];
+                continue;
+            }
+            let ch = rest.chars().next().expect("non-empty");
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Resolve a file path referenced in a thread item to its canonical path on
+/// disk, refusing `..` components and non-files.
+fn resolve_referenced_file(raw: &str, cwd: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = strip_file_url(raw);
+    let no_frag = decoded
+        .split_once('#')
+        .map_or(decoded.as_ref(), |(head, _)| head);
+    let try_one = |candidate: &str| -> Option<PathBuf> {
+        let mut full = expand_tilde(candidate);
+        if !full.is_absolute() {
+            if cwd.is_empty() {
+                return None;
+            }
+            full = Path::new(cwd).join(full);
+        }
+        if full.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        let real = std::fs::canonicalize(&full).ok()?;
+        std::fs::metadata(&real)
+            .is_ok_and(|m| m.is_file())
+            .then_some(real)
+    };
+    try_one(no_frag).or_else(|| {
+        let at = line_suffix(no_frag)?;
+        try_one(&no_frag[..at])
+    })
+}
+
 /// `path` resolved (symlinks and all), if it lands inside one of `roots`.
 pub(crate) fn confine(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -173,8 +335,71 @@ impl Core {
         parents
     }
 
+    /// Files explicitly referenced by `thread_id`'s own timeline items:
+    /// attachments, tool images, completed file-read tool calls, and
+    /// links/images in assistant messages (never raw user message text).
+    ///
+    /// This lets remote/browser sessions display screenshots and artifacts
+    /// an agent wrote outside a project folder (e.g. `~/.gemini/.../brain/`
+    /// or `/tmp/`) without opening arbitrary disk reads.
+    fn thread_referenced_files(&self, thread_id: &ThreadId) -> HashSet<PathBuf> {
+        let Ok((Some(thread), items)) =
+            self.with_store(|s| Ok((s.thread(thread_id)?, s.items(thread_id)?)))
+        else {
+            return HashSet::new();
+        };
+        let cwd = thread.cwd;
+        let mut out = HashSet::new();
+        let mut record = |raw: &str| {
+            if let Some(real) = resolve_referenced_file(raw, &cwd) {
+                out.insert(real);
+            }
+        };
+        for item in &items {
+            match &item.body {
+                // Safe: `check_remote` blocks remote sessions from setting
+                // `Attachment.path`, so paths outside `attachments_dir` only
+                // come from a local desktop session or the daemon.
+                ItemBody::UserMessage { attachments, .. } => {
+                    for a in attachments {
+                        record(&a.path);
+                    }
+                }
+                ItemBody::ToolCall {
+                    tool_kind,
+                    input,
+                    images,
+                    is_error,
+                    ..
+                } => {
+                    for a in images {
+                        record(&a.path);
+                    }
+                    if *tool_kind == ToolKind::FileRead
+                        && item.status == ItemStatus::Completed
+                        && !*is_error
+                    {
+                        for key in ["file_path", "path", "Path", "notebook_path"] {
+                            if let Some(p) = input.get(key).and_then(|v| v.as_str()) {
+                                record(p);
+                            }
+                        }
+                    }
+                }
+                ItemBody::AssistantMessage { text } => {
+                    for target in markdown_local_targets(text) {
+                        record(&target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// A file by its path on this machine (`Request::ReadPath`). With
-    /// `confined`, only inside [`Core::readable_roots`].
+    /// `confined`, only inside [`Core::readable_roots`] or explicitly
+    /// referenced by `thread_id`'s own items.
     pub(crate) fn read_path(
         &self,
         path: &str,
@@ -187,24 +412,27 @@ impl Core {
         } else {
             None
         };
+        let mut referenced = None;
         let full = self
-            .file_at(path, thread_id, roots.as_deref())
+            .file_at(path, thread_id, roots.as_deref(), &mut referenced)
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such file"))?;
         self.read_file_at(&full, path, offset)
     }
 
     /// Where the file `path` names is, if it is one: `~`, `file://` and
-    /// paths relative to the thread's folder allowed; inside `roots` only,
-    /// when given. One answer for "outside" and "missing": a remote session
+    /// paths relative to the thread's folder allowed; inside `roots` (or
+    /// explicitly referenced by `thread_id`'s items) only, when `roots` is
+    /// given. One answer for "outside" and "missing": a remote session
     /// can't probe which files exist elsewhere.
     fn file_at(
         &self,
         path: &str,
         thread_id: Option<&ThreadId>,
         roots: Option<&[PathBuf]>,
+        referenced: &mut Option<HashSet<PathBuf>>,
     ) -> Option<PathBuf> {
-        let given = path.strip_prefix("file://").unwrap_or(path);
-        let mut full = expand_tilde(given);
+        let given = strip_file_url(path);
+        let mut full = expand_tilde(&given);
         if !full.is_absolute() {
             let thread = thread_id?;
             full = self
@@ -213,7 +441,22 @@ impl Core {
                 .join(full);
         }
         let full = match roots {
-            Some(roots) => confine(&full, roots)?,
+            Some(roots) => match confine(&full, roots) {
+                Some(real) => real,
+                None => {
+                    let thread = thread_id?;
+                    if full.components().any(|c| matches!(c, Component::ParentDir)) {
+                        return None;
+                    }
+                    let real = std::fs::canonicalize(&full).ok()?;
+                    let allowed =
+                        referenced.get_or_insert_with(|| self.thread_referenced_files(thread));
+                    if !allowed.contains(&real) {
+                        return None;
+                    }
+                    real
+                }
+            },
             None => full,
         };
         std::fs::metadata(&full)
@@ -223,7 +466,7 @@ impl Core {
 
     /// Resolve a file to preview in the daemon's browser as a `file://` URL.
     /// With `confined`, paths outside `root` (absolute or `~`) must stay
-    /// inside [`Core::readable_roots`].
+    /// inside [`Core::readable_roots`] or be referenced by the thread.
     pub(crate) fn preview_file_url(
         &self,
         root: &FsRoot,
@@ -243,8 +486,14 @@ impl Core {
             } else {
                 None
             };
-            self.file_at(rel_path, thread_id.as_ref(), roots.as_deref())
-                .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such file"))?
+            let mut referenced = None;
+            self.file_at(
+                rel_path,
+                thread_id.as_ref(),
+                roots.as_deref(),
+                &mut referenced,
+            )
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such file"))?
         } else {
             let (_, path) = self.resolve(root, rel_path)?;
             let meta = std::fs::metadata(&path)
@@ -299,7 +548,8 @@ impl Core {
     /// read. `None` for "outside" and "missing" alike.
     pub fn file_for_remote(&self, path: &str) -> Option<PathBuf> {
         let roots = self.readable_roots().ok()?;
-        self.file_at(path, None, Some(&roots))
+        let mut referenced = None;
+        self.file_at(path, None, Some(&roots), &mut referenced)
     }
 
     /// `Request::FilesExist`: which of `paths` are files (see
@@ -318,10 +568,14 @@ impl Core {
         } else {
             None
         };
+        let mut referenced = None;
         paths
             .iter()
             .take(loft_protocol::MAX_FILES_EXIST)
-            .map(|p| self.file_at(p, thread_id, roots.as_deref()).is_some())
+            .map(|p| {
+                self.file_at(p, thread_id, roots.as_deref(), &mut referenced)
+                    .is_some()
+            })
             .chain(std::iter::repeat(false))
             .take(paths.len())
             .collect()
@@ -339,9 +593,6 @@ impl Core {
             Request::Ping
             | Request::CreateChat { .. }
             | Request::CreateThread { .. }
-            | Request::SendMessage { .. }
-            | Request::Steer { .. }
-            | Request::Enqueue { .. }
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
@@ -435,6 +686,16 @@ impl Core {
             | Request::VoiceLiveFeed { .. }
             | Request::VoiceLiveFinish { .. }
             | Request::VoiceLiveCancel { .. } => Ok(()),
+
+            Request::SendMessage { attachments, .. }
+            | Request::Steer { attachments, .. }
+            | Request::Enqueue { attachments, .. } => {
+                if attachments.iter().any(|a| a.path.is_some()) {
+                    Err(forbidden("Attaching a file by path"))
+                } else {
+                    Ok(())
+                }
+            }
 
             Request::ChangeSetting { key, .. } => {
                 if remote_may_set(key) {
@@ -995,6 +1256,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_sessions_cannot_attach_files_by_path() {
+        let (f, thread_id) = fixture().await;
+        let secret = f.dir.path().join("secret.mp4");
+        std::fs::write(&secret, b"mp4").unwrap();
+        let att = loft_protocol::Attachment {
+            name: "secret.mp4".into(),
+            mime: "video/mp4".into(),
+            data: Default::default(),
+            path: Some(secret.to_string_lossy().into_owned()),
+        };
+        for req in [
+            Request::SendMessage {
+                thread_id: thread_id.clone(),
+                text: String::new(),
+                attachments: vec![att.clone()],
+            },
+            Request::Steer {
+                thread_id: thread_id.clone(),
+                text: String::new(),
+                attachments: vec![att.clone()],
+            },
+            Request::Enqueue {
+                thread_id,
+                text: String::new(),
+                attachments: vec![att],
+            },
+        ] {
+            assert!(is_forbidden(&remote(&f, req).await));
+        }
+    }
+
+    #[tokio::test]
     async fn settings_are_limited_and_secrets_hidden() {
         let (f, _) = fixture().await;
         let set = |key: &str, value: serde_json::Value| Request::ChangeSetting {
@@ -1483,5 +1776,173 @@ mod tests {
         assert!(f.core.preview_file_url(&root, &outside_str, true).is_err());
         let (_, local_url) = f.core.preview_file_url(&root, &outside_str, false).unwrap();
         assert!(local_url.starts_with("file://") && local_url.ends_with("/secret.html"));
+    }
+
+    #[tokio::test]
+    async fn thread_referenced_files_are_readable_remotely_without_widening_access() {
+        use loft_protocol::{AttachmentRef, Item, ItemId, TurnId};
+        let (f, thread) = fixture().await;
+        // A second thread in the same project: files referenced in `thread`
+        // must not become readable through `other_thread`.
+        let Response::Thread {
+            thread: other_thread,
+        } = f
+            .core
+            .handle(Request::CreateThread {
+                project_id: f.project_id.clone(),
+                harness: HarnessId(HarnessId::FAKE.into()),
+                title: Some("other".into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+
+        // Outside every project/worktree/attachments folder (like an agent's
+        // brain/scratch folder or `/tmp`).
+        let brain = tempfile::tempdir().unwrap();
+        let read_shot = brain.path().join("screen_now.png");
+        let reply_shot = brain.path().join("game_screenshot.png");
+        let space_dir = brain.path().join("Application Support");
+        std::fs::create_dir_all(&space_dir).unwrap();
+        let linked_log = space_dir.join("ultra_run.json");
+        let attached_clip = brain.path().join("clip.mov");
+        let sibling_secret = brain.path().join("secret.txt");
+        let user_prompt_secret = brain.path().join("prompt_secret.txt");
+        let failed_read_secret = brain.path().join("failed_read.png");
+        for (path, bytes) in [
+            (&read_shot, b"screen".as_slice()),
+            (&reply_shot, b"game"),
+            (&linked_log, b"{}"),
+            (&attached_clip, b"mov"),
+            (&sibling_secret, b"nope"),
+            (&user_prompt_secret, b"nope2"),
+            (&failed_read_secret, b"nope3"),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        let turn_id = TurnId::new();
+        let make_item = |ordinal: u64, status: ItemStatus, body: ItemBody| Item {
+            id: ItemId::new(),
+            thread_id: thread.clone(),
+            turn_id: Some(turn_id.clone()),
+            ordinal,
+            status,
+            body,
+            parent_id: None,
+            started_at_ms: Some(0),
+            updated_at_ms: 0,
+        };
+        let encoded_log = format!(
+            "file://{}",
+            linked_log.to_string_lossy().replace(' ', "%20")
+        );
+        let items = vec![
+            make_item(
+                1,
+                ItemStatus::Completed,
+                ItemBody::UserMessage {
+                    // A stolen remote session can send arbitrary text; raw
+                    // user message text must never unlock files outside roots.
+                    text: format!(
+                        "![sneak]({}) [also](file://{})",
+                        user_prompt_secret.display(),
+                        user_prompt_secret.display()
+                    ),
+                    // Stored attachments are daemon-validated (remote cannot
+                    // set `Attachment.path`), so desktop-attached paths work.
+                    attachments: vec![AttachmentRef {
+                        name: "clip.mov".into(),
+                        mime: "video/quicktime".into(),
+                        path: attached_clip.to_string_lossy().into_owned(),
+                    }],
+                },
+            ),
+            make_item(
+                2,
+                ItemStatus::Completed,
+                ItemBody::ToolCall {
+                    tool: "Read".into(),
+                    tool_kind: ToolKind::FileRead,
+                    title: "Read screenshot".into(),
+                    input: serde_json::json!({ "Path": read_shot.to_string_lossy() }),
+                    output: Some("ok".into()),
+                    is_error: false,
+                    images: Vec::new(),
+                },
+            ),
+            make_item(
+                3,
+                ItemStatus::Completed,
+                ItemBody::ToolCall {
+                    tool: "Read".into(),
+                    tool_kind: ToolKind::FileRead,
+                    title: "Failed read".into(),
+                    input: serde_json::json!({ "Path": failed_read_secret.to_string_lossy() }),
+                    output: Some("denied".into()),
+                    is_error: true,
+                    images: Vec::new(),
+                },
+            ),
+            make_item(
+                4,
+                ItemStatus::Completed,
+                ItemBody::AssistantMessage {
+                    text: format!(
+                        "![shot]({})\n\nSee [log]({encoded_log}).",
+                        reply_shot.display()
+                    ),
+                },
+            ),
+        ];
+        f.core
+            .with_store(|s| {
+                for item in &items {
+                    s.snapshot_item(item)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // All four legitimately referenced files are readable for `thread`.
+        for (path, expected) in [
+            (
+                read_shot.to_string_lossy().into_owned(),
+                b"screen".as_slice(),
+            ),
+            (reply_shot.to_string_lossy().into_owned(), b"game"),
+            (linked_log.to_string_lossy().into_owned(), b"{}"),
+            (encoded_log.clone(), b"{}"),
+            (attached_clip.to_string_lossy().into_owned(), b"mov"),
+        ] {
+            let Response::File { file } = remote(&f, read(&path, Some(&thread))).await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(file.bytes.0, expected, "{path}");
+        }
+
+        // Unreferenced sibling, user-text-only path, failed tool read, and
+        // cross-thread / threadless requests remain refused as NotFound.
+        for req in [
+            read(sibling_secret.to_string_lossy(), Some(&thread)),
+            read(user_prompt_secret.to_string_lossy(), Some(&thread)),
+            read(failed_read_secret.to_string_lossy(), Some(&thread)),
+            read(reply_shot.to_string_lossy(), Some(&other_thread.id)),
+            read(reply_shot.to_string_lossy(), None),
+            read(
+                format!(
+                    "{}/../{}",
+                    brain.path().display(),
+                    reply_shot.file_name().unwrap().to_string_lossy()
+                ),
+                Some(&thread),
+            ),
+        ] {
+            let err = remote(&f, req).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotFound);
+        }
     }
 }

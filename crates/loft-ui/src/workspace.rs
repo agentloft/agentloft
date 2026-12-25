@@ -2967,14 +2967,33 @@ impl WorkspaceView {
                 }
             }
         }
-        // Its images are the daemon's by now: read them back.
+        // Its images are the daemon's by now: read them back. On a local
+        // desktop session, non-image files (including large videos) stay
+        // path-backed instead of streaming back through `ReadPath`.
         let Some(client) = self.store.read(cx).client() else {
             return;
         };
+        let allow_local_paths = !self.store.read(cx).is_elsewhere();
         let thread_id = thread_id.clone();
         cx.spawn(async move |this, cx| {
             let mut images = Vec::new();
             for a in q.attachments {
+                if allow_local_paths && !a.is_image() {
+                    let path = std::path::PathBuf::from(&a.path);
+                    let check = path.clone();
+                    let ok = cx
+                        .background_executor()
+                        .spawn(async move {
+                            std::fs::metadata(&check)
+                                .map(|m| m.is_file())
+                                .unwrap_or(false)
+                        })
+                        .await;
+                    if ok {
+                        images.push(crate::attachments::PendingImage::local_file(a.name, path));
+                        continue;
+                    }
+                }
                 let mut data = Vec::new();
                 loop {
                     let part = client
@@ -3571,23 +3590,43 @@ impl WorkspaceView {
     ) {
         let list = self.attachments.entry(thread_id.clone()).or_default();
         let room = crate::attachments::MAX_IMAGES.saturating_sub(list.len());
+        let dropped = images.len().saturating_sub(room);
         list.extend(images.into_iter().take(room));
+        if dropped > 0 {
+            self.store.update(cx, |s, cx| {
+                s.toast_error(
+                    format!(
+                        "At most {} attachments per message.",
+                        crate::attachments::MAX_IMAGES
+                    ),
+                    cx,
+                );
+            });
+        }
         cx.notify();
     }
 
-    /// Attach dropped or picked files (images, PDFs, any file), read off-thread.
+    /// Attach dropped or picked files (images, PDFs, videos, any file), read off-thread.
     fn attach_paths(
         &mut self,
         thread_id: ThreadId,
         paths: Vec<std::path::PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let allow_local_paths = !self.store.read(cx).is_elsewhere();
         cx.spawn(async move |this, cx| {
-            let images = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { crate::attachments::read_paths(&paths) })
+                .spawn(async move { crate::attachments::read_paths(&paths, allow_local_paths) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.add_images(&thread_id, images, cx));
+            let _ = this.update(cx, |this, cx| {
+                if !result.attached.is_empty() {
+                    this.add_images(&thread_id, result.attached, cx);
+                }
+                if let Some(msg) = crate::attachments::skipped_message(&result.skipped) {
+                    this.store.update(cx, |s, cx| s.toast_error(msg, cx));
+                }
+            });
         })
         .detach();
     }
@@ -3596,10 +3635,15 @@ impl WorkspaceView {
         #[cfg(target_arch = "wasm32")]
         {
             cx.spawn(async move |this, cx| {
-                let images = crate::attachments::pick_images_web().await;
-                if !images.is_empty() {
-                    let _ = this.update(cx, |this, cx| this.add_images(&thread_id, images, cx));
-                }
+                let result = crate::attachments::pick_images_web().await;
+                let _ = this.update(cx, |this, cx| {
+                    if !result.attached.is_empty() {
+                        this.add_images(&thread_id, result.attached, cx);
+                    }
+                    if let Some(msg) = crate::attachments::skipped_message(&result.skipped) {
+                        this.store.update(cx, |s, cx| s.toast_error(msg, cx));
+                    }
+                });
             })
             .detach();
         }
