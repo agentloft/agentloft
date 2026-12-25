@@ -2242,7 +2242,7 @@ pub(crate) fn tool_pics(item: &Item, cwd: &str) -> Vec<crate::image_preview::Pic
     let thread = Some(item.thread_id.clone());
     let read = (*tool_kind == ToolKind::FileRead)
         .then(|| {
-            ["file_path", "path", "notebook_path"]
+            ["file_path", "path", "Path", "notebook_path"]
                 .iter()
                 .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
         })

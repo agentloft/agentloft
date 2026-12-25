@@ -349,6 +349,7 @@ mod imp {
             projects: HashMap<ProjectId, String>,
             images: HashMap<String, Picture>,
             image_bytes: usize,
+            generation: u64,
         }
 
         thread_local! {
@@ -365,14 +366,18 @@ mod imp {
         }
 
         pub fn set_client(host: &str, client: Option<Client>) {
-            with(|e| match client {
-                Some(client) => {
-                    e.clients.insert(host.to_owned(), client);
-                    // What failed while it was away may load now.
-                    e.images.retain(|_, p| !matches!(p, Picture::Missing));
-                }
-                None => {
-                    e.clients.remove(host);
+            with(|e| {
+                e.generation = e.generation.wrapping_add(1);
+                // Drop failed or in-flight fetches so a disconnect race never
+                // pins a picture to `Missing` across reconnect.
+                e.images.retain(|_, p| matches!(p, Picture::Ready(..)));
+                match client {
+                    Some(client) => {
+                        e.clients.insert(host.to_owned(), client);
+                    }
+                    None => {
+                        e.clients.remove(host);
+                    }
                 }
             });
         }
@@ -450,7 +455,10 @@ mod imp {
             let (Some(client), Some(app)) = (client, with(|e| e.app.clone())) else {
                 return None;
             };
-            with(|e| e.images.insert(key.clone(), Picture::Loading));
+            let generation = with(|e| {
+                e.images.insert(key.clone(), Picture::Loading);
+                e.generation
+            });
             app.spawn(async move |cx| {
                 let picture = match client.request(request(0)).await {
                     Ok(Response::File { mut file }) => {
@@ -467,6 +475,7 @@ mod imp {
                             }
                         }
                         if file.truncated {
+                            tracing::warn!(path = %name.display(), size = file.size, "remote image exceeded fetch limit");
                             Picture::Missing
                         } else {
                             let name = if name.as_os_str().is_empty() {
@@ -488,9 +497,16 @@ mod imp {
                             }
                         }
                     }
-                    _ => Picture::Missing,
+                    Err(err) => {
+                        tracing::warn!(%err, path = %name.display(), "remote image fetch failed");
+                        Picture::Missing
+                    }
+                    Ok(_) => Picture::Missing,
                 };
-                with(|e| {
+                let updated = with(|e| {
+                    if !matches!(picture, Picture::Ready(..)) && e.generation != generation {
+                        return false;
+                    }
                     if let Picture::Ready(_, len, _) = &picture {
                         if e.image_bytes + len > MAX_IMAGE_BYTES {
                             e.images.retain(|_, p| !matches!(p, Picture::Ready(..)));
@@ -499,8 +515,11 @@ mod imp {
                         e.image_bytes += len;
                     }
                     e.images.insert(key, picture);
+                    true
                 });
-                cx.update(|cx| cx.refresh_windows());
+                if updated {
+                    cx.update(|cx| cx.refresh_windows());
+                }
             })
             .detach();
             None
@@ -563,6 +582,7 @@ mod imp {
         app: Option<gpui_kit::AsyncApp>,
         images: HashMap<String, Picture>,
         image_bytes: usize,
+        generation: u64,
     }
 
     thread_local! {
@@ -809,10 +829,10 @@ mod imp {
     pub fn set_client(client: Option<Client>) {
         let connected = client.is_some();
         let already = with(|h| {
-            if connected {
-                // What failed before reconnect may load now.
-                h.images.retain(|_, p| !matches!(p, Picture::Missing));
-            }
+            h.generation = h.generation.wrapping_add(1);
+            // Drop failed or in-flight fetches so a disconnect race never pins
+            // a picture to `Missing` or `Loading` across reconnect.
+            h.images.retain(|_, p| matches!(p, Picture::Ready(..)));
             std::mem::replace(&mut h.client, client).is_some()
         });
         if !connected || already {
@@ -860,7 +880,10 @@ mod imp {
         let (Some(client), Some(app)) = with(|h| (h.client.clone(), h.app.clone())) else {
             return None;
         };
-        with(|h| h.images.insert(key.clone(), Picture::Loading));
+        let generation = with(|h| {
+            h.images.insert(key.clone(), Picture::Loading);
+            h.generation
+        });
         app.spawn(async move |cx| {
             let picture = match client.request(request(0)).await {
                 Ok(Response::File { mut file }) => {
@@ -877,6 +900,7 @@ mod imp {
                         }
                     }
                     if file.truncated {
+                        tracing::warn!(path = %name.display(), size = file.size, "remote image exceeded fetch limit");
                         Picture::Missing
                     } else {
                         // The daemon says where it found it (a project's icon).
@@ -899,9 +923,16 @@ mod imp {
                         }
                     }
                 }
-                _ => Picture::Missing,
+                Err(err) => {
+                    tracing::warn!(%err, path = %name.display(), "remote image fetch failed");
+                    Picture::Missing
+                }
+                Ok(_) => Picture::Missing,
             };
-            with(|h| {
+            let updated = with(|h| {
+                if !matches!(picture, Picture::Ready(..)) && h.generation != generation {
+                    return false;
+                }
                 if let Picture::Ready(_, len, _) = &picture {
                     if h.image_bytes + len > MAX_IMAGE_BYTES {
                         h.images.retain(|_, p| !matches!(p, Picture::Ready(..)));
@@ -910,8 +941,11 @@ mod imp {
                     h.image_bytes += len;
                 }
                 h.images.insert(key, picture);
+                true
             });
-            cx.update(|cx| cx.refresh_windows());
+            if updated {
+                cx.update(|cx| cx.refresh_windows());
+            }
         })
         .detach();
         None
