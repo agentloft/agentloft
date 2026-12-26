@@ -5317,16 +5317,20 @@ impl WorkspaceView {
                 let pr_badge = thread.pull_request.as_ref().map(|pr| {
                     crate::pull_request::badge(pr, thread.id.clone(), self.store.clone(), p)
                 });
+                // The names shrink together, each ending in "…": one that kept
+                // its full width would be drawn over its neighbours.
                 d.child(
                     h_flex()
-                        .flex_1()
+                        .flex_auto()
                         .min_w_0()
+                        .overflow_hidden()
                         .gap_1p5()
                         .text_sm()
                         .when(!narrow, |d| {
                             d.child(
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_color(p.muted_foreground)
                                     .child(crate::settings::selectable(project)),
                             )
@@ -5343,6 +5347,7 @@ impl WorkspaceView {
                 .when(!narrow, |d| {
                     d.child(
                         h_flex()
+                            .flex_none()
                             .gap_1()
                             .items_center()
                             .px_2()
@@ -7621,6 +7626,7 @@ fn icon_button(
     div()
         .id(ElementId::Name(id.into()))
         .size(px(26.))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
@@ -7659,6 +7665,7 @@ fn toggle_button(
     div()
         .id(id)
         .size(px(28.))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
@@ -7748,6 +7755,7 @@ pub(crate) fn mode_label(mode: Option<loft_protocol::PermissionMode>) -> &'stati
 
 fn chip_label(icon: IconName, label: impl Into<SharedString>, p: &Palette) -> AnyElement {
     h_flex()
+        .min_w_0()
         .gap_1()
         .items_center()
         .px_2()
@@ -7756,8 +7764,8 @@ fn chip_label(icon: IconName, label: impl Into<SharedString>, p: &Palette) -> An
         .text_xs()
         .text_color(p.muted_foreground)
         .hover(|d| d.bg(p.hover))
-        .child(Icon::new(icon).xsmall())
-        .child(label.into())
+        .child(Icon::new(icon).xsmall().flex_none())
+        .child(div().min_w_0().truncate().child(label.into()))
         .into_any_element()
 }
 
