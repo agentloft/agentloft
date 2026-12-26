@@ -890,6 +890,103 @@ impl RuntimeRequest {
     pub fn plan(&self) -> Option<&str> {
         self.detail.get("plan").and_then(|p| p.as_str())
     }
+
+    /// A secret request's details (`detail.secret`).
+    pub fn secret_prompt(&self) -> Option<SecretPrompt> {
+        self.detail
+            .get("secret")
+            .and_then(|s| serde_json::from_value(s.clone()).ok())
+    }
+}
+
+/// Default auto-delete timeout for ephemeral secret files (5 minutes).
+pub const DEFAULT_SECRET_TTL_SECONDS: u64 = 300;
+/// Minimum allowed auto-delete timeout for ephemeral secret files.
+pub const MIN_SECRET_TTL_SECONDS: u64 = 10;
+/// Maximum allowed auto-delete timeout for ephemeral secret files (1 hour).
+pub const MAX_SECRET_TTL_SECONDS: u64 = 3600;
+
+fn default_secret_ttl_seconds() -> u64 {
+    DEFAULT_SECRET_TTL_SECONDS
+}
+
+/// A secret string carried only between the UI and the daemon for out-of-band
+/// delivery. Never reveals its value in `Debug`, and zeroes its buffer on drop.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+    }
+}
+
+/// Where Agentloft writes a secret submitted out-of-band on the host machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretTarget {
+    /// A one-time private file under `<home>/run/secrets/` auto-deleted after
+    /// `ttl_seconds` (or sooner via `delete_secret`).
+    EphemeralFile {
+        #[serde(default = "default_secret_ttl_seconds")]
+        ttl_seconds: u64,
+    },
+    /// Write the secret directly to a specific file on the host.
+    File {
+        path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        append_newline: bool,
+    },
+    /// Set or update `env_key=...` inside a `.env`-style file on the host.
+    EnvFile { path: String, env_key: String },
+}
+
+impl Default for SecretTarget {
+    fn default() -> Self {
+        Self::EphemeralFile {
+            ttl_seconds: DEFAULT_SECRET_TTL_SECONDS,
+        }
+    }
+}
+
+/// Details of an open out-of-band secret request (`RequestKind::Secret`;
+/// stored under `detail.secret`). Never holds the secret value itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretPrompt {
+    /// Short name of the secret (e.g. "Production DB password").
+    pub label: String,
+    /// Why the agent needs it and how it will be used.
+    #[serde(default)]
+    pub reason: String,
+    /// Where Agentloft will write the secret on the host machine.
+    pub target: SecretTarget,
+    /// Exact resolved path on the host (for `File` / `EnvFile`), or the
+    /// private secrets directory (for `EphemeralFile`), shown to the user so
+    /// they can verify the destination before submitting.
+    #[serde(default)]
+    pub resolved_path: String,
 }
 
 /// One question an agent asks (`RequestKind::Question`; the request's
@@ -952,6 +1049,9 @@ pub enum RequestKind {
     /// Allow = approve, AllowSession = approve and accept edits, Deny =
     /// keep planning (with `RequestReply::message` as feedback).
     Plan,
+    /// The agent requests a secret delivered out-of-band on the host machine
+    /// (`detail.secret`). The secret never enters chat, logs, or model context.
+    Secret,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

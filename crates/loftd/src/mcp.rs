@@ -14,7 +14,8 @@ use anyhow::{Context as _, Result};
 use loft_client::Client;
 use loft_config::Paths;
 use loft_protocol::{
-    ClientKind, DiffScope, HarnessId, PermissionMode, ProjectId, ReadDetail, Request, Response,
+    ClientKind, DEFAULT_SECRET_TTL_SECONDS, DiffScope, HarnessId, MAX_SECRET_TTL_SECONDS,
+    MIN_SECRET_TTL_SECONDS, PermissionMode, ProjectId, ReadDetail, Request, Response, SecretTarget,
     ThreadId,
 };
 use serde_json::{Value, json};
@@ -146,7 +147,13 @@ Automations: `create_automation` has Agentloft start a new thread with a prompt 
 pauses and resumes), `run_automation` and `delete_automation` manage them. \
 `show_ui` shows a live page you write (HTML, CSS, JavaScript) in the chat: use it when something \
 is better seen or tried than read, such as results, a diagram, options to pick from, a small tool; \
-plain answers stay text.";
+plain answers stay text. \
+Secrets: never ask the user to paste passwords, API keys, or tokens into chat. Call \
+`request_secret` instead: Agentloft prompts the user with a masked input (on desktop and mobile \
+web) showing the exact host destination and writes the secret directly on the host machine \
+(`ephemeral_file`, `file`, or `env_file`) without ever putting the value into chat history, logs, \
+or your context. Read the file directly from local commands without printing its contents, and \
+call `delete_secret` to remove an ephemeral secret file as soon as you finish using it.";
 
 /// What `show_ui` tells agents: the whole component reference, since this
 /// is all they get to go on.
@@ -459,6 +466,58 @@ pub fn tools() -> Vec<Value> {
                 "scope": { "type": "string", "enum": ["last_turn", "thread", "working_tree", "origin"] }
             }),
             &[],
+        ),
+        tool(
+            "request_secret",
+            "Ask the user for a password, API key, or other secret securely out-of-band. Agentloft opens a masked password prompt in the desktop and mobile web UI clearly showing your label, reason, and exact host destination, then writes the submitted secret directly on the host machine with restricted permissions. The secret value is NEVER placed in chat history, transcripts, logs, or tool outputs. Returns only destination metadata (path and optional env_key). Consume the file directly from local commands (e.g. via stdin, file flag, or env loader) without printing its contents, and call delete_secret when done with an ephemeral file.",
+            json!({
+                "label": {
+                    "type": "string",
+                    "description": "Short human-readable name for the secret (e.g. \"Production DB password\", \"Stripe API key\")."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Why the secret is needed and what local command or file will use it."
+                },
+                "target": {
+                    "type": "string",
+                    "enum": ["ephemeral_file", "file", "env_file"],
+                    "default": "ephemeral_file",
+                    "description": "Where to write the secret on the host: `ephemeral_file` (default: private one-time file auto-deleted after ttl_seconds), `file` (write directly to `path`), or `env_file` (set/update `env_key` in a `.env`-style file at `path`)."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Required when target is `file` or `env_file`. Relative paths resolve against this thread's working directory."
+                },
+                "env_key": {
+                    "type": "string",
+                    "description": "Required when target is `env_file`. Valid env variable name (e.g. `OPENAI_API_KEY`)."
+                },
+                "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": MIN_SECRET_TTL_SECONDS,
+                    "maximum": MAX_SECRET_TTL_SECONDS,
+                    "default": DEFAULT_SECRET_TTL_SECONDS,
+                    "description": "For `ephemeral_file`: seconds before Agentloft automatically shreds and deletes the file."
+                },
+                "append_newline": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "For `file`: append a trailing newline when writing."
+                }
+            }),
+            &["label", "reason"],
+        ),
+        tool(
+            "delete_secret",
+            "Immediately shred and delete an ephemeral secret file previously created by `request_secret` once your local command has finished using it. Only removes files inside Agentloft's private ephemeral secrets directory.",
+            json!({
+                "path": {
+                    "type": "string",
+                    "description": "The exact `path` returned by `request_secret` for an `ephemeral_file` target."
+                }
+            }),
+            &["path"],
         ),
         // Page interaction (A)
         tool(
@@ -1015,9 +1074,25 @@ async fn call_tool(
             },
             from: Some(thread.clone()),
         },
+        "request_secret" => match parse_secret_request(thread, args) {
+            Ok(req) => req,
+            Err(msg) => return text_result(msg, true),
+        },
+        "delete_secret" => match args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(path) => Request::DeleteSecret {
+                path: path.to_owned(),
+            },
+            None => return text_result("path is required", true),
+        },
         other => return text_result(format!("unknown tool: {other}"), true),
     };
     match client.request(request).await {
+        Ok(Response::Ok) => text_result("ok", false),
         Ok(Response::Json { value }) => text_result(
             serde_json::to_string_pretty(&value).unwrap_or_default(),
             false,
@@ -1044,6 +1119,84 @@ async fn call_tool(
         Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
         Err(err) => text_result(err.message, true),
     }
+}
+
+/// Parse `request_secret` MCP arguments into a daemon [`Request::RequestSecret`].
+fn parse_secret_request(thread: &ThreadId, args: &Value) -> std::result::Result<Request, String> {
+    let label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "label is required".to_owned())?
+        .to_owned();
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let target_kind = args
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("ephemeral_file");
+    let target = match target_kind {
+        "ephemeral_file" => {
+            let ttl_seconds = args
+                .get("ttl_seconds")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+                })
+                .unwrap_or(DEFAULT_SECRET_TTL_SECONDS);
+            SecretTarget::EphemeralFile { ttl_seconds }
+        }
+        "file" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "path is required when target is `file`".to_owned())?
+                .to_owned();
+            let append_newline = args
+                .get("append_newline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            SecretTarget::File {
+                path,
+                append_newline,
+            }
+        }
+        "env_file" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "path is required when target is `env_file`".to_owned())?
+                .to_owned();
+            let env_key = args
+                .get("env_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "env_key is required when target is `env_file`".to_owned())?
+                .to_owned();
+            SecretTarget::EnvFile { path, env_key }
+        }
+        other => {
+            return Err(format!(
+                "unknown target `{other}` (expected ephemeral_file, file, or env_file)"
+            ));
+        }
+    };
+    Ok(Request::RequestSecret {
+        thread_id: thread.clone(),
+        label,
+        reason,
+        target,
+    })
 }
 
 /// `show_ui`: the daemon checks the page, loads it once in its browser and
@@ -2107,8 +2260,72 @@ mod tests {
             "browser_console",
             "browser_recording",
             "browser_emulate",
+            "request_secret",
+            "delete_secret",
         ] {
             assert!(names.iter().any(|n| n == name), "{name}");
         }
+    }
+
+    #[test]
+    fn secret_tools_parse_and_validate() {
+        let tid = ThreadId("t1".into());
+        assert!(parse_secret_request(&tid, &json!({})).is_err());
+
+        let eph = parse_secret_request(
+            &tid,
+            &json!({ "label": "DB password", "reason": "Run migration" }),
+        )
+        .unwrap();
+        assert_eq!(
+            eph,
+            Request::RequestSecret {
+                thread_id: tid.clone(),
+                label: "DB password".into(),
+                reason: "Run migration".into(),
+                target: SecretTarget::EphemeralFile {
+                    ttl_seconds: DEFAULT_SECRET_TTL_SECONDS,
+                },
+            }
+        );
+
+        let env = parse_secret_request(
+            &tid,
+            &json!({
+                "label": "API key",
+                "reason": "Configure local dev",
+                "target": "env_file",
+                "path": ".env.local",
+                "env_key": "STRIPE_KEY"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            env,
+            Request::RequestSecret {
+                thread_id: tid.clone(),
+                label: "API key".into(),
+                reason: "Configure local dev".into(),
+                target: SecretTarget::EnvFile {
+                    path: ".env.local".into(),
+                    env_key: "STRIPE_KEY".into(),
+                },
+            }
+        );
+
+        assert!(
+            parse_secret_request(
+                &tid,
+                &json!({ "label": "k", "reason": "r", "target": "env_file", "path": ".env" })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_secret_request(
+                &tid,
+                &json!({ "label": "k", "reason": "r", "target": "file" })
+            )
+            .is_err()
+        );
     }
 }

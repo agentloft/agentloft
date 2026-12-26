@@ -3125,6 +3125,7 @@ pub(crate) fn approval_card(
         ),
         RequestKind::Question => (format!("{agent} has a question"), None),
         RequestKind::Plan => (format!("{agent} has a plan"), None),
+        RequestKind::Secret => (format!("{agent} requests a secret"), None),
         RequestKind::ToolApproval => match pick("command") {
             Some(cmd) => (
                 format!("Allow {agent} to run this command?"),

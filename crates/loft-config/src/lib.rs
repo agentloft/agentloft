@@ -143,6 +143,12 @@ impl Paths {
         self.home.join("web")
     }
 
+    /// Ephemeral out-of-band secrets submitted by the user for local commands
+    /// (private, 0700 on Unix; swept on daemon startup).
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.run_dir().join("secrets")
+    }
+
     /// Create the directory layout. `run/` is private (0700).
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [&self.home, &self.logs_dir(), &self.backups_dir()] {

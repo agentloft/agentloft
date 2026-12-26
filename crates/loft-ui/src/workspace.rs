@@ -8152,6 +8152,7 @@ fn waiting_label(
     match kind {
         Some(loft_protocol::RequestKind::Question) => "Answer",
         Some(loft_protocol::RequestKind::Plan) => "Review plan",
+        Some(loft_protocol::RequestKind::Secret) => "Enter secret",
         // A browser tab handed over (ADR-0017 §9).
         None if thread.handover.is_some() => "In the browser",
         _ => "Approve",

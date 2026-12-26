@@ -1784,6 +1784,9 @@ impl AppStore {
                     (Some(loft_protocol::RequestKind::Plan), _) => {
                         format!("{agent} has a plan for you")
                     }
+                    (Some(loft_protocol::RequestKind::Secret), _) => {
+                        format!("{agent} requests a secret")
+                    }
                     (None, Some(reason)) => format!("{agent} needs you in the browser: {reason}"),
                     _ => format!("{agent} needs your approval"),
                 }
@@ -3222,6 +3225,38 @@ impl AppStore {
             cx,
             |_, _, _| {},
         );
+    }
+
+    /// Submit (or cancel) an out-of-band secret request. The value goes
+    /// straight to the daemon for host-side delivery and never enters chat
+    /// history, transcripts, or logs.
+    pub fn submit_secret(
+        &mut self,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        value: Option<loft_protocol::SecretString>,
+        cx: &mut Context<Self>,
+        on_result: impl FnOnce(Result<(), String>, &mut AsyncApp) + 'static,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let fut = client.request(Request::SubmitSecret {
+            thread_id,
+            request_id,
+            value,
+        });
+        cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match fut.await {
+                Ok(_) => on_result(Ok(()), cx),
+                Err(err) => {
+                    let msg = err.message.clone();
+                    let _ = this.update(cx, |store, cx| store.fail(err.message, cx));
+                    on_result(Err(msg), cx);
+                }
+            },
+        )
+        .detach();
     }
 }
 

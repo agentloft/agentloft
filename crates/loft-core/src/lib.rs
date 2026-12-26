@@ -19,6 +19,7 @@ mod prompts;
 mod pull_requests;
 mod remote;
 mod scripts;
+mod secrets;
 mod settings;
 mod suggestions;
 mod terminals;
@@ -206,6 +207,8 @@ pub struct CoreOptions {
     pub config_file: Option<PathBuf>,
     /// Where uploaded attachments are stored (`~/.agentloft/attachments`).
     pub attachments_dir: PathBuf,
+    /// Where ephemeral out-of-band secrets are written (`~/.agentloft/run/secrets`).
+    pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
@@ -235,6 +238,7 @@ impl Default for CoreOptions {
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
             config_file: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
+            secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
@@ -1250,6 +1254,7 @@ impl Core {
     /// Crash recovery (PLAN §5.6): turns left running become interrupted,
     /// open approvals expire, streaming items are closed, threads go idle.
     pub fn recover(&self) -> CoreResult<usize> {
+        secrets::sweep_secrets_dir(&self.opts.secrets_dir);
         let (turns, requests, items, threads) = self.with_store(|s| {
             Ok((
                 s.running_turns()?,
@@ -2464,6 +2469,56 @@ impl Core {
                 self.ask_agent(&thread_id, title, reason).await?;
                 Ok(Response::Ok)
             }
+            Request::RequestSecret {
+                thread_id,
+                label,
+                reason,
+                target,
+            } => {
+                let thread = self.load_thread(&thread_id)?;
+                let prompt = secrets::validate_and_resolve(
+                    label,
+                    reason,
+                    target,
+                    &thread.cwd,
+                    &self.opts.secrets_dir,
+                )?;
+                let handle = self.thread_handle(&thread_id)?;
+                let (tx, rx) = oneshot::channel();
+                handle
+                    .send(ThreadCmd::AskSecret {
+                        prompt,
+                        decided: tx,
+                    })
+                    .map_err(|_| internal("thread actor stopped"))?;
+                match rx.await {
+                    Ok(Ok(value)) => Ok(Response::Json { value }),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(ErrorBody::new(
+                        ErrorCode::Forbidden,
+                        "The secret request expired before the user answered.",
+                    )),
+                }
+            }
+            Request::SubmitSecret {
+                thread_id,
+                request_id,
+                value,
+            } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::SubmitSecret {
+                    request_id,
+                    value,
+                    reply,
+                })
+                .await
+            }
+            Request::DeleteSecret { path } => {
+                let secrets_dir = self.opts.secrets_dir.clone();
+                tokio::task::spawn_blocking(move || secrets::delete_ephemeral(&secrets_dir, &path))
+                    .await
+                    .map_err(internal)??;
+                Ok(Response::Ok)
+            }
             Request::ListAutomations => Ok(Response::Json {
                 value: self.automations_json()?,
             }),
@@ -2924,6 +2979,7 @@ impl Core {
     pub async fn shutdown(&self) {
         self.terminals.shutdown();
         self.pages.shutdown().await;
+        secrets::sweep_secrets_dir(&self.opts.secrets_dir);
         let handles: Vec<ThreadHandle> = lock(&self.threads).drain().map(|(_, h)| h).collect();
         let mut waits = Vec::new();
         for h in handles {

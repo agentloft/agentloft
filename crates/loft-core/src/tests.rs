@@ -19,6 +19,7 @@ fn fixture() -> Fixture {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             flush_interval: Duration::from_millis(20),
+            secrets_dir: dir.path().join("secrets"),
             ..Default::default()
         },
     );
@@ -1478,6 +1479,7 @@ async fn revert_turn_restores_files_and_tells_the_agent() {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             flush_interval: Duration::from_millis(20),
+            secrets_dir: dir.path().join("secrets"),
             ..Default::default()
         },
     );
@@ -2981,6 +2983,7 @@ async fn a_failed_turn_holds_the_queue_and_a_restart_keeps_it() {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             flush_interval: Duration::from_millis(20),
+            secrets_dir: f._dir.path().join("secrets"),
             ..Default::default()
         },
     );
@@ -3781,6 +3784,202 @@ async fn an_agents_ask_waits_for_the_person() {
     };
     let (stopped, _) = tokio::join!(ask(), stop);
     assert_eq!(stopped.unwrap_err().code, ErrorCode::Forbidden);
+}
+
+/// Out-of-band secret delivery: prompts even in FullAccess, writes directly to
+/// disk, never leaks the secret into tool responses, event broadcasts, thread
+/// snapshots, transcripts, or the SQLite database file.
+#[tokio::test]
+async fn a_secret_request_delivers_out_of_band_without_leaking() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    // Even FullAccess must still prompt the user for a secret.
+    f.core
+        .handle(Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(PermissionMode::FullAccess),
+        })
+        .await
+        .unwrap();
+
+    let mut bus = f.core.subscribe();
+    let canary = "s3cr3t-canary-99887766";
+
+    // 1. Ephemeral file delivery + delete_secret.
+    let ask_ephemeral = f.core.handle(Request::RequestSecret {
+        thread_id: thread.id.clone(),
+        label: "Staging DB password".into(),
+        reason: "Run schema migration".into(),
+        target: loft_protocol::SecretTarget::EphemeralFile { ttl_seconds: 120 },
+    });
+    let submit_ephemeral = async {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        let (_, _, _, reqs) = thread_snapshot(&f.core, &thread.id);
+        let open = reqs
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Open)
+            .expect("open secret request");
+        assert_eq!(open.kind, loft_protocol::RequestKind::Secret);
+        let prompt = open.secret_prompt().expect("secret prompt detail");
+        assert_eq!(prompt.label, "Staging DB password");
+        assert_eq!(prompt.reason, "Run schema migration");
+
+        // RespondRequest AllowOnce is refused for secret prompts.
+        let bad = f
+            .core
+            .handle(Request::RespondRequest {
+                thread_id: thread.id.clone(),
+                request_id: open.id.clone(),
+                decision: DecisionKind::AllowOnce,
+                reply: None,
+            })
+            .await;
+        assert_eq!(bad.unwrap_err().code, ErrorCode::BadRequest);
+
+        f.core
+            .handle(Request::SubmitSecret {
+                thread_id: thread.id.clone(),
+                request_id: open.id,
+                value: Some(loft_protocol::SecretString::new(canary)),
+            })
+            .await
+            .unwrap();
+    };
+    let (resp, _) = tokio::join!(ask_ephemeral, submit_ephemeral);
+    let Response::Json { value } = resp.unwrap() else {
+        panic!("expected Json metadata");
+    };
+    assert_eq!(value["status"], "provided");
+    assert_eq!(value["target"]["kind"], "ephemeral_file");
+    assert!(!value.to_string().contains(canary));
+    let secret_path = value["target"]["path"].as_str().unwrap().to_owned();
+    assert_eq!(std::fs::read_to_string(&secret_path).unwrap(), canary);
+
+    f.core
+        .handle(Request::DeleteSecret {
+            path: secret_path.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&secret_path).exists());
+
+    // 2. Env file delivery.
+    let ask_env = f.core.handle(Request::RequestSecret {
+        thread_id: thread.id.clone(),
+        label: "API key".into(),
+        reason: "Configure local env".into(),
+        target: loft_protocol::SecretTarget::EnvFile {
+            path: ".env.local".into(),
+            env_key: "MY_API_KEY".into(),
+        },
+    });
+    let submit_env = async {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        let (_, _, _, reqs) = thread_snapshot(&f.core, &thread.id);
+        let open = reqs
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Open)
+            .expect("open env secret request");
+        let prompt = open.secret_prompt().unwrap();
+        assert!(prompt.resolved_path.ends_with(".env.local"));
+        f.core
+            .handle(Request::SubmitSecret {
+                thread_id: thread.id.clone(),
+                request_id: open.id,
+                value: Some(loft_protocol::SecretString::new(canary)),
+            })
+            .await
+            .unwrap();
+    };
+    let (env_resp, _) = tokio::join!(ask_env, submit_env);
+    let Response::Json { value: env_meta } = env_resp.unwrap() else {
+        panic!("expected Json");
+    };
+    assert_eq!(env_meta["target"]["env_key"], "MY_API_KEY");
+    assert!(!env_meta.to_string().contains(canary));
+    let env_contents = std::fs::read_to_string(f._dir.path().join(".env.local")).unwrap();
+    assert!(env_contents.contains(&format!("MY_API_KEY={canary}")));
+
+    // 3. Cancel returns Forbidden and writes nothing.
+    let cancel_file = f._dir.path().join("never-written.txt");
+    let ask_cancel = f.core.handle(Request::RequestSecret {
+        thread_id: thread.id.clone(),
+        label: "Token".into(),
+        reason: "Test cancel".into(),
+        target: loft_protocol::SecretTarget::File {
+            path: "never-written.txt".into(),
+            append_newline: false,
+        },
+    });
+    let do_cancel = async {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        let (_, _, _, reqs) = thread_snapshot(&f.core, &thread.id);
+        let open = reqs
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Open)
+            .unwrap();
+        f.core
+            .handle(Request::SubmitSecret {
+                thread_id: thread.id.clone(),
+                request_id: open.id,
+                value: None,
+            })
+            .await
+            .unwrap();
+    };
+    let (canceled, _) = tokio::join!(ask_cancel, do_cancel);
+    assert_eq!(canceled.unwrap_err().code, ErrorCode::Forbidden);
+    assert!(!cancel_file.exists());
+
+    // 4. Zero-leak audit: check events, snapshot, transcript, and raw SQLite DB.
+    while let Ok(msg) = bus.try_recv() {
+        if let BusMsg::Event(env) = msg {
+            let serialized = serde_json::to_string(&env).unwrap();
+            assert!(!serialized.contains(canary), "leaked in event bus");
+        }
+    }
+    let (t, turns, items, reqs) = thread_snapshot(&f.core, &thread.id);
+    assert!(
+        !serde_json::to_string(&(&t, &turns, &items, &reqs))
+            .unwrap()
+            .contains(canary)
+    );
+    let Response::Text { text: transcript } = f
+        .core
+        .handle(Request::ReadThread {
+            thread_id: thread.id.clone(),
+            detail: loft_protocol::ReadDetail::Full,
+            from: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Text");
+    };
+    assert!(!transcript.contains(canary));
+    let db_bytes = std::fs::read(&f.db).unwrap();
+    assert!(
+        !db_bytes
+            .windows(canary.len())
+            .any(|w| w == canary.as_bytes()),
+        "secret leaked into SQLite database!"
+    );
+
+    // 5. Startup recovery sweeps leftover ephemeral secret files.
+    let stale = f._dir.path().join("secrets/secret-stale-test");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, "old-secret").unwrap();
+    f.core.recover().unwrap();
+    assert!(!stale.exists());
 }
 
 /// An icon is copied into Agentloft's home, where browser sessions can read

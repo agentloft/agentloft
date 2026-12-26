@@ -602,6 +602,7 @@ impl Core {
             | Request::PlanLimits { .. }
             | Request::StopSubagent { .. }
             | Request::RespondRequest { .. }
+            | Request::SubmitSecret { .. }
             | Request::SetPermissionMode { .. }
             | Request::SetModel { .. }
             | Request::SetEffort { .. }
@@ -822,7 +823,9 @@ impl Core {
             | Request::ThreadOutcome { .. }
             | Request::ListThreads { .. }
             | Request::ReadThread { .. }
-            | Request::AgentApproval { .. } => Err(forbidden("That request")),
+            | Request::AgentApproval { .. }
+            | Request::RequestSecret { .. }
+            | Request::DeleteSecret { .. } => Err(forbidden("That request")),
         }
     }
 
@@ -990,6 +993,7 @@ mod tests {
                 config_file: Some(home.join("config.toml")),
                 attachments_dir: home.join("attachments"),
                 projects_dir: home.join("projects"),
+                secrets_dir: home.join("run/secrets"),
                 ..Default::default()
             },
         );
@@ -1593,6 +1597,15 @@ mod tests {
                 title: "remove a project".into(),
                 reason: String::new(),
             },
+            Request::RequestSecret {
+                thread_id: ThreadId("t".into()),
+                label: "pw".into(),
+                reason: "why".into(),
+                target: loft_protocol::SecretTarget::default(),
+            },
+            Request::DeleteSecret {
+                path: "/tmp/secret-1".into(),
+            },
         ] {
             let r = remote(&f, req.clone()).await;
             assert!(is_forbidden(&r), "{req:?}: {r:?}");
@@ -1610,6 +1623,67 @@ mod tests {
             .await
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn a_remote_session_can_submit_secrets_but_cannot_read_secret_files() {
+        let (f, thread) = fixture().await;
+        let ask = f.core.handle(Request::RequestSecret {
+            thread_id: thread.clone(),
+            label: "SSH passphrase".into(),
+            reason: "Unlock deploy key".into(),
+            target: loft_protocol::SecretTarget::EphemeralFile { ttl_seconds: 120 },
+        });
+        let submit = async {
+            // Wait until the secret request is open.
+            let open_id = loop {
+                if let loft_protocol::Snapshot::Thread { requests, .. } =
+                    f.core.snapshot(&Topic::Thread(thread.clone())).unwrap()
+                    && let Some(req) = requests
+                        .into_iter()
+                        .find(|r| r.status == loft_protocol::RequestStatus::Open)
+                {
+                    break req.id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            remote(
+                &f,
+                Request::SubmitSecret {
+                    thread_id: thread.clone(),
+                    request_id: open_id,
+                    value: Some(loft_protocol::SecretString::new("mobile-submitted-pass")),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (resp, _) = tokio::join!(ask, submit);
+        let Response::Json { value } = resp.unwrap() else {
+            panic!("expected Json");
+        };
+        let path = value["target"]["path"].as_str().unwrap().to_owned();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "mobile-submitted-pass"
+        );
+
+        // A remote browser session cannot read back the ephemeral secret file.
+        let read_back = remote(
+            &f,
+            Request::ReadPath {
+                path: path.clone(),
+                thread_id: Some(thread.clone()),
+                offset: 0,
+            },
+        )
+        .await;
+        assert!(
+            read_back.is_err(),
+            "remote session must not read ephemeral secrets: {read_back:?}"
+        );
+
+        f.core.handle(Request::DeleteSecret { path }).await.unwrap();
     }
 
     #[tokio::test]

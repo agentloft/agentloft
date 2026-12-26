@@ -209,7 +209,10 @@ impl InboxPage {
             .iter()
             .rev()
             .find(|r| r.status == RequestStatus::Open)?;
-        if matches!(req.kind, RequestKind::Question | RequestKind::Plan) {
+        if matches!(
+            req.kind,
+            RequestKind::Question | RequestKind::Plan | RequestKind::Secret
+        ) {
             return None;
         }
         Some((req.id.clone(), req.title.clone()))

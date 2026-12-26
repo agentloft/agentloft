@@ -174,6 +174,18 @@ pub(crate) enum ThreadCmd {
         landed: bool,
         reply: Reply,
     },
+    /// Agent asks the user for a secret out-of-band (`request_secret` MCP tool).
+    AskSecret {
+        prompt: loft_protocol::SecretPrompt,
+        decided: oneshot::Sender<CoreResult<serde_json::Value>>,
+    },
+    /// User submits (or cancels) a pending out-of-band secret request from
+    /// desktop or mobile web UI.
+    SubmitSecret {
+        request_id: RequestId,
+        value: Option<loft_protocol::SecretString>,
+        reply: Reply,
+    },
 }
 
 pub(crate) type ThreadHandle = mpsc::UnboundedSender<ThreadCmd>;
@@ -213,6 +225,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         requests: HashMap::new(),
         setup_asked: None,
         agent_asked: HashMap::new(),
+        secret_asked: HashMap::new(),
         handovers: 0,
         dirty: HashSet::new(),
     };
@@ -283,6 +296,15 @@ struct ThreadActor {
     /// key its request is filed under in `requests`: who waits for the
     /// answer.
     agent_asked: HashMap<String, oneshot::Sender<bool>>,
+    /// Pending out-of-band secret requests (`request_secret` MCP tool), by
+    /// their key in `requests`.
+    secret_asked: HashMap<
+        String,
+        (
+            loft_protocol::SecretPrompt,
+            oneshot::Sender<CoreResult<serde_json::Value>>,
+        ),
+    >,
     /// Browser tabs the agent handed the person that they haven't finished
     /// with (`ThreadCmd::Handover`).
     handovers: usize,
@@ -298,6 +320,8 @@ impl ThreadActor {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
+                        self.agent_asked.clear();
+                        self.secret_asked.clear();
                         self.stop_session().await;
                         let _ = done.send(());
                         return;
@@ -384,6 +408,18 @@ impl ThreadActor {
                 if let Err(err) = self.ask_agent(title, reason, decided) {
                     tracing::warn!(?err, "ask about an agent's action");
                 }
+            }
+            ThreadCmd::AskSecret { prompt, decided } => {
+                if let Err(err) = self.ask_secret(prompt, decided) {
+                    tracing::warn!(?err, "open secret request");
+                }
+            }
+            ThreadCmd::SubmitSecret {
+                request_id,
+                value,
+                reply,
+            } => {
+                let _ = reply.send(self.submit_secret(request_id, value));
             }
             ThreadCmd::SendMessage {
                 text,
@@ -1408,6 +1444,84 @@ impl ThreadActor {
         Ok(())
     }
 
+    /// Open a secret-entry card for an agent's `request_secret` MCP call.
+    fn ask_secret(
+        &mut self,
+        prompt: loft_protocol::SecretPrompt,
+        decided: oneshot::Sender<CoreResult<serde_json::Value>>,
+    ) -> CoreResult<()> {
+        let key = format!("agentloft-secret-{}", uuid::Uuid::new_v4());
+        let request = RuntimeRequest {
+            id: RequestId::new(),
+            thread_id: self.thread.id.clone(),
+            turn_id: self.turn_id(),
+            item_id: None,
+            kind: RequestKind::Secret,
+            title: format!("Secret: {}", prompt.label),
+            detail: serde_json::json!({ "secret": prompt }),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: now_ms(),
+            reply: None,
+        };
+        self.requests.insert(request.id.clone(), key.clone());
+        self.secret_asked.insert(key, (prompt, decided));
+        self.thread.status = ThreadStatus::WaitingApproval;
+        self.thread.updated_at_ms = now_ms();
+        self.core.commit(vec![
+            Event::RequestOpened { request },
+            Event::ThreadUpdated {
+                thread: self.thread.clone(),
+            },
+        ])?;
+        Ok(())
+    }
+
+    /// Deliver (or cancel) a pending secret request directly on the host.
+    /// Never puts the secret value into `RuntimeRequest`, events, SQLite, or logs.
+    fn submit_secret(
+        &mut self,
+        request_id: RequestId,
+        value: Option<loft_protocol::SecretString>,
+    ) -> CoreResult<Response> {
+        let native = self
+            .requests
+            .get(&request_id)
+            .cloned()
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "request is not open"))?;
+        let Some((prompt, decided)) = self.secret_asked.remove(&native) else {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "request is not a secret prompt",
+            ));
+        };
+        let Some(secret) = value else {
+            self.resolve_request(&native, Some(DecisionKind::Deny))?;
+            let _ = decided.send(Err(ErrorBody::new(
+                ErrorCode::Forbidden,
+                format!(
+                    "The user canceled the secret request ({}). Do not ask them to paste it in chat; ask how they would like to proceed.",
+                    prompt.label
+                ),
+            )));
+            return Ok(Response::Ok);
+        };
+        match crate::secrets::deliver_secret(&self.core.opts().secrets_dir, &prompt, &secret) {
+            Ok(meta) => {
+                self.resolve_request_with(&native, Some(DecisionKind::AllowOnce), None)?;
+                let _ = decided.send(Ok(meta));
+                Ok(Response::Ok)
+            }
+            Err(err) => {
+                // Keep the secret request open so the user sees the error and
+                // can retry or cancel.
+                self.secret_asked.insert(native, (prompt, decided));
+                Err(err)
+            }
+        }
+    }
+
     fn ask_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
         let request = RuntimeRequest {
             id: RequestId::new(),
@@ -1837,6 +1951,15 @@ impl ThreadActor {
             );
             let _ = decided.send(allowed);
             return Ok(Response::Ok);
+        }
+        if self.secret_asked.contains_key(&native) {
+            if matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop) {
+                return self.submit_secret(request_id, None);
+            }
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "secret requests must be answered with submit_secret",
+            ));
         }
         let session = self
             .session
@@ -2570,6 +2693,7 @@ impl ThreadActor {
         let open: Vec<String> = self.requests.drain().map(|(_, n)| n).collect();
         // Whoever waits on the agent's own asks hears no.
         self.agent_asked.clear();
+        self.secret_asked.clear();
         for native in open {
             if let Some(mut request) = self.find_open_request(&native)? {
                 request.status = RequestStatus::Expired;

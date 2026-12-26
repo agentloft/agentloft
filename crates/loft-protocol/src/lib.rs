@@ -891,6 +891,34 @@ pub enum Request {
         #[serde(default)]
         reason: String,
     },
+    /// An agent (Agentloft's MCP server, for thread `thread_id`) requests a
+    /// secret from the user out-of-band. Always prompts the user in the UI
+    /// (desktop or mobile web) and delivers the secret directly on the host
+    /// machine without ever putting the value into chat, logs, or LLM context.
+    /// Answers `Response::Json` with non-secret destination metadata.
+    RequestSecret {
+        thread_id: ThreadId,
+        label: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        target: SecretTarget,
+    },
+    /// Submit (or cancel) a pending [`RequestKind::Secret`] from the desktop
+    /// or mobile web UI. The secret is written directly to its approved host
+    /// target and never stored in chat history, transcripts, or logs.
+    SubmitSecret {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        /// `Some(secret)` to deliver out-of-band; `None` to cancel/decline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<SecretString>,
+    },
+    /// Delete an ephemeral secret file created by [`Request::RequestSecret`]
+    /// once local commands are finished consuming it (local MCP bridge only).
+    DeleteSecret {
+        path: String,
+    },
     // -- automations -------------------------------------------------------
     /// Every automation (`Response::Json`: a list of [`Automation`]s).
     ListAutomations,

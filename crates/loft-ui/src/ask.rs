@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use loft_protocol::{
     DecisionKind, Item, ItemBody, ItemStatus, Question, QuestionAnswer, RequestKind, RequestReply,
-    RequestStatus, RuntimeRequest,
+    RequestStatus, RuntimeRequest, SecretString, SecretTarget,
 };
 
 /// Claude's tool names for these (their tool calls get a record in the
@@ -28,7 +28,10 @@ pub(crate) const PLAN_TOOL: &str = "ExitPlanMode";
 
 /// A request answered through a form rather than approval buttons.
 pub(crate) fn is_form(req: &RuntimeRequest) -> bool {
-    matches!(req.kind, RequestKind::Question | RequestKind::Plan)
+    matches!(
+        req.kind,
+        RequestKind::Question | RequestKind::Plan | RequestKind::Secret
+    )
 }
 
 /// A tool call shown as a question/plan record rather than a tool line.
@@ -51,6 +54,13 @@ pub(crate) struct AskForm {
     other: Vec<Entity<InputState>>,
     /// Plan: what to change.
     feedback: Entity<InputState>,
+    /// Secret: masked out-of-band value (cleared immediately on submit/cancel).
+    secret_input: Entity<InputState>,
+    /// Secret: inline error if host delivery failed.
+    secret_error: Option<String>,
+    /// Clear `secret_input` on next render when submitted via keyboard shortcut
+    /// without a `Window` handle.
+    clear_secret_on_render: bool,
     /// Plan: shown at full height.
     expanded: bool,
     /// Answered; waiting for the request to close.
@@ -118,10 +128,36 @@ impl AskForm {
                 _ => {}
             }),
         );
-        // A question takes the keys (1–9, ↩) as it opens.
+        let secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Enter secret…")
+                .masked(true)
+        });
+        subs.push(
+            cx.subscribe_in(
+                &secret_input,
+                window,
+                |this, input, event, window, cx| match event {
+                    InputEvent::Change => {
+                        if this.secret_error.is_some() {
+                            this.secret_error = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !input.read(cx).value().is_empty() => {
+                        this.submit_secret(Some(window), cx);
+                    }
+                    _ => {}
+                },
+            ),
+        );
+        // A question takes the keys (1–9, ↩) as it opens; a secret form
+        // focuses the masked password field directly (on desktop).
         let focus = cx.focus_handle();
         if request.kind == RequestKind::Question {
             window.focus(&focus, cx);
+        } else if request.kind == RequestKind::Secret && !crate::theme::is_narrow(window) {
+            secret_input.update(cx, |s, cx| s.focus(window, cx));
         }
         Self {
             focus,
@@ -133,6 +169,9 @@ impl AskForm {
             current: 0,
             other,
             feedback,
+            secret_input,
+            secret_error: None,
+            clear_secret_on_render: false,
             expanded: false,
             sent: false,
             _subs: subs,
@@ -228,6 +267,17 @@ impl AskForm {
         if self.sent || !self.request.options.contains(&decision) {
             return;
         }
+        if self.request.kind == RequestKind::Secret {
+            match decision {
+                DecisionKind::AllowOnce | DecisionKind::AllowSession => {
+                    self.submit_secret(None, cx);
+                }
+                DecisionKind::Deny | DecisionKind::DenyAndStop => {
+                    self.cancel_secret(None, cx);
+                }
+            }
+            return;
+        }
         if self.request.kind == RequestKind::Question && decision == DecisionKind::AllowOnce {
             return self.submit(cx);
         }
@@ -252,6 +302,73 @@ impl AskForm {
         let (thread_id, request_id) = (self.request.thread_id.clone(), self.request.id.clone());
         self.store.update(cx, |s, cx| {
             s.respond_with(thread_id, request_id, decision, reply, cx)
+        });
+        cx.notify();
+    }
+
+    fn submit_secret(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.sent {
+            return;
+        }
+        let raw = self.secret_input.read(cx).value().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        // Wipe the masked input immediately so the secret doesn't linger in UI state.
+        if let Some(window) = window {
+            self.secret_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        } else {
+            self.clear_secret_on_render = true;
+        }
+        self.sent = true;
+        self.secret_error = None;
+        let (thread_id, request_id) = (self.request.thread_id.clone(), self.request.id.clone());
+        let weak = cx.entity().downgrade();
+        self.store.update(cx, |s, cx| {
+            s.submit_secret(
+                thread_id,
+                request_id,
+                Some(SecretString::new(raw)),
+                cx,
+                move |res, cx| {
+                    if let Err(err) = res {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.sent = false;
+                            this.secret_error = Some(err);
+                            cx.notify();
+                        });
+                    }
+                },
+            );
+        });
+        cx.notify();
+    }
+
+    fn cancel_secret(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.sent {
+            return;
+        }
+        if let Some(window) = window {
+            self.secret_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        } else {
+            self.clear_secret_on_render = true;
+        }
+        self.sent = true;
+        self.secret_error = None;
+        let (thread_id, request_id) = (self.request.thread_id.clone(), self.request.id.clone());
+        let weak = cx.entity().downgrade();
+        self.store.update(cx, |s, cx| {
+            s.submit_secret(thread_id, request_id, None, cx, move |res, cx| {
+                if let Err(err) = res {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.sent = false;
+                        this.secret_error = Some(err);
+                        cx.notify();
+                    });
+                }
+            });
         });
         cx.notify();
     }
@@ -681,14 +798,252 @@ impl AskForm {
             .child(footer)
             .into_any_element()
     }
+
+    fn render_secret(&mut self, p: &Palette, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+        let id = self.request.id.clone();
+        let prompt = self.request.secret_prompt();
+        let label = prompt
+            .as_ref()
+            .map(|s| s.label.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.request.title.clone());
+        let reason = prompt
+            .as_ref()
+            .map(|s| s.reason.clone())
+            .unwrap_or_default();
+
+        // Describe the exact verified destination on the host machine.
+        let (dest_headline, dest_detail, env_badge) = match prompt.as_ref() {
+            Some(s) => match &s.target {
+                SecretTarget::EphemeralFile { ttl_seconds } => (
+                    format!(
+                        "Temporary private file (auto-deleted after {})",
+                        format_ttl(*ttl_seconds)
+                    ),
+                    if s.resolved_path.is_empty() {
+                        "Private runtime directory on host".to_owned()
+                    } else {
+                        format!("{}/secret-<one-time>", s.resolved_path)
+                    },
+                    None,
+                ),
+                SecretTarget::File { append_newline, .. } => (
+                    if *append_newline {
+                        "Local file on host (restricted permissions, with trailing newline)"
+                            .to_owned()
+                    } else {
+                        "Local file on host (restricted permissions)".to_owned()
+                    },
+                    s.resolved_path.clone(),
+                    None,
+                ),
+                SecretTarget::EnvFile { env_key, .. } => (
+                    "Environment variable in local file on host".to_owned(),
+                    s.resolved_path.clone(),
+                    Some(env_key.clone()),
+                ),
+            },
+            None => ("Local host destination".to_owned(), String::new(), None),
+        };
+
+        let top = h_flex()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(p.accent)
+                            .child(Icon::new(IconName::ShieldCheck).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(format!("{} requests a secret", self.agent)),
+                    ),
+            )
+            .child(
+                div()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(p.accent_soft)
+                    .text_color(p.accent)
+                    .text_xs()
+                    .child("Out-of-band"),
+            );
+
+        let heading = v_flex()
+            .px_0p5()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child(label),
+            )
+            .when(!reason.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(reason),
+                )
+            });
+
+        let target_box = v_flex()
+            .gap_1()
+            .p_2()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.muted)
+            .w_full()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child(dest_headline),
+                    )
+                    .when_some(env_badge, |d, key| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(p.elevated)
+                                .border_1()
+                                .border_color(p.border)
+                                .font_family(p.mono.clone())
+                                .text_xs()
+                                .text_color(p.accent)
+                                .child(key),
+                        )
+                    }),
+            )
+            .when(!dest_detail.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .font_family(p.mono.clone())
+                        .text_xs()
+                        .text_color(p.muted_foreground)
+                        .child(dest_detail),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(p.faint_foreground)
+                    .child(
+                        "Delivered directly on the host machine — never saved to chat history, \
+                         logs, or sent to the AI model.",
+                    ),
+            );
+
+        let has_value = !self.secret_input.read(cx).value().is_empty();
+        let input_row = div()
+            .w_full()
+            .min_w_0()
+            .child(Input::new(&self.secret_input).mask_toggle());
+
+        let submit_label = if narrow {
+            "Submit secret".to_owned()
+        } else {
+            format!(
+                "Submit secret  {}",
+                crate::keymap::display("secondary-enter")
+            )
+        };
+        let footer = h_flex()
+            .pt_1()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new(SharedString::from(format!("{id}-secret-cancel")))
+                    .label("Cancel")
+                    .ghost()
+                    .small()
+                    .disabled(self.sent)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_secret(Some(window), cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id}-secret-submit")))
+                    .label(submit_label)
+                    .primary()
+                    .small()
+                    .disabled(!has_value || self.sent)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_secret(Some(window), cx);
+                    })),
+            );
+
+        shell(p, "secret", &id)
+            .gap_2()
+            .child(top)
+            .child(heading)
+            .child(target_box)
+            .child(input_row)
+            .when_some(self.secret_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(p.danger_soft)
+                        .text_xs()
+                        .text_color(p.danger)
+                        .child(err),
+                )
+            })
+            .child(footer)
+            .into_any_element()
+    }
 }
 
 impl Render for AskForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.clear_secret_on_render {
+            self.clear_secret_on_render = false;
+            self.secret_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         let p = Palette::of(cx);
+        let narrow = crate::theme::is_narrow(window);
         let tall = (window.viewport_size().height * 0.6).max(px(300.));
         let body = match self.request.kind {
             RequestKind::Plan => self.render_plan(&p, tall, cx),
+            RequestKind::Secret => self.render_secret(&p, narrow, cx),
             _ => self.render_question(&p, cx),
         };
         div()
@@ -933,6 +1288,21 @@ pub(crate) fn render_record(
     col.into_any_element()
 }
 
+/// Human-friendly TTL duration for ephemeral secret files (e.g. `5m`, `30s`, `1h`).
+fn format_ttl(seconds: u64) -> String {
+    if seconds >= 3600 && seconds.is_multiple_of(3600) {
+        let h = seconds / 3600;
+        format!("{h} hr")
+    } else if seconds >= 60 && seconds.is_multiple_of(60) {
+        let m = seconds / 60;
+        format!("{m} min")
+    } else if seconds >= 60 {
+        format!("{} min {} sec", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds} sec")
+    }
+}
+
 /// Strip a leading or trailing `"(Recommended)"` marker so it renders as a tag.
 fn split_recommended(label: &str) -> (String, bool) {
     if let Some(rest) = label.strip_suffix("(Recommended)") {
@@ -989,5 +1359,13 @@ mod tests {
             super::split_recommended("Postgres"),
             ("Postgres".into(), false)
         );
+    }
+
+    #[test]
+    fn format_ttl_reads_clearly() {
+        assert_eq!(super::format_ttl(30), "30 sec");
+        assert_eq!(super::format_ttl(300), "5 min");
+        assert_eq!(super::format_ttl(90), "1 min 30 sec");
+        assert_eq!(super::format_ttl(3600), "1 hr");
     }
 }

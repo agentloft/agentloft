@@ -107,6 +107,7 @@ impl Daemon {
                 projects_dir: paths.projects_dir(),
                 config_file: Some(paths.config_file()),
                 attachments_dir: paths.attachments_dir(),
+                secrets_dir: paths.secrets_dir(),
                 device_backends,
                 models_dir: paths.models_dir(),
                 // The same program as the MCP bridge: this daemon's own.
