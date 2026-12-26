@@ -111,6 +111,21 @@ const MIGRATIONS: &[&str] = &[
             OR json_array_length(data, '$.waiting_on') > 0
             OR json_extract(data, '$.handover') IS NOT NULL;
     "#,
+    // 6: Windows folders were kept as `\\?\C:\…`: without that prefix, as
+    // they are written everywhere else (and now looked up).
+    r#"
+    UPDATE OR IGNORE projects
+        SET root_path = substr(root_path, 5),
+            data = json_set(data, '$.root_path', substr(root_path, 5))
+        WHERE root_path LIKE '\\?\_:%';
+    UPDATE threads
+        SET data = json_set(data, '$.cwd', substr(json_extract(data, '$.cwd'), 5))
+        WHERE json_extract(data, '$.cwd') LIKE '\\?\_:%';
+    UPDATE threads
+        SET data = json_set(data, '$.workspace.path',
+            substr(json_extract(data, '$.workspace.path'), 5))
+        WHERE json_extract(data, '$.workspace.path') LIKE '\\?\_:%';
+    "#,
 ];
 
 pub struct Store {
@@ -822,6 +837,43 @@ mod tests {
             defaults: Default::default(),
             icon: None,
         }
+    }
+
+    #[test]
+    fn windows_folders_lose_their_prefix() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut p = project();
+        p.root_path = r"\\?\C:\dev\app".into();
+        let mut t = thread(&p);
+        t.workspace = ThreadWorkspace::Worktree {
+            path: r"\\?\C:\trees\one".into(),
+            branch: "b".into(),
+            base: "main".into(),
+        };
+        let mut share = project();
+        share.root_path = r"\\?\UNC\server\app".into();
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p.clone() },
+                Event::ProjectAdded {
+                    project: share.clone(),
+                },
+                Event::ThreadCreated { thread: t.clone() },
+            ])
+            .unwrap();
+        store.conn.pragma_update(None, "user_version", 5).unwrap();
+        store.migrate().unwrap();
+
+        p.root_path = r"C:\dev\app".into();
+        t.cwd = p.root_path.clone();
+        t.workspace = ThreadWorkspace::Worktree {
+            path: r"C:\trees\one".into(),
+            branch: "b".into(),
+            base: "main".into(),
+        };
+        assert_eq!(store.project_by_path(&p.root_path).unwrap(), Some(p));
+        assert_eq!(store.project(&share.id).unwrap(), Some(share));
+        assert_eq!(store.threads().unwrap(), [t]);
     }
 
     fn thread(project: &Project) -> Thread {

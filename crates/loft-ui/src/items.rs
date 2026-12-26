@@ -3059,7 +3059,7 @@ fn spawned_card(
         .when_some(target, |d, id| {
             d.on_click(move |e: &gpui_kit::ClickEvent, _, cx| {
                 let id = id.clone();
-                if e.modifiers().platform {
+                if e.modifiers().secondary(cx) {
                     store.update(cx, |s, cx| s.open_pane(id, cx));
                 } else {
                     store.update(cx, |s, cx| s.select_thread(id, cx));

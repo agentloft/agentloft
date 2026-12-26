@@ -1819,7 +1819,7 @@ impl Core {
             } => self.clone_project(parent, source, github).await,
             Request::ListProjects => {
                 let (projects, threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
-                let chats = std::fs::canonicalize(&self.opts().chats_dir)
+                let chats = loft_config::canonicalize(&self.opts().chats_dir)
                     .unwrap_or_else(|_| self.opts().chats_dir.clone());
                 Ok(Response::Json {
                     value: serde_json::Value::Array(
@@ -2616,7 +2616,7 @@ impl Core {
 
     fn add_project(&self, path: String, name: Option<String>) -> CoreResult<Response> {
         let path = expand_tilde(&path);
-        let canonical = std::fs::canonicalize(&path).map_err(|e| {
+        let canonical = loft_config::canonicalize(&path).map_err(|e| {
             ErrorBody::new(ErrorCode::BadRequest, format!("{}: {e}", path.display()))
         })?;
         if !canonical.is_dir() {

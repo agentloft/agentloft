@@ -158,7 +158,23 @@ pub fn overlay(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
 /// The computer row has two lines (name, folder).
 const TALL_ROW: f32 = 48.;
 
+/// Editors we can open a folder in: (program, label), the program under one
+/// of [`program_folders`].
+#[cfg(windows)]
+const EDITORS: &[(&str, &str)] = &[
+    (r"Microsoft VS Code\Code.exe", "VS Code"),
+    (r"cursor\Cursor.exe", "Cursor"),
+    (r"Zed\Zed.exe", "Zed"),
+    (r"Windsurf\Windsurf.exe", "Windsurf"),
+    (r"Sublime Text\sublime_text.exe", "Sublime Text"),
+    ("wt.exe", WINDOWS_TERMINAL),
+    ("explorer.exe", "File Explorer"),
+];
+#[cfg(windows)]
+const WINDOWS_TERMINAL: &str = "Terminal";
+
 /// Editors we can open a folder in: (app name, label).
+#[cfg(not(windows))]
 const EDITORS: &[(&str, &str)] = &[
     ("Visual Studio Code", "VS Code"),
     ("Cursor", "Cursor"),
@@ -174,7 +190,33 @@ thread_local! {
     static EDITOR: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+/// Where programs are installed: for this user, for everyone, from the
+/// Store, and Windows' own.
+#[cfg(windows)]
+fn program_folders() -> Vec<PathBuf> {
+    [
+        ("LOCALAPPDATA", "Programs"),
+        ("ProgramFiles", ""),
+        ("LOCALAPPDATA", r"Microsoft\WindowsApps"),
+        ("SystemRoot", ""),
+    ]
+    .into_iter()
+    .filter_map(|(var, under)| Some(PathBuf::from(std::env::var_os(var)?).join(under)))
+    .collect()
+}
+
 /// Where editor `e` is installed, if it is.
+#[cfg(windows)]
+fn app_path(e: usize) -> Option<PathBuf> {
+    program_folders()
+        .into_iter()
+        .map(|dir| dir.join(EDITORS[e].0))
+        // Not `exists`: Store programs are links it can't follow.
+        .find(|path| path.symlink_metadata().is_ok())
+}
+
+/// Where editor `e` is installed, if it is.
+#[cfg(not(windows))]
 fn app_path(e: usize) -> Option<PathBuf> {
     let name = format!("{}.app", EDITORS[e].0);
     [
@@ -199,6 +241,21 @@ fn editor_icon(e: usize) -> Option<std::sync::Arc<gpui_kit::Image>> {
     crate::app_icons::icon(&app_path(e)?)
 }
 
+#[cfg(windows)]
+fn open_in(editor: usize, folder: &str) {
+    let Some(program) = app_path(editor) else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(program);
+    if EDITORS[editor].1 == WINDOWS_TERMINAL {
+        cmd.arg("-d");
+    }
+    if let Err(err) = cmd.arg(folder).spawn() {
+        tracing::warn!("couldn't open {folder} in {}: {err}", EDITORS[editor].1);
+    }
+}
+
+#[cfg(not(windows))]
 fn open_in(editor: usize, folder: &str) {
     let _ = std::process::Command::new("open")
         .args(["-a", EDITORS[editor].0, folder])
@@ -661,7 +718,12 @@ impl Render for DetailsCard {
                                     if crate::host::IS_WEB {
                                         "Agentloft's computer".into()
                                     } else {
-                                        "This Mac".into()
+                                        if cfg!(target_os = "macos") {
+                                            "This Mac"
+                                        } else {
+                                            "This computer"
+                                        }
+                                        .into()
                                     }
                                 },
                             )))
@@ -694,90 +756,95 @@ impl Render for DetailsCard {
 
         // Open in an editor: this computer's to do, so not from a browser.
         let editor = self.editor();
-        let editor_row = match editor {
-            Some(ed) => {
-                let folder = cwd.clone();
-                row("details-editor", &p)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.selected))
-                    .child(match editor_icon(ed) {
-                        Some(picture) => {
-                            use gpui_kit::StyledImage as _;
-                            gpui_kit::img(picture)
-                                .size(px(16.))
-                                .object_fit(gpui_kit::ObjectFit::Contain)
-                                .into_any_element()
-                        }
-                        None => icon(IconName::Code, &p),
-                    })
-                    .child(div().flex_1().child(format!("Open in {}", EDITORS[ed].1)))
-                    .on_click(move |_, window, cx| {
-                        open_in(ed, &folder);
-                        Self::dismiss(place, window, cx);
-                    })
-                    .when(self.editors.len() > 1, |d| {
-                        let (anchor, editors, folder) = (
-                            self.editor_anchor.clone(),
-                            self.editors.clone(),
-                            cwd.clone(),
-                        );
-                        let measure = anchor.clone();
-                        d.child(
-                            div()
-                                .relative()
-                                .child(
-                                    div()
-                                        .id("details-editor-pick")
-                                        .p(px(4.))
-                                        .rounded(px(5.))
-                                        .text_color(p.muted_foreground)
-                                        .hover(|d| d.bg(p.border).text_color(p.foreground))
-                                        .child(Icon::new(IconName::ChevronDown).xsmall())
-                                        .claims_press()
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            let Some(at) = anchor.get() else {
-                                                return;
-                                            };
-                                            let entries = editors
-                                                .iter()
-                                                .map(|&e| {
-                                                    let folder = folder.clone();
-                                                    loft_browser::menu::Entry::item(
-                                                        format!("Open in {}", EDITORS[e].1),
-                                                        IconName::Code,
-                                                        move |_| {
-                                                            EDITOR.set(Some(e));
-                                                            open_in(e, &folder);
-                                                        },
-                                                    )
-                                                    .checked(Some(e) == editor)
-                                                    .image(editor_icon(e))
-                                                })
-                                                .collect();
-                                            loft_browser::menu::open(window, at, entries, cx);
-                                        }),
-                                )
-                                .child(
-                                    gpui_kit::canvas(
-                                        move |bounds, _, _| measure.set(Some(bounds)),
-                                        |_, _, _, _| {},
+        let editor_row =
+            match editor {
+                Some(ed) => {
+                    let folder = cwd.clone();
+                    row("details-editor", &p)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(p.selected))
+                        .child(match editor_icon(ed) {
+                            Some(picture) => {
+                                use gpui_kit::StyledImage as _;
+                                gpui_kit::img(picture)
+                                    .size(px(16.))
+                                    .object_fit(gpui_kit::ObjectFit::Contain)
+                                    .into_any_element()
+                            }
+                            None => icon(IconName::Code, &p),
+                        })
+                        .child(div().flex_1().child(format!("Open in {}", EDITORS[ed].1)))
+                        .on_click(move |_, window, cx| {
+                            open_in(ed, &folder);
+                            Self::dismiss(place, window, cx);
+                        })
+                        .when(self.editors.len() > 1, |d| {
+                            let (anchor, editors, folder) = (
+                                self.editor_anchor.clone(),
+                                self.editors.clone(),
+                                cwd.clone(),
+                            );
+                            let measure = anchor.clone();
+                            d.child(
+                                div()
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .id("details-editor-pick")
+                                            .p(px(4.))
+                                            .rounded(px(5.))
+                                            .text_color(p.muted_foreground)
+                                            .hover(|d| d.bg(p.border).text_color(p.foreground))
+                                            .child(Icon::new(IconName::ChevronDown).xsmall())
+                                            .claims_press()
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                let Some(at) = anchor.get() else {
+                                                    return;
+                                                };
+                                                let entries = editors
+                                                    .iter()
+                                                    .map(|&e| {
+                                                        let folder = folder.clone();
+                                                        loft_browser::menu::Entry::item(
+                                                            format!("Open in {}", EDITORS[e].1),
+                                                            IconName::Code,
+                                                            move |_| {
+                                                                EDITOR.set(Some(e));
+                                                                open_in(e, &folder);
+                                                            },
+                                                        )
+                                                        .checked(Some(e) == editor)
+                                                        .image(editor_icon(e))
+                                                    })
+                                                    .collect();
+                                                loft_browser::menu::open(window, at, entries, cx);
+                                            }),
                                     )
-                                    .absolute()
-                                    .size_full(),
-                                ),
-                        )
-                    })
-            }
-            None => row("details-editor", &p)
-                .child(icon(IconName::Code, &p))
-                .child(
-                    div()
-                        .text_color(p.muted_foreground)
-                        .child("No editor found in Applications"),
-                ),
-        };
-        if !self.elsewhere {
+                                    .child(
+                                        gpui_kit::canvas(
+                                            move |bounds, _, _| measure.set(Some(bounds)),
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .size_full(),
+                                    ),
+                            )
+                        })
+                }
+                None => row("details-editor", &p)
+                    .child(icon(IconName::Code, &p))
+                    .child(div().text_color(p.muted_foreground).child(
+                        if cfg!(target_os = "macos") {
+                            "No editor found in Applications"
+                        } else {
+                            "No editor found"
+                        },
+                    )),
+            };
+        // They aren't looked for on Linux: nothing to say there.
+        let looked = cfg!(any(target_os = "macos", windows));
+        if !self.elsewhere && (looked || editor.is_some()) {
             top = top.child(editor_row);
         }
         top = top.child(divider(&p));

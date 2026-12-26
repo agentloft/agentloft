@@ -660,6 +660,7 @@ pub struct AppStore {
     pub github_login: Option<Option<String>>,
     /// The next thread selected goes into a new pane (not the focused one).
     next_in_new_pane: bool,
+    selection_revision: u64,
     /// Commands an agent offers in a folder, asked without a session
     /// (Codex's skills), by (harness, folder); `None` while asking.
     pub commands: HashMap<(String, String), Option<Vec<loft_protocol::SlashCommandInfo>>>,
@@ -793,6 +794,7 @@ impl AppStore {
             pinned_threads,
             github_login: None,
             next_in_new_pane: false,
+            selection_revision: 0,
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
             automations_open: false,
@@ -1909,6 +1911,7 @@ impl AppStore {
     }
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.automations_open = false;
         self.inbox_open = false;
         self.board_open = false;
@@ -2470,7 +2473,7 @@ impl AppStore {
         let canonical = if self.remote.is_some() {
             dir.clone()
         } else {
-            std::fs::canonicalize(&dir).unwrap_or(dir.clone())
+            loft_config::canonicalize(&dir).unwrap_or(dir.clone())
         };
         std::path::Path::new(&project.root_path) == dir
             || std::path::Path::new(&project.root_path) == canonical
@@ -2500,13 +2503,18 @@ impl AppStore {
             self.select_thread(id, cx);
             return;
         }
+        let revision = self.selection_revision;
+        let new_pane = std::mem::take(&mut self.next_in_new_pane);
         self.request(
             Request::CreateChat {
                 harness: self.default_harness.clone(),
             },
             cx,
-            |store, resp, cx| {
-                if let Response::Thread { thread } = resp {
+            move |store, resp, cx| {
+                if let Response::Thread { thread } = resp
+                    && store.selection_revision == revision
+                {
+                    store.next_in_new_pane = new_pane;
                     store.select_thread(thread.id, cx);
                 }
             },
@@ -2533,6 +2541,8 @@ impl AppStore {
             self.select_thread(id, cx);
             return;
         }
+        let revision = self.selection_revision;
+        let new_pane = std::mem::take(&mut self.next_in_new_pane);
         self.request(
             Request::CreateThread {
                 project_id,
@@ -2540,8 +2550,11 @@ impl AppStore {
                 title: None,
             },
             cx,
-            |store, resp, cx| {
-                if let Response::Thread { thread } = resp {
+            move |store, resp, cx| {
+                if let Response::Thread { thread } = resp
+                    && store.selection_revision == revision
+                {
+                    store.next_in_new_pane = new_pane;
                     store.select_thread(thread.id, cx);
                 }
             },

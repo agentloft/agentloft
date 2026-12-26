@@ -268,7 +268,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
                             window.close_dialog(cx);
                         }
                         // ⌘⌫ forgets a host connected to before.
-                        if ks.key == "backspace" && ks.modifiers.platform {
+                        if ks.key == "backspace" && ks.modifiers.secondary(cx) {
                             let selected = forget_state.read(cx).selected_index().map(|i| i.row);
                             if let Some(row) = selected
                                 .and_then(|i| forget_rows.get(i))
@@ -326,7 +326,10 @@ fn render_row(row: &Row, p: &Palette) -> gpui_kit::AnyElement {
                     .flex_none()
                     .text_xs()
                     .text_color(p.faint_foreground)
-                    .child("⌘⌫ forget"),
+                    .child(format!(
+                        "{} forget",
+                        crate::keymap::display("secondary-backspace")
+                    )),
             )
         })
         .into_any_element()

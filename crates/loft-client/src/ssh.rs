@@ -29,9 +29,24 @@ const REMOTE_COMMAND: &str = "sh -c 'for b in \
 /Applications/Agentloft.app/Contents/MacOS/agentloftd \
 \"$HOME/Applications/Agentloft.app/Contents/MacOS/agentloftd\" \
 /usr/local/bin/agentloftd /opt/homebrew/bin/agentloftd \"$HOME/.local/bin/agentloftd\" \
+\"$LOCALAPPDATA/Programs/Agentloft/agentloftd.exe\" \
 \"$(command -v agentloftd)\"; \
 do if [ -n \"$b\" ] && [ -x \"$b\" ]; then exec \"$b\" bridge; fi; done; \
 echo \"agentloft-not-installed\" >&2; exit 127'";
+
+/// The same for a Windows computer, whose SSH server hands the command to
+/// `cmd` (or PowerShell, if set so): the installer's folder first, then
+/// `PATH`. `cd` rather than a quoted path, so a space in the user's name needs
+/// no quotes inside these; `.\` because `cmd` may be set not to run programs
+/// from the folder it is in. It says it is Windows first ([`ON_WINDOWS`]).
+pub const WINDOWS_COMMAND: &str = "cmd /d /c \"echo agentloft-on-windows 1>&2 \
+& cd /d %LOCALAPPDATA%\\Programs\\Agentloft 2>nul \
+& if exist agentloftd.exe (.\\agentloftd.exe bridge) else (\
+where agentloftd.exe >nul 2>nul || (echo agentloft-not-installed 1>&2 & exit 127) \
+& agentloftd.exe bridge)\"";
+
+/// What [`WINDOWS_COMMAND`] writes to stderr once it runs.
+const ON_WINDOWS: &str = "agentloft-on-windows";
 
 /// How long SSH and the daemon on the other end have to answer.
 const HANDSHAKE: Duration = Duration::from_secs(45);
@@ -70,7 +85,80 @@ pub async fn connect_ssh_with(
     if !valid_destination(destination) {
         bail!("“{destination}” isn't an SSH host");
     }
-    let mut child = Command::new(program)
+    let first = match attempt(
+        program,
+        destination,
+        REMOTE_COMMAND,
+        kind,
+        build,
+        capabilities,
+    )
+    .await
+    {
+        Ok(conn) => return Ok(conn),
+        Err(failed) => failed,
+    };
+    // No `sh` there: a Windows computer, perhaps. If it isn't one, what
+    // went wrong the first time is what to say.
+    let failed = if first.may_lack_sh() {
+        match attempt(
+            program,
+            destination,
+            WINDOWS_COMMAND,
+            kind,
+            build,
+            capabilities,
+        )
+        .await
+        {
+            Ok(conn) => return Ok(conn),
+            Err(second) if second.said.contains(ON_WINDOWS) => second,
+            Err(_) => first,
+        }
+    } else {
+        first
+    };
+    bail!(explain(destination, &failed.said, &failed.reason))
+}
+
+/// Why an [`attempt`] didn't connect.
+struct Failed {
+    /// What SSH, and the command it ran, wrote to stderr.
+    said: String,
+    reason: String,
+    /// How `ssh` exited, if it did by itself.
+    code: Option<i32>,
+}
+
+impl Failed {
+    /// Whether SSH got in but the other computer's shell couldn't run
+    /// [`REMOTE_COMMAND`]. Told by exit codes, since Windows says it in the
+    /// user's language: 255 is SSH's own failure, 127 is "not installed".
+    fn may_lack_sh(&self) -> bool {
+        matches!(self.code, Some(code) if !matches!(code, 0 | 127 | 255))
+            && !self.said.contains("unrecognized subcommand 'bridge'")
+    }
+}
+
+/// Run `command` on `destination` and shake hands with the daemon it reaches.
+async fn attempt(
+    program: &std::ffi::OsStr,
+    destination: &str,
+    command: &str,
+    kind: ClientKind,
+    build: &str,
+    capabilities: &[&str],
+) -> std::result::Result<(Client, mpsc::UnboundedReceiver<ClientEvent>), Failed> {
+    let failed = |reason: String| Failed {
+        said: String::new(),
+        reason,
+        code: None,
+    };
+    let mut ssh = Command::new(program);
+    // `ssh` is a console program: no window of its own for it on Windows.
+    #[cfg(windows)]
+    ssh.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = ssh
         .args([
             "-T",
             "-o",
@@ -83,18 +171,18 @@ pub async fn connect_ssh_with(
             "ServerAliveCountMax=3",
             "--",
             destination,
-            REMOTE_COMMAND,
+            command,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|err| anyhow::anyhow!("couldn't run ssh: {err}"))?;
+        .map_err(|err| failed(format!("couldn't run ssh: {err}")))?;
     let (Some(stdin), Some(stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
-        bail!("couldn't talk to ssh");
+        return Err(failed("couldn't talk to ssh".into()));
     };
     // What SSH says on the way, for when it doesn't work.
     let said = Arc::new(Mutex::new(String::new()));
@@ -136,20 +224,23 @@ pub async fn connect_ssh_with(
             });
             Ok(conn)
         }
-        failed => {
+        no_handshake => {
             // Let SSH finish saying why before it's stopped, then wait for
             // the stderr reader task to drain the pipe so `explain` sees
             // everything SSH wrote before exiting.
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let code = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(Ok(status)) => status.code(),
+                _ => None,
+            };
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
             let said = said.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let reason = match failed {
+            let reason = match no_handshake {
                 Ok(Err(err)) => format!("{err:#}"),
                 Err(_) => "it didn't answer in time".to_owned(),
                 Ok(Ok(_)) => unreachable!(),
             };
-            Err(anyhow::anyhow!(explain(destination, &said, &reason)))
+            Err(Failed { said, reason, code })
         }
     }
 }
@@ -174,14 +265,16 @@ fn explain(destination: &str, said: &str, fallback: &str) -> String {
     } else if has("Could not resolve hostname") {
         format!("Couldn't find {destination}.")
     } else if has("Connection refused") {
-        format!("{destination} refused the connection: is Remote Login (SSH) on there?")
+        format!(
+            "{destination} refused the connection: is SSH on there (Remote Login on a \
+             Mac, OpenSSH Server on Windows)?"
+        )
     } else if has("timed out") || has("Operation timed out") {
         format!("{destination} didn't answer.")
     } else {
-        let last = said
-            .lines()
-            .map(str::trim)
-            .rfind(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"));
+        let last = said.lines().map(str::trim).rfind(|l| {
+            !l.is_empty() && !l.starts_with("Warning: Permanently added") && *l != ON_WINDOWS
+        });
         match last {
             Some(line) => format!("Couldn't reach Agentloft on {destination}: {line}"),
             None => format!("Couldn't reach Agentloft on {destination}: {fallback}"),
@@ -213,6 +306,21 @@ mod tests {
         ] {
             assert!(!valid_destination(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn only_a_shell_that_failed_is_tried_as_windows() {
+        let failed = |code, said: &str| Failed {
+            said: said.into(),
+            reason: String::new(),
+            code,
+        };
+        // `cmd` and PowerShell, whatever language they say it in.
+        assert!(failed(Some(1), "'sh' is not recognized").may_lack_sh());
+        assert!(!failed(Some(255), "Permission denied").may_lack_sh());
+        assert!(!failed(Some(127), "agentloft-not-installed").may_lack_sh());
+        assert!(!failed(Some(2), "error: unrecognized subcommand 'bridge'").may_lack_sh());
+        assert!(!failed(None, "").may_lack_sh());
     }
 
     #[test]

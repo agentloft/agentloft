@@ -92,3 +92,23 @@ async fn a_computer_without_agentloft_says_so() {
         .expect("nothing to connect to");
     assert_eq!(err.to_string(), "Agentloft isn't installed on mini.");
 }
+
+#[tokio::test]
+async fn a_windows_computer_is_asked_again_in_its_own_words() {
+    let dir = tempfile::tempdir().unwrap();
+    // `cmd` there has no `sh`; then Agentloft isn't where Windows has it.
+    let ssh = dir.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n\
+         cmd*) echo agentloft-on-windows >&2; echo agentloft-not-installed >&2; exit 127;;\n\
+         *) echo \"'sh' is not recognized\" >&2; exit 1;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = connect_ssh_with(ssh.as_os_str(), "pc", ClientKind::RemoteUi, "test", &[])
+        .await
+        .err()
+        .expect("nothing to connect to");
+    assert_eq!(err.to_string(), "Agentloft isn't installed on pc.");
+}

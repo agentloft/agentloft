@@ -21,7 +21,7 @@ pub(super) struct ComputersPage {
     /// What's wrong with what was typed.
     error: Option<String>,
     /// Whether something answers on this computer's SSH port (Remote Login
-    /// on); `None` until looked.
+    /// on a Mac, OpenSSH Server on Windows); `None` until looked.
     remote_login: Option<bool>,
     /// What others type to reach this computer (`me@studio.local`).
     reach_me: Option<String>,
@@ -29,26 +29,63 @@ pub(super) struct ComputersPage {
 }
 
 /// Whether SSH answers here, and what others would type to reach this
-/// computer. Off the main thread: it waits on a port and runs `scutil`.
+/// computer. Off the main thread: it waits on a port and may run `scutil`.
 fn look_at_this_computer() -> (bool, Option<String>) {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 22));
     let listening =
         std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(400)).is_ok();
-    let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
-    let name = std::process::Command::new("scutil")
-        .args(["--get", "LocalHostName"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|n| !n.is_empty())
-        .map(|n| format!("{n}.local"));
+    let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (user, name) = if cfg!(windows) {
+        // Windows answers to its name on the local network (mDNS) too.
+        (
+            var("USERNAME"),
+            var("COMPUTERNAME").map(|n| n.to_lowercase()),
+        )
+    } else {
+        let name = std::process::Command::new("scutil")
+            .args(["--get", "LocalHostName"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|n| !n.is_empty());
+        (var("USER"), name)
+    };
+    let name = name.map(|n| format!("{n}.local"));
     let reach = match (user, name) {
         (Some(user), Some(name)) => Some(format!("{user}@{name}")),
         (None, Some(name)) => Some(name),
         _ => None,
     };
     (listening, reach)
+}
+
+/// Installs (if need be) and starts Windows' own SSH server, now and at every
+/// start. For PowerShell run as administrator.
+const WINDOWS_SSH_SETUP: &str = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0; \
+Set-Service sshd -StartupType Automatic; Start-Service sshd";
+
+/// This system's SSH server: its name, and how to turn it on.
+fn ssh_server() -> (&'static str, &'static str) {
+    if cfg!(target_os = "macos") {
+        (
+            "Remote Login",
+            "Off: turn on Remote Login in System Settings ▸ General ▸ Sharing to let other \
+             computers connect.",
+        )
+    } else if cfg!(windows) {
+        (
+            "OpenSSH Server",
+            "Off: copy the setup command and run it in PowerShell as administrator. It installs \
+             Windows' SSH server and starts it.",
+        )
+    } else {
+        (
+            "SSH server",
+            "Off: install and start your system's OpenSSH server (sshd) to let other computers \
+             connect.",
+        )
+    }
 }
 
 impl SettingsView {
@@ -163,12 +200,34 @@ impl SettingsView {
         }
 
         // This computer, for the other side.
+        let (server, how) = ssh_server();
         let login = match self.computers.remote_login {
-            None => "Looking…".to_owned(),
-            Some(true) => "On: other computers can sign in to this one over SSH.".to_owned(),
-            Some(false) => "Off: turn on Remote Login in System Settings ▸ General ▸ Sharing to \
-                            let other computers connect."
-                .to_owned(),
+            None => "Looking…",
+            Some(true) => "On: other computers can sign in to this one over SSH.",
+            Some(false) => how,
+        };
+        let set_up = if cfg!(target_os = "macos") {
+            Button::new("computers-sharing")
+                .small()
+                .outline()
+                .label("Open Sharing settings")
+                .cursor_pointer()
+                .on_click(|_, _, cx| {
+                    cx.open_url("x-apple.systempreferences:com.apple.Sharing-Settings.extension")
+                })
+                .into_any_element()
+        } else if cfg!(windows) && self.computers.remote_login == Some(false) {
+            Button::new("computers-ssh-setup")
+                .small()
+                .outline()
+                .label("Copy setup command")
+                .cursor_pointer()
+                .on_click(|_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(WINDOWS_SSH_SETUP.into()))
+                })
+                .into_any_element()
+        } else {
+            div().into_any_element()
         };
         page = page
             .child(super::web::heading(
@@ -178,22 +237,7 @@ impl SettingsView {
                  sign-ins.",
                 p,
             ))
-            .child(row(
-                "Remote Login",
-                &login,
-                Button::new("computers-sharing")
-                    .small()
-                    .outline()
-                    .label("Open Sharing settings")
-                    .cursor_pointer()
-                    .on_click(|_, _, cx| {
-                        cx.open_url(
-                            "x-apple.systempreferences:com.apple.Sharing-Settings.extension",
-                        )
-                    })
-                    .into_any_element(),
-                p,
-            ));
+            .child(row(server, login, set_up, p));
         if let Some(reach) = self.computers.reach_me.clone() {
             let copy = reach.clone();
             page = page.child(row(

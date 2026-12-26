@@ -3691,7 +3691,15 @@ impl WorkspaceView {
         if w <= 0. {
             return (4, 2);
         }
-        let cols = ((w / PANE_MIN_W).floor() as usize).clamp(1, MAX_PANES);
+        // From the whole conversation area, not the panes' own width: that
+        // depends on how many there are (see `pane_cols`).
+        let room = self.details_room.get();
+        let cols = if room > 0. {
+            let docked = self.details_open && self.can_dock();
+            pane_cols(room, if docked { DOCK_WIDTH } else { 0. })
+        } else {
+            pane_cols(w, 0.)
+        };
         let rows = ((h / PANE_MIN_H).floor() as usize).clamp(1, 3);
         (cols, rows)
     }
@@ -8522,8 +8530,9 @@ fn thread_row(
                     this.start_rename(id, window, cx);
                     return;
                 }
-                // ⌘-click: beside the current one, in a pane of its own.
-                if event.modifiers().platform {
+                // ⌘-click (Ctrl elsewhere): beside the current one, in a
+                // pane of its own.
+                if event.modifiers().secondary(cx) {
                     this.store.update(cx, |s, cx| s.open_pane(id.clone(), cx));
                 } else {
                     this.store
@@ -8755,6 +8764,16 @@ const PANE_MIN_W: f32 = 340.;
 const PANE_MIN_H: f32 = 320.;
 /// Most panes a window shows.
 const MAX_PANES: usize = 8;
+
+/// How many columns of panes fit in `room`, a docked details card `card`
+/// wide included. The card takes a column's room beside several panes but
+/// floats over a single one, so the panes' own width follows from their
+/// number: counting by it went back and forth between one pane and two at
+/// every frame. Two that fit without the card stay, a little narrower.
+fn pane_cols(room: f32, card: f32) -> usize {
+    let fit = |w: f32| (w / PANE_MIN_W).floor().max(0.) as usize;
+    fit(room - card).max(fit(room).min(2)).clamp(1, MAX_PANES)
+}
 
 /// The mini browser's picture size, and the whole card's (borders and
 /// title bar included).
@@ -9093,7 +9112,7 @@ fn tilde(path: &str) -> String {
     }
     match std::path::Path::new(path).strip_prefix(&home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-        Ok(rest) => format!("~/{}", rest.display()),
+        Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
         Err(_) => path.to_owned(),
     }
 }
@@ -10075,6 +10094,22 @@ fn dev_click(spec: String, window: &mut Window, cx: &mut Context<WorkspaceView>)
 #[cfg(test)]
 mod tests {
     use super::pretty_model;
+
+    #[test]
+    fn the_details_card_never_changes_how_many_panes_fit_by_itself() {
+        use super::pane_cols;
+        // Between 900 and 971 wide, two panes beside the card have less
+        // than their least width: still two.
+        assert_eq!(pane_cols(968., 292.), 2);
+        assert_eq!(pane_cols(968., 0.), 2);
+        // More than two only where the card leaves room for them.
+        assert_eq!(pane_cols(1100., 292.), 2);
+        assert_eq!(pane_cols(1100., 0.), 3);
+        assert_eq!(pane_cols(1400., 292.), 3);
+        assert_eq!(pane_cols(500., 0.), 1);
+        assert_eq!(pane_cols(100., 0.), 1);
+        assert_eq!(pane_cols(9000., 292.), 8);
+    }
 
     #[test]
     fn the_details_card_moves_the_conversation_only_when_it_must() {

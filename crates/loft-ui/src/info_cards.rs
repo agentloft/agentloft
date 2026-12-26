@@ -887,7 +887,7 @@ fn usage_body(
                 .text_xs()
                 .text_color(p.faint_foreground)
                 .child(format!(
-                    "Last {} · {} requests in {} sessions · approximate, overlapping measures · this Mac only",
+                    "Last {} · {} requests in {} sessions · approximate, overlapping measures · this computer only",
                     if card.week { "7 days" } else { "24h" },
                     num(b, "request_count") as i64,
                     num(b, "session_count") as i64

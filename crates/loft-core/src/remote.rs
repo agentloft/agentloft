@@ -87,7 +87,7 @@ fn real_path(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     loop {
-        match existing.canonicalize() {
+        match loft_config::canonicalize(&existing) {
             Ok(real) => {
                 let mut out = real;
                 for part in rest.iter().rev() {
@@ -261,7 +261,7 @@ fn resolve_referenced_file(raw: &str, cwd: &str) -> Option<PathBuf> {
         if full.components().any(|c| matches!(c, Component::ParentDir)) {
             return None;
         }
-        let real = std::fs::canonicalize(&full).ok()?;
+        let real = loft_config::canonicalize(&full).ok()?;
         std::fs::metadata(&real)
             .is_ok_and(|m| m.is_file())
             .then_some(real)
@@ -280,7 +280,7 @@ pub(crate) fn confine(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let real = real_path(path)?;
     roots
         .iter()
-        .filter_map(|root| root.canonicalize().ok())
+        .filter_map(|root| loft_config::canonicalize(root).ok())
         .any(|root| real.starts_with(&root))
         .then_some(real)
 }
@@ -448,7 +448,7 @@ impl Core {
                     if full.components().any(|c| matches!(c, Component::ParentDir)) {
                         return None;
                     }
-                    let real = std::fs::canonicalize(&full).ok()?;
+                    let real = loft_config::canonicalize(&full).ok()?;
                     let allowed =
                         referenced.get_or_insert_with(|| self.thread_referenced_files(thread));
                     if !allowed.contains(&real) {
@@ -477,7 +477,7 @@ impl Core {
             FsRoot::Thread(id) => Some(id.clone()),
             FsRoot::Project(_) => None,
         };
-        let anywhere = rel_path.starts_with('/')
+        let anywhere = std::path::Path::new(rel_path).is_absolute()
             || rel_path.starts_with("~/")
             || rel_path.starts_with("file://");
         let full = if anywhere {
@@ -506,7 +506,7 @@ impl Core {
             }
             path
         };
-        let path = full.canonicalize().unwrap_or(full);
+        let path = loft_config::canonicalize(&full).unwrap_or(full);
         let url = url::Url::from_file_path(&path)
             .map_err(|()| ErrorBody::new(ErrorCode::BadRequest, "That isn't a file path."))?
             .to_string();
@@ -1729,7 +1729,7 @@ mod tests {
     #[test]
     fn real_path_handles_missing_tails() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = loft_config::canonicalize(dir.path()).unwrap();
         assert_eq!(
             real_path(&dir.path().join("new/child")).unwrap(),
             base.join("new/child")

@@ -408,7 +408,10 @@ impl Render for FolderPicker {
         } else if let Some(err) = &self.error {
             Some(err.clone())
         } else if rows.is_empty() && looks_like_path(&self.query) {
-            Some("Keep typing a path, or ⌘⏎ to add it.".to_owned())
+            Some(format!(
+                "Keep typing a path, or {} to add it.",
+                crate::keymap::display("secondary-enter")
+            ))
         } else if rows.is_empty() {
             Some(if self.filter.is_empty() {
                 "No folders here.".to_owned()
@@ -578,7 +581,12 @@ impl Render for FolderPicker {
                                 d.child(Icon::new(IconName::GitBranch).xsmall())
                             })
                             .child(add_label)
-                            .child(div().text_xs().opacity(0.7).child("⌘⏎")),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .opacity(0.7)
+                                    .child(crate::keymap::display("secondary-enter")),
+                            ),
                     ),
             )
             .child(

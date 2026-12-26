@@ -271,7 +271,11 @@ fn open_at(
                             return;
                         }
                         // Backspace on nothing typed: back a step.
-                        if ks.key == "backspace" && empty && !m.platform && at != Step::Projects {
+                        if ks.key == "backspace"
+                            && empty
+                            && !m.secondary(cx)
+                            && at != Step::Projects
+                        {
                             cx.stop_propagation();
                             let back = match at {
                                 Step::Enter(_) => Step::Sources,
@@ -281,7 +285,7 @@ fn open_at(
                             return;
                         }
                         // ⌘↩ creates the new project.
-                        if m.platform && ks.key == "enter" && at == Step::Enter(Source::New) {
+                        if m.secondary(cx) && ks.key == "enter" && at == Step::Enter(Source::New) {
                             if let Some(ix) = keys_rows
                                 .iter()
                                 .position(|r| matches!(r.target, Target::Submit(..)))
@@ -291,7 +295,7 @@ fn open_at(
                             }
                             return;
                         }
-                        if !m.platform || at != Step::Projects {
+                        if !m.secondary(cx) || at != Step::Projects {
                             return;
                         }
                         // ⇧⌘P pins the highlighted project.
@@ -308,13 +312,13 @@ fn open_at(
                         }
                         // ⌘1…⌘9 a project; ⌥⌘N no project.
                         let wanted = if m.alt && ks.key == "n" {
-                            Some("⌥⌘N".to_owned())
+                            Some(crate::keymap::display(NO_PROJECT_KEYS))
                         } else {
                             ks.key
                                 .parse::<usize>()
                                 .ok()
                                 .filter(|n| (1..=9).contains(n))
-                                .map(|n| format!("⌘{n}"))
+                                .map(project_keys)
                         };
                         if let Some(ix) = wanted.and_then(|w| {
                             keys_rows
@@ -431,7 +435,7 @@ fn rows(
                 )
             } else {
                 Row {
-                    shortcut: Some("⌘↩".into()),
+                    shortcut: Some(crate::keymap::display("secondary-enter")),
                     ..Row::plain(
                         Target::Submit(Source::New, text.to_owned()),
                         &format!("Create “{text}”"),
@@ -539,7 +543,7 @@ fn project_rows(store: &Entity<crate::store::AppStore>, cx: &App) -> Vec<Row> {
             } else {
                 path
             }),
-            shortcut: (n <= 9).then(|| format!("⌘{n}")),
+            shortcut: (n <= 9).then(|| project_keys(n)),
             icon: None,
             pinned: Some(pinned.contains(&p.id)),
             checked: None,
@@ -562,12 +566,20 @@ fn project_rows(store: &Entity<crate::store::AppStore>, cx: &App) -> Vec<Row> {
     rows
 }
 
+/// What starts a thread in no project.
+const NO_PROJECT_KEYS: &str = "alt-secondary-n";
+
+/// What picks the `n`th project, as shown on its row.
+fn project_keys(n: usize) -> String {
+    crate::keymap::display(&format!("secondary-{n}"))
+}
+
 fn chat_row() -> Row {
     Row {
         target: Target::Chat,
         name: "No project".into(),
         detail: None,
-        shortcut: Some("⌥⌘N".into()),
+        shortcut: Some(crate::keymap::display(NO_PROJECT_KEYS)),
         icon: Some(IconName::MessageSquareDashed),
         pinned: None,
         checked: None,
@@ -591,7 +603,11 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
     let pin = match (&row.target, row.pinned) {
         (Target::Project(id), Some(pinned)) => {
             let (id, name) = (id.clone(), row.name.clone());
-            let tip = format!("{} {name} (⇧⌘P)", if pinned { "Unpin" } else { "Pin" });
+            let tip = format!(
+                "{} {name} ({})",
+                if pinned { "Unpin" } else { "Pin" },
+                crate::keymap::display("secondary-shift-p")
+            );
             Some(
                 div()
                     .id(gpui_kit::SharedString::from(format!("pin-{id}")))

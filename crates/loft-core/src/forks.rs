@@ -156,7 +156,8 @@ impl Core {
                 p.id.as_str() == want
                     || p.name.eq_ignore_ascii_case(want)
                     || Path::new(&p.root_path) == wanted
-                    || std::fs::canonicalize(&wanted).is_ok_and(|c| Path::new(&p.root_path) == c)
+                    || loft_config::canonicalize(&wanted)
+                        .is_ok_and(|c| Path::new(&p.root_path) == c)
             });
             let Some(found) = found.cloned() else {
                 let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();

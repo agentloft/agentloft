@@ -839,12 +839,33 @@ pub fn is_private_address(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// `~` and `~/…` resolved against the user's home folder.
+/// Where `path` really is (links followed), written as the rest of the
+/// system writes it. On Windows `std`'s `canonicalize` puts `\\?\` before the
+/// drive letter: people don't write paths that way, and many programs refuse
+/// them. Use this for any path that is stored, shown or handed on.
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(plain_path)
+}
+
+/// `path` without Windows' `\\?\` before a drive letter. Other such paths
+/// (network shares) and other systems' are left as they are.
+pub fn plain_path(path: PathBuf) -> PathBuf {
+    if cfg!(windows)
+        && let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// `~` and `~/…` (on Windows also `~\…`) resolved against the user's home
+/// folder.
 pub fn expand_tilde(path: &str) -> PathBuf {
     match path.strip_prefix('~') {
         Some("") => std::env::home_dir().unwrap_or_else(|| PathBuf::from(path)),
-        Some(rest) if rest.starts_with('/') => std::env::home_dir()
-            .map(|home| home.join(rest.trim_start_matches('/')))
+        Some(rest) if rest.starts_with(std::path::is_separator) => std::env::home_dir()
+            .map(|home| home.join(rest.trim_start_matches(std::path::is_separator)))
             .unwrap_or_else(|| PathBuf::from(path)),
         _ => PathBuf::from(path),
     }
@@ -1324,7 +1345,7 @@ fn stable_path_var(path: &str) -> String {
     path.split(PATH_SEPARATOR)
         .map(|dir| {
             if dir.contains("fnm_multishells") {
-                std::fs::canonicalize(dir)
+                canonicalize(dir)
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| dir.to_owned())
             } else {
@@ -1398,9 +1419,11 @@ fn with_fallback_dirs(path: &str) -> String {
         // Where the agents' installers put them (Claude Code's native
         // installer, npm's global folder, bun, cargo, scoop).
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         vec![
             Some(home.join(".local").join("bin")),
             appdata.map(|d| d.join("npm")),
+            local_appdata.map(|d| d.join("agy").join("bin")),
             Some(home.join(".bun").join("bin")),
             Some(home.join(".cargo").join("bin")),
             Some(home.join("scoop").join("shims")),
@@ -1463,7 +1486,7 @@ fn stable_path(found: &Path) -> PathBuf {
     if found
         .components()
         .any(|c| c.as_os_str() == "fnm_multishells")
-        && let Ok(real) = std::fs::canonicalize(found)
+        && let Ok(real) = canonicalize(found)
     {
         return real;
     }
@@ -1980,7 +2003,7 @@ name = "No command"
         std::os::unix::fs::symlink(&tool, shim.join("tool")).unwrap();
 
         let found = which("tool", &session.to_string_lossy()).unwrap();
-        assert_eq!(found, std::fs::canonicalize(&tool).unwrap());
+        assert_eq!(found, canonicalize(&tool).unwrap());
         let found = which("tool", &shim.to_string_lossy()).unwrap();
         assert_eq!(found, shim.join("tool"), "other shims keep their name");
     }
@@ -2067,6 +2090,17 @@ name = "No command"
         let p = with_fallback_dirs("/usr/bin:/opt/homebrew/bin");
         assert_eq!(p.matches("/opt/homebrew/bin").count(), 1);
         assert!(p.starts_with("/usr/bin:"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_paths_are_written_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = canonicalize(dir.path()).unwrap();
+        assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+        assert!(real.is_dir());
+        let share = PathBuf::from(r"\\?\UNC\server\share");
+        assert_eq!(plain_path(share.clone()), share);
     }
 
     #[cfg(windows)]

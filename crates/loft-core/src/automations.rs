@@ -372,7 +372,7 @@ impl Core {
     }
 
     fn is_chats(&self, project: &Project) -> bool {
-        std::fs::canonicalize(&self.opts().chats_dir)
+        loft_config::canonicalize(&self.opts().chats_dir)
             .is_ok_and(|c| Path::new(&project.root_path) == c)
     }
 
