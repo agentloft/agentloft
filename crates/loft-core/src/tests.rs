@@ -4058,6 +4058,28 @@ async fn only_full_access_opens_any_local_file() {
     assert!(f.core.drive_options(Some(&thread)).any_local_file);
 }
 
+// Lines recorded from agy 1.6.4.
+#[test]
+fn an_antigravity_answer_names_the_conversation_to_remove() {
+    let id = "f3d4877b-f738-4dd9-937b-fe3b580a1a16";
+    let init = format!(r#"{{"event":"init","conversation_id":"{id}","init":{{}}}}"#);
+    let done = r#"{"event":"result","result":{"status":"SUCCESS","response":"pineapple\n"}}"#;
+    let (conversation, answer) = crate::antigravity_answer(&format!("{init}\n{done}\n"));
+    assert_eq!(conversation.as_deref(), Some(id));
+    assert_eq!(answer.unwrap(), "pineapple\n");
+
+    let failed = r#"{"event":"result","result":{"status":"ERROR","response":"","error":"quota"}}"#;
+    let (conversation, answer) = crate::antigravity_answer(&format!("{init}\n{failed}\n"));
+    assert_eq!(conversation.as_deref(), Some(id));
+    assert_eq!(answer.unwrap_err().to_string(), "quota");
+
+    // Only an id is ever handed to the command that deletes.
+    let odd = r#"{"event":"init","conversation_id":"--older-than=0s"}"#;
+    let (conversation, answer) = crate::antigravity_answer(odd);
+    assert_eq!(conversation, None);
+    assert!(answer.is_err());
+}
+
 // One-off answers (titles, suggestions) carry the user's conversation, and
 // every account can read a process's arguments (`/proc/<pid>/cmdline`,
 // `ps`): each agent CLI gets the prompt on stdin. Its stand-ins are shell
@@ -4069,17 +4091,25 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
     std::fs::create_dir_all(&log).unwrap();
-    let names = ["claude", "codex", "opencode"];
+    let names = ["claude", "codex", "opencode", "antigravity"];
     let mut config = String::new();
     for name in names {
         let script = dir.path().join(name);
+        let answer = format!("answer from {name}");
+        let answer = match name {
+            "antigravity" => serde_json::json!({
+                "event": "result", "result": { "status": "SUCCESS", "response": answer }
+            })
+            .to_string(),
+            _ => answer,
+        };
         std::fs::write(
             &script,
             format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$@\" > '{log}/{name}.argv'\n\
                  /bin/cat > '{log}/{name}.stdin'\n\
-                 printf 'answer from {name}'\n",
+                 printf '%s' '{answer}'\n",
                 log = log.display()
             ),
         )
@@ -4130,7 +4160,14 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
         );
         assert!(argv.contains("m1"), "{name}: {argv}");
         let stdin = std::fs::read_to_string(log.join(format!("{name}.stdin"))).unwrap();
-        assert_eq!(stdin, prompt, "{name}'s stdin");
+        let given = match name {
+            "antigravity" => {
+                let v: serde_json::Value = serde_json::from_str(&stdin).unwrap();
+                v["message"]["content"].as_str().unwrap().to_owned()
+            }
+            _ => stdin,
+        };
+        assert_eq!(given, prompt, "{name}'s stdin");
     }
 }
 

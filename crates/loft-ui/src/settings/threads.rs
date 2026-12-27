@@ -131,7 +131,7 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "Suggest the next message",
-                "The thread's agent is asked once after each turn, a small request: Claude on Haiku, others on the thread's model.",
+                "Claude Code's own suggestion when it has one. Otherwise the thread's agent is asked once after the turn, a small request: Claude on Haiku, others on the thread's model.",
                 Switch::new("threads-suggest-next")
                     .cursor_pointer()
                     .checked(self.config.threads.suggest_next)

@@ -434,8 +434,8 @@ pub struct ThreadsConfig {
     /// the limit resets (each thread can also be told to, one at a time).
     pub resume_at_reset: bool,
     /// After each turn, offer the agent's guess at the next message in the
-    /// empty composer (Tab takes it). The agent is asked once, the way
-    /// thread titles are written.
+    /// empty composer (Tab takes it): its own suggestion if it makes them
+    /// (Claude Code), else it is asked once, the way titles are written.
     pub suggest_next: bool,
 }
 

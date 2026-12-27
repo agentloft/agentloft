@@ -1045,6 +1045,7 @@ mod tests {
             extra_args: extra,
             mcp_servers: vec![],
             allowed_tools: vec![],
+            suggest_next: false,
         }
     }
 

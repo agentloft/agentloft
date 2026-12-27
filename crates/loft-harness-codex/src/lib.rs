@@ -547,6 +547,7 @@ mod tests {
                 args: vec!["mcp".into(), "--thread".into(), "T".into()],
             }],
             allowed_tools: vec![],
+            suggest_next: false,
         };
         let args = build_args(&cfg);
         assert_eq!(args[0], "app-server");

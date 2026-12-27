@@ -209,7 +209,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "threads.suggest_next",
         kind: Kind::Bool,
-        about: "After each turn, offer the agent's guess at your next message in the empty composer (Tab takes it); the agent is asked once per turn, Claude on Haiku (default on)",
+        about: "After each turn, offer the agent's guess at your next message in the empty composer (Tab takes it): Claude Code's own suggestion when it has one, else the agent is asked once per turn, Claude on Haiku (default on)",
     },
     Key {
         key: "updates.mode",

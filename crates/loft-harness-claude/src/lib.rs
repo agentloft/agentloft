@@ -104,6 +104,9 @@ impl Harness for ClaudeHarness {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if cfg.suggest_next && !cfg.env.contains_key(SUGGESTIONS_ENV) {
+            cmd.env(SUGGESTIONS_ENV, "true");
+        }
         configure_group(&mut cmd);
         let mut child = cmd
             .spawn()
@@ -121,7 +124,7 @@ impl Harness for ClaudeHarness {
         handle.pid = child.id();
         tokio::spawn(async move {
             let events = ends.events.clone();
-            match run(ends, stdin, stdout).await {
+            match run(ends, stdin, stdout, cfg.suggest_next).await {
                 RunEnd::Shutdown(stdin) => {
                     drop(stdin);
                     stop_child(&mut child, Duration::from_secs(2), Duration::from_secs(5)).await;
@@ -152,6 +155,7 @@ async fn run(
     mut ends: SessionEnds,
     mut stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
+    suggest_next: bool,
 ) -> RunEnd {
     let events = ends.events.clone();
     let mut t = Translator::new();
@@ -161,7 +165,7 @@ async fn run(
     > = std::collections::HashMap::new();
     let mut lines = BufReader::new(stdout).lines();
 
-    let init = t.initialize();
+    let init = t.initialize(suggest_next);
     let cost = t.ask_cost_so_far();
     if write_json(&mut stdin, &init).await.is_err() || write_json(&mut stdin, &cost).await.is_err()
     {
@@ -280,6 +284,11 @@ async fn read_images(images: &[loft_harness::ImageInput]) -> Vec<(String, String
     }
     out
 }
+
+/// Without this Claude stops suggesting next messages when the plan's usage
+/// is near its limit, and does it less often the more of them go unused.
+/// It doesn't turn them on by itself (`Translator::initialize` does).
+const SUGGESTIONS_ENV: &str = "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION";
 
 pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -504,7 +513,7 @@ fn probe_plan_limits(
     });
     let result = (|| {
         let mut t = Translator::new();
-        let init = t.initialize();
+        let init = t.initialize(false);
         let usage_id = "loft_usage";
         let usage = serde_json::json!({
             "type": "control_request",
@@ -570,7 +579,7 @@ fn probe_initialize(
         }
     });
     let result = (|| {
-        let init = Translator::new().initialize();
+        let init = Translator::new().initialize(false);
         writeln!(stdin, "{init}")?;
         stdin.flush()?;
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -626,6 +635,7 @@ mod tests {
             extra_args: vec![],
             mcp_servers: vec![],
             allowed_tools: vec![],
+            suggest_next: false,
         }
     }
 

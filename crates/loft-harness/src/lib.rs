@@ -45,6 +45,9 @@ pub struct SessionConfig {
     pub mcp_servers: Vec<McpServer>,
     /// Tools the harness may use without asking (e.g. `mcp__agentloft`).
     pub allowed_tools: Vec<String>,
+    /// Have the agent offer the user's next message after each turn
+    /// ([`HarnessEvent::PromptSuggestion`]), if it can by itself.
+    pub suggest_next: bool,
 }
 
 /// A stdio MCP server to attach to an agent session.

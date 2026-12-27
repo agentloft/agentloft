@@ -119,6 +119,11 @@ pub(crate) enum ThreadCmd {
         draft: Option<String>,
         reply: Reply,
     },
+    /// Internal: turn `turn_id` ended a while ago; ask for a suggestion if
+    /// the agent hasn't offered its own (`suggestions::NATIVE_WAIT`).
+    AskSuggestion {
+        turn_id: TurnId,
+    },
     /// Internal: an agent's guess at the next message after turn
     /// `turn_id` (`crate::suggestions`). Dropped if another turn started.
     Suggested {
@@ -501,6 +506,12 @@ impl ThreadActor {
                     thread: self.thread.clone(),
                 });
                 let _ = reply.send(res);
+            }
+            ThreadCmd::AskSuggestion { turn_id } => {
+                if self.suggest_after.as_ref() == Some(&turn_id) && self.thread.suggestion.is_none()
+                {
+                    self.ask_for_suggestion(turn_id);
+                }
             }
             ThreadCmd::Suggested { turn_id, text } => {
                 if self.suggest_after.as_ref() == Some(&turn_id) {
@@ -2079,6 +2090,7 @@ impl ThreadActor {
             )),
             binary: (hcfg.path != "auto").then(|| hcfg.path.clone().into()),
             extra_args: hcfg.extra_args.clone(),
+            suggest_next: self.core.config().threads.suggest_next,
             mcp_servers: opts
                 .mcp_bridge
                 .as_ref()
@@ -2528,7 +2540,11 @@ impl ThreadActor {
                 error,
             } => self.finish_turn(status, usage, error)?,
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
-            HarnessEvent::PromptSuggestion(text) => self.offer_suggestion(text),
+            HarnessEvent::PromptSuggestion(text) => {
+                if let Some(text) = crate::suggestions::clean(&text) {
+                    self.offer_suggestion(text);
+                }
+            }
             HarnessEvent::Notice { level, text } => {
                 let item = self.new_item(
                     self.turn_id(),
@@ -2803,7 +2819,7 @@ impl ThreadActor {
             && self.queue.is_empty()
             && let Some(turn_id) = finished_id
         {
-            self.ask_for_suggestion(turn_id);
+            self.want_suggestion(turn_id);
         }
         Ok(())
     }
@@ -2829,6 +2845,22 @@ impl ThreadActor {
         }]) {
             tracing::warn!(?err, "save suggestion");
         }
+    }
+
+    /// Turn `turn_id` ended: have a next message offered, by the agent itself
+    /// if it does that, else by asking it.
+    fn want_suggestion(&mut self, turn_id: TurnId) {
+        if !crate::suggestions::native(&self.thread.harness) {
+            return self.ask_for_suggestion(turn_id);
+        }
+        self.suggest_after = Some(turn_id.clone());
+        let (core, thread_id) = (self.core.clone(), self.thread.id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::suggestions::NATIVE_WAIT).await;
+            if let Ok(handle) = core.thread_handle(&thread_id) {
+                let _ = handle.send(ThreadCmd::AskSuggestion { turn_id });
+            }
+        });
     }
 
     /// Ask the thread's agent once, in the background, for the user's

@@ -3123,9 +3123,14 @@ impl Core {
                     }
                 }
                 HarnessId::ANTIGRAVITY => {
+                    // `--print` wants the prompt as its value; with
+                    // stream-json input it is on stdin instead.
                     cmd.args([
+                        "--print=",
+                        "--input-format",
+                        "stream-json",
                         "--output-format",
-                        "text",
+                        "stream-json",
                         "--disable-slash-commands",
                         "--effort",
                         "low",
@@ -3133,9 +3138,6 @@ impl Core {
                     if let Some(m) = &model {
                         cmd.args(["--model", m]);
                     }
-                    // `agy --print` takes the prompt as its flag value rather
-                    // than reading plain text from stdin.
-                    cmd.arg(format!("--print={prompt}"));
                 }
                 HarnessId::KIRO => {
                     cmd.args(["chat", "--no-interactive", "--trust-tools="]);
@@ -3149,37 +3151,54 @@ impl Core {
             }
             use std::io::Write as _;
             use std::process::Stdio;
-            let pass_on_stdin = kind.as_str() != HarnessId::ANTIGRAVITY;
+            let antigravity = kind.as_str() == HarnessId::ANTIGRAVITY;
+            let prompt = if antigravity {
+                antigravity_message(&prompt)
+            } else {
+                prompt
+            };
             let mut child = cmd
                 .current_dir(&dir)
                 .env_clear()
                 .envs(env.iter())
                 .env("NO_COLOR", "1")
-                .stdin(if pass_on_stdin {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .with_context(|| format!("run {}", binary.display()))?;
-            let writer = if pass_on_stdin {
-                let mut stdin = child.stdin.take().context("the agent's stdin")?;
-                // Written beside reading its output: a long prompt fills the
-                // pipe before the CLI has read it all. A CLI that stops reading
-                // early (it failed) says why on stderr.
-                Some(std::thread::spawn(move || {
-                    let _ = stdin.write_all(prompt.as_bytes());
-                }))
-            } else {
-                None
-            };
+            let mut stdin = child.stdin.take().context("the agent's stdin")?;
+            // Written beside reading its output: a long prompt fills the
+            // pipe before the CLI has read it all. A CLI that stops reading
+            // early (it failed) says why on stderr.
+            let writer = std::thread::spawn(move || {
+                let _ = stdin.write_all(prompt.as_bytes());
+            });
             let out = child
                 .wait_with_output()
                 .with_context(|| format!("run {}", binary.display()))?;
-            if let Some(w) = writer {
-                let _ = w.join();
+            let _ = writer.join();
+            if antigravity {
+                let (conversation, answer) =
+                    antigravity_answer(&String::from_utf8_lossy(&out.stdout));
+                // It saves every question as a conversation: this one isn't
+                // the user's, so it goes again (this one only, by its id).
+                if let Some(id) = conversation {
+                    let _ = std::process::Command::new(&binary)
+                        .args(["conversations", "clean", "--yes", &id])
+                        .current_dir(&dir)
+                        .env_clear()
+                        .envs(env.iter())
+                        .stdin(Stdio::null())
+                        .output();
+                }
+                return answer.with_context(|| {
+                    format!(
+                        "{} gave no answer: {}",
+                        binary.display(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )
+                });
             }
             anyhow::ensure!(
                 out.status.success(),
@@ -3203,6 +3222,44 @@ impl Core {
             .map_err(|e| ErrorBody::new(ErrorCode::Harness, format!("{e:#}")))?;
         Ok(Response::Text { text })
     }
+}
+
+/// `prompt` as a line of `agy --input-format stream-json`.
+fn antigravity_message(prompt: &str) -> String {
+    let message = serde_json::json!({ "role": "user", "content": prompt });
+    format!(
+        "{}\n",
+        serde_json::json!({ "event": "user", "message": message })
+    )
+}
+
+/// What `agy --output-format stream-json` said: the conversation it saved,
+/// and its answer.
+fn antigravity_answer(stdout: &str) -> (Option<String>, anyhow::Result<String>) {
+    let mut conversation = None;
+    let mut answer = Err(anyhow::anyhow!("it ended without a result"));
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["event"] == "init"
+            && let Some(id) = v["conversation_id"].as_str()
+            && uuid::Uuid::parse_str(id).is_ok()
+        {
+            conversation = Some(id.to_owned());
+        }
+        if v["event"] == "result" {
+            let result = &v["result"];
+            answer = match result["response"].as_str() {
+                Some(text) if result["status"] == "SUCCESS" => Ok(text.to_owned()),
+                _ => Err(anyhow::anyhow!(
+                    "{}",
+                    result["error"].as_str().unwrap_or("it failed")
+                )),
+            };
+        }
+    }
+    (conversation, answer)
 }
 
 /// `codex exec -c` overrides for a one-off answer: hooks, plugins, apps,

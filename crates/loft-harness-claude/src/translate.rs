@@ -184,9 +184,17 @@ impl Translator {
 
     // -- outgoing -----------------------------------------------------------
 
-    pub fn initialize(&mut self) -> Value {
+    /// With `suggest_next`, Claude offers the user's next message after a
+    /// turn (`prompt_suggestion`). Asked for here rather than with
+    /// `--prompt-suggestions`: a CLI too old to know the field ignores it,
+    /// while it refuses to start with a flag it doesn't know.
+    pub fn initialize(&mut self, suggest_next: bool) -> Value {
         let id = self.next_request_id();
-        json!({"type": "control_request", "request_id": id, "request": {"subtype": "initialize", "hooks": null}})
+        let mut request = json!({"subtype": "initialize", "hooks": null});
+        if suggest_next {
+            request["promptSuggestions"] = json!(true);
+        }
+        json!({"type": "control_request", "request_id": id, "request": request})
     }
 
     /// Ask what the session has cost so far. Sent once, before the first
@@ -498,8 +506,7 @@ impl Translator {
                 self.on_rate_limit(v.get("rate_limit_info").unwrap_or(&Value::Null));
                 vec![]
             }
-            // `--prompt-suggestions` (not passed by us; it can be added in
-            // `[harness.claude] extra_args`): after a turn's result.
+            // After a turn's result, when asked for (`initialize`).
             Some("prompt_suggestion") => match str_at(v, "suggestion").map(str::trim) {
                 Some(text) if !text.is_empty() => {
                     vec![Out::Event(HarnessEvent::PromptSuggestion(text.to_owned()))]
@@ -1899,6 +1906,14 @@ mod tests {
             seen = so_far.len();
         }
         assert_eq!(*last, (&whole, false), "and once more, whole");
+    }
+
+    #[test]
+    fn suggestions_are_asked_for_only_when_wanted() {
+        let on = Translator::new().initialize(true);
+        assert_eq!(on["request"]["promptSuggestions"], json!(true));
+        let off = Translator::new().initialize(false);
+        assert!(off["request"].get("promptSuggestions").is_none());
     }
 
     #[test]

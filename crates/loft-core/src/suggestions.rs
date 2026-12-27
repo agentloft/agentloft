@@ -1,15 +1,24 @@
 //! The next message, guessed: after each completed turn the empty composer
 //! offers what the user will likely send next (`threads.suggest_next`).
-//! The thread's agent is asked once with the last exchange, the way thread
-//! titles are written: Claude on Haiku, others on the thread's model at low
-//! effort.
 //!
-//! Claude Code's own `--prompt-suggestions` isn't used: it backs off
-//! account-wide while its guesses go unused (`promptSuggestionUnusedStreak`
-//! in `~/.claude.json`), so it rarely answered, and each guess not taken
-//! here would have quietened it in the user's own Claude Code too.
+//! An agent that offers one itself is listened to first (Claude Code's
+//! prompt suggestions, `HarnessEvent::PromptSuggestion`). When it stays
+//! silent for [`NATIVE_WAIT`] (it skips a conversation's first turns, and
+//! those where it sees nothing obvious), and for agents without any, the
+//! thread's agent is asked once with the last exchange, the way thread titles
+//! are written: Claude on Haiku, others on the thread's model at low effort.
 
 use loft_protocol::HarnessId;
+use std::time::Duration;
+
+/// How long after a turn the agent's own suggestion may take. Claude's came
+/// within 1.5 s of the result (2.1.358).
+pub(crate) const NATIVE_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the agent offers the next message by itself.
+pub(crate) fn native(harness: &HarnessId) -> bool {
+    harness.as_str() == HarnessId::CLAUDE
+}
 
 /// How much of the user's message the model sees.
 const MAX_PROMPT_CHARS: usize = 2_000;
@@ -42,7 +51,11 @@ Write it the way this person writes: short (usually under 12 words), concrete, i
 pub(crate) fn can_ask(harness: &HarnessId) -> bool {
     matches!(
         harness.as_str(),
-        HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE
+        HarnessId::CLAUDE
+            | HarnessId::CODEX
+            | HarnessId::OPENCODE
+            | HarnessId::ANTIGRAVITY
+            | HarnessId::KIRO
     )
 }
 
@@ -179,7 +192,16 @@ mod tests {
     #[test]
     fn asks_agents_with_one_off_answers() {
         let codex = HarnessId(HarnessId::CODEX.into());
-        assert!(can_ask(&codex));
+        for id in [
+            HarnessId::CLAUDE,
+            HarnessId::CODEX,
+            HarnessId::OPENCODE,
+            HarnessId::ANTIGRAVITY,
+            HarnessId::KIRO,
+        ] {
+            assert!(can_ask(&HarnessId(id.into())), "{id}");
+        }
+        assert!(native(&HarnessId::claude()) && !native(&codex));
         assert!(!can_ask(&HarnessId(HarnessId::FAKE.into())));
         assert_eq!(
             model(&HarnessId::claude(), Some("opus")).as_deref(),
