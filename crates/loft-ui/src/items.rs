@@ -2677,27 +2677,31 @@ pub(crate) fn tool_line(
                     .text_color(p.foreground)
                     .child(gpui_kit::StyledText::new(c).with_highlights(highlights))
             });
-            let output = output.map(|out| {
-                let lines: Vec<&str> = out.lines().collect();
-                let shown = lines
-                    .iter()
-                    .take(OUTPUT_PREVIEW_LINES)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let more = lines.len().saturating_sub(OUTPUT_PREVIEW_LINES);
-                v_flex()
-                    .text_color(if failed { p.danger } else { p.muted_foreground })
-                    .child(shown)
-                    .when(more > 0, |d| {
-                        d.child(
-                            div()
-                                .pt_1()
-                                .text_color(p.faint_foreground)
-                                .child(format!("… {more} more lines")),
-                        )
-                    })
-            });
+            let output =
+                output.map(|out| {
+                    let (out, cut) = loft_protocol::split_cut_output(out);
+                    let lines: Vec<&str> = out.lines().collect();
+                    let shown = lines
+                        .iter()
+                        .take(OUTPUT_PREVIEW_LINES)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let more = lines.len().saturating_sub(OUTPUT_PREVIEW_LINES) + cut.unwrap_or(0);
+                    v_flex()
+                        .text_color(if failed { p.danger } else { p.muted_foreground })
+                        .child(shown)
+                        .when(more > 0 || cut.is_some(), |d| {
+                            d.child(div().pt_1().text_color(p.faint_foreground).child(
+                                if more > 0 {
+                                    format!("… {more} more lines")
+                                } else {
+                                    // One very long line, cut.
+                                    "… and more".to_owned()
+                                },
+                            ))
+                        })
+                });
             d.child(
                 v_flex()
                     .ml(px(20.))

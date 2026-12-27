@@ -589,7 +589,10 @@ async fn forward(
                     if env.seq <= seq || !matches_topic(&topic, &env.event) {
                         continue;
                     }
-                    let event = Arc::unwrap_or_clone(env);
+                    let mut event = Arc::unwrap_or_clone(env);
+                    if let loft_protocol::Event::ItemUpserted { item } = &mut event.event {
+                        item.body.clip_output();
+                    }
                     if out.send(ServerMsg::Event { sub_id, event }).is_err() {
                         return;
                     }

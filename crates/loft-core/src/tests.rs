@@ -5669,3 +5669,71 @@ async fn session_uses_updated_login_env_after_cold_boot() {
     assert_eq!(seen, vec!["/fresh/login/bin:/usr/bin:/bin".to_owned()]);
     core.shutdown().await;
 }
+
+/// A thread whose commands printed megabytes still opens on a phone: clients
+/// get the start of each output, however they ask; the store keeps it all.
+#[tokio::test]
+async fn clients_get_huge_tool_outputs_cut() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let thread = new_thread(&f.core, dir.path()).await;
+    let huge = "A".repeat(1 << 20);
+    let parent = ItemId::new();
+    let call = |id: &ItemId, ordinal, parent_id| Event::ItemUpserted {
+        item: Item {
+            id: id.clone(),
+            thread_id: thread.id.clone(),
+            turn_id: None,
+            ordinal,
+            status: ItemStatus::Completed,
+            body: ItemBody::ToolCall {
+                tool: "Bash".into(),
+                tool_kind: loft_protocol::ToolKind::Command,
+                title: "base64 narration.wav".into(),
+                input: serde_json::json!({}),
+                output: Some(huge.clone()),
+                is_error: false,
+                images: Vec::new(),
+            },
+            updated_at_ms: 10,
+            parent_id,
+            started_at_ms: None,
+        },
+    };
+    f.core
+        .commit(vec![
+            call(&parent, 1, None),
+            call(&ItemId::new(), 2, Some(parent.clone())),
+        ])
+        .unwrap();
+    let longest = |items: &[Item]| {
+        items
+            .iter()
+            .filter_map(|i| match &i.body {
+                ItemBody::ToolCall { output, .. } => output.as_ref().map(String::len),
+                _ => None,
+            })
+            .max()
+            .unwrap()
+    };
+
+    let Snapshot::Thread { items, .. } =
+        f.core.snapshot(&Topic::Thread(thread.id.clone())).unwrap()
+    else {
+        panic!("expected Thread snapshot");
+    };
+    assert_eq!(items.len(), 2);
+    assert!(longest(&items) <= loft_protocol::OUTPUT_SENT);
+    for page in [
+        loft_protocol::ItemsPage::Steps { of: parent },
+        loft_protocol::ItemsPage::Before { ordinal: 2 },
+    ] {
+        let Response::Items { items, .. } = f.core.thread_items(&thread.id, page).unwrap() else {
+            panic!("expected Items");
+        };
+        assert!(longest(&items) <= loft_protocol::OUTPUT_SENT);
+    }
+
+    let stored = f.core.with_store(|s| s.items(&thread.id)).unwrap();
+    assert_eq!(longest(&stored), huge.len());
+}

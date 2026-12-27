@@ -821,6 +821,49 @@ impl ItemBody {
             _ => None,
         }
     }
+
+    /// Cut a tool's output down to what clients are sent ([`OUTPUT_SENT`]).
+    /// Timelines show its first lines only, while a command that prints a
+    /// file as base64 makes a megabyte each time: a thread of those took
+    /// minutes to open on a phone, or never did. A subagent's output is its
+    /// report, shown whole in its tab, so it stays.
+    pub fn clip_output(&mut self) {
+        let ItemBody::ToolCall {
+            tool_kind,
+            output: Some(output),
+            ..
+        } = self
+        else {
+            return;
+        };
+        if *tool_kind == ToolKind::Subagent || output.len() <= OUTPUT_SENT {
+            return;
+        }
+        // The note counts towards the limit: what is left is shorter than
+        // what there was, so a delta that follows never seems to fit on.
+        let keep = output.floor_char_boundary(OUTPUT_SENT - CUT_ROOM);
+        let cut = output[keep..].lines().count().saturating_sub(1);
+        output.truncate(keep);
+        output.push_str(&format!("{CUT_NOTE}{cut}"));
+        output.shrink_to_fit();
+    }
+}
+
+/// The longest tool output a client is sent, in bytes. The daemon keeps all
+/// of it (handoffs and agents reading the thread get it from there).
+pub const OUTPUT_SENT: usize = 16 * 1024;
+/// Ends an output that was cut, before the number of lines left out.
+const CUT_NOTE: &str = "\n[output cut by Agentloft] lines left out: ";
+/// Room for [`CUT_NOTE`] and its number.
+const CUT_ROOM: usize = 80;
+
+/// An output as a client got it: its text, and when [`ItemBody::clip_output`]
+/// cut it, how many further lines there were.
+pub fn split_cut_output(output: &str) -> (&str, Option<usize>) {
+    output
+        .rsplit_once(CUT_NOTE)
+        .and_then(|(text, cut)| Some((text, Some(cut.parse().ok()?))))
+        .unwrap_or((output, None))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1080,5 +1123,55 @@ impl DecisionKind {
             DecisionKind::Deny => "Deny",
             DecisionKind::DenyAndStop => "Deny & stop",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ran(tool_kind: ToolKind, output: &str) -> ItemBody {
+        ItemBody::ToolCall {
+            tool: "Bash".into(),
+            tool_kind,
+            title: "run".into(),
+            input: serde_json::json!({}),
+            output: Some(output.into()),
+            is_error: false,
+            images: Vec::new(),
+        }
+    }
+
+    fn clipped(tool_kind: ToolKind, output: &str) -> String {
+        let mut body = ran(tool_kind, output);
+        body.clip_output();
+        match body {
+            ItemBody::ToolCall { output, .. } => output.unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_huge_output_is_cut_and_says_how_much_is_missing() {
+        // Many lines, of characters longer than a byte.
+        let long: String = (0..5000).map(|n| format!("línea ✓ {n}\n")).collect();
+        let sent = clipped(ToolKind::Command, &long);
+        assert!(sent.len() <= OUTPUT_SENT);
+        let (text, cut) = split_cut_output(&sent);
+        assert!(long.starts_with(text));
+        assert_eq!(text.lines().count() + cut.unwrap(), 5000);
+        // Cutting again changes nothing.
+        assert_eq!(clipped(ToolKind::Command, &sent), sent);
+
+        // One line, as base64 is.
+        let sent = clipped(ToolKind::Mcp, &"A".repeat(1 << 20));
+        assert!(sent.len() <= OUTPUT_SENT);
+        assert_eq!(split_cut_output(&sent).1, Some(0));
+
+        // Short ones, and a subagent's report, stay whole.
+        let whole = "x".repeat(OUTPUT_SENT);
+        assert_eq!(clipped(ToolKind::Command, &whole), whole);
+        assert_eq!(split_cut_output(&whole), (whole.as_str(), None));
+        assert_eq!(clipped(ToolKind::Subagent, &long), long);
     }
 }

@@ -1323,6 +1323,7 @@ impl Core {
             if let Some(l) = live.get(&item.id) {
                 *item = l.clone();
             }
+            item.body.clip_output();
         }
         Ok(Response::Items { items, older })
     }
@@ -1405,6 +1406,7 @@ impl Core {
                 if let Some(l) = live.get(&item.id) {
                     *item = l.clone();
                 }
+                item.body.clip_output();
             }
         }
         Ok(snap)

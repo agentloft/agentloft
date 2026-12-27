@@ -9,8 +9,7 @@
 use crate::{Client, ClientEvent, Pending, disconnect, dispatch};
 use anyhow::{Result, anyhow, bail};
 use loft_protocol::{
-    ClientKind, ClientMsg, DEFLATE, Hello, MAX_REMOTE_FRAME_LEN, PROTOCOL_VERSION, ServerMsg,
-    Welcome,
+    ClientKind, ClientMsg, DEFLATE, Hello, MAX_FRAME_LEN, PROTOCOL_VERSION, ServerMsg, Welcome,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -86,20 +85,21 @@ pub async fn connect(
     let on_message = {
         let (pending, events_tx, welcome_tx) =
             (pending.clone(), events_tx.clone(), welcome_tx.clone());
+        let on_message_socket = socket.clone();
         Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             let data = event.data();
             let parsed = if let Some(text) = data.as_string() {
                 serde_json::from_str::<ServerMsg>(&text)
             } else if let Ok(buffer) = data.dyn_into::<js_sys::ArrayBuffer>() {
-                // Binary is compressed JSON; bounded like any message.
+                // Binary is compressed JSON, as large as the daemon may send.
                 let packed = js_sys::Uint8Array::new(&buffer).to_vec();
-                match miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    &packed,
-                    MAX_REMOTE_FRAME_LEN,
-                ) {
+                match miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, MAX_FRAME_LEN) {
                     Ok(json) => serde_json::from_slice::<ServerMsg>(&json),
                     Err(err) => {
+                        // Carrying on without it would leave whatever
+                        // waits for it loading for ever: start over.
                         tracing::warn!(?err, "couldn't unpack a daemon message");
+                        let _ = on_message_socket.close();
                         return;
                     }
                 }
