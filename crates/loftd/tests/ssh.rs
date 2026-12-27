@@ -12,6 +12,26 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Make `script` executable and wait until it can be started. A process that
+/// another test starts while the script is being written holds it open for a
+/// moment, and Linux won't run a file open for writing (`ETXTBSY`). Once it
+/// has started it always will: nothing opens it for writing again.
+fn make_runnable(script: &Path) {
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..100 {
+        match std::process::Command::new(script).arg("true").output() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => {
+                other.expect("the stand-in ssh starts");
+                return;
+            }
+        }
+    }
+    panic!("{} stayed busy", script.display());
+}
+
 /// A stand-in `ssh`: runs its last argument (the remote command) with `sh`,
 /// in a "remote" home `home` (and Agentloft's data in `agentloft_home`).
 fn fake_ssh(dir: &Path, home: &Path, agentloft_home: &Path) -> std::path::PathBuf {
@@ -31,7 +51,7 @@ fn fake_ssh(dir: &Path, home: &Path, agentloft_home: &Path) -> std::path::PathBu
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_runnable(&script);
     script
 }
 
@@ -105,7 +125,7 @@ async fn a_windows_computer_is_asked_again_in_its_own_words() {
          *) echo \"'sh' is not recognized\" >&2; exit 1;;\nesac\n",
     )
     .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    make_runnable(&ssh);
     let err = connect_ssh_with(ssh.as_os_str(), "pc", ClientKind::RemoteUi, "test", &[])
         .await
         .err()
