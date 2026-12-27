@@ -173,7 +173,11 @@ jobs:
           codesign --force --deep --sign - dmg/Agentloft.app
           ln -s /Applications dmg/Applications
           mkdir -p dist
-          hdiutil create -volname Agentloft -srcfolder dmg -ov -format UDZO dist/Agentloft-macos-arm64.dmg
+          # Its own guess at the size is sometimes too small ("No space left on
+          # device" on /Volumes/Agentloft). Room left over compresses away.
+          df -h .
+          size=$(( $(du -sm dmg | cut -f1) * 5 / 4 + 100 ))
+          hdiutil create -volname Agentloft -srcfolder dmg -size "${size}m" -ov -format UDZO dist/Agentloft-macos-arm64.dmg
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name != 'schedule'
         with:
