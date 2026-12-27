@@ -969,6 +969,10 @@ impl AppStore {
         }
         if self.remote.is_some() {
             self.ask_where_things_are_there(&client, cx);
+        } else {
+            // Another computer's Agentloft is updated there.
+            let this = cx.weak_entity();
+            cx.defer(move |cx| crate::updates::connected(this, cx));
         }
         self.client = Some(client);
         self.models_loading.clear();

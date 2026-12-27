@@ -52,6 +52,21 @@ pub(crate) fn store_of(window: &gpui_kit::Window, cx: &App) -> Option<gpui_kit::
         .and_then(|(_, store)| store.upgrade())
 }
 
+/// Every open workspace window.
+pub(crate) fn all(cx: &App) -> Vec<AnyWindowHandle> {
+    cx.try_global::<AppEnv>()
+        .map(|env| env.open.iter().map(|(h, _)| *h).collect())
+        .unwrap_or_default()
+}
+
+/// The workspace window in front, else any of them.
+pub(crate) fn front(cx: &App) -> Option<AnyWindowHandle> {
+    let open = all(cx);
+    cx.active_window()
+        .filter(|active| open.contains(active))
+        .or_else(|| open.first().copied())
+}
+
 /// Re-render every workspace window (e.g. a tab's title changed).
 pub fn refresh_all(cx: &mut App) {
     let handles: Vec<AnyWindowHandle> = cx

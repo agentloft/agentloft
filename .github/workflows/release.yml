@@ -58,6 +58,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Before anything is built: a release has to say what changed.
+      - name: Release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: sh packaging/release-notes.sh "$GITHUB_REF_NAME"
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         id: rust-cache
@@ -381,6 +385,28 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\dist\Agentloft" "/DOutputDir=$PWD\dist" packaging/windows/agentloft.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Update an install in place
+        shell: pwsh
+        run: |
+          # As the app does it (crates/loft-client/src/update.rs): silently,
+          # over an existing install, opening the app again at the end.
+          $env:AGENTLOFT_HOME = Join-Path $env:RUNNER_TEMP 'home'
+          $dir = Join-Path $env:RUNNER_TEMP 'Agentloft app'
+          $setup = "$PWD\dist\Agentloft-windows-x64-setup.exe"
+          $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "`"/DIR=$dir`""
+          foreach ($more in @(@(), @('/RELAUNCH=1'))) {
+            $run = Start-Process $setup -Wait -PassThru -ArgumentList ($silent + $more)
+            if ($run.ExitCode -ne 0) { throw "Setup failed ($($run.ExitCode))" }
+            if (-not (Test-Path "$dir\unins000.exe")) { throw 'No uninstaller beside the app' }
+            if (-not $more -and (Test-Path $env:AGENTLOFT_HOME)) { throw 'A plain silent install opened the app' }
+          }
+          # The app makes its home as it starts.
+          $until = (Get-Date).AddSeconds(30)
+          while (-not (Test-Path "$env:AGENTLOFT_HOME\logs\agentloft.log")) {
+            if ((Get-Date) -gt $until) { throw 'The app was not opened again' }
+            Start-Sleep -Milliseconds 500
+          }
+          Stop-Process -Name agentloft, agentloftd -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows
@@ -430,6 +456,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -443,7 +470,17 @@ jobs:
           ls -la dist
           prerelease=""
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
-          cat > notes.md <<'EOF'
+          # The app shows what is between "## What's new" and the next "## "
+          # to people offered this release (loft-core/src/app_update.rs).
+          {
+            echo "## What's new"
+            echo
+            sh packaging/release-notes.sh "$TAG"
+            echo
+          } > notes.md
+          cat >> notes.md <<'EOF'
+          ## Install
+
           Agentloft for macOS (Apple silicon), Windows (x64) and Linux (x64). Early preview builds, not yet signed.
 
           - **macOS:** open the .dmg and drag Agentloft to Applications. The first time, right-click the app and choose Open (or allow it in System Settings ▸ Privacy & Security).

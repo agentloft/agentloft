@@ -624,7 +624,7 @@ impl Core {
             | Request::GitFileAction { .. }
             | Request::GitApplyPatch { .. }
             | Request::ListVerifyChecks { .. }
-            | Request::CheckAppUpdate
+            | Request::CheckAppUpdate { .. }
             | Request::ListPorts { .. }
             | Request::ListPrompts { .. }
             | Request::SavePrompt { .. }
@@ -807,6 +807,7 @@ impl Core {
             Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
+            Request::DownloadAppUpdate { .. } => Err(forbidden("Updating Agentloft")),
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }

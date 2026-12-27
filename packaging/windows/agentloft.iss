@@ -63,6 +63,21 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM agentloftd.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
+// An update from inside the app (/RELAUNCH=1, crates/loft-client/src/update.rs)
+// opens it again when setup ends: with the new version, or with the old one
+// (which then says so) if installing failed.
+procedure DeinitializeSetup();
+var
+  Code: Integer;
+  App: String;
+begin
+  if ExpandConstant('{param:RELAUNCH|0}') <> '1' then
+    Exit;
+  App := AddBackslash(ExpandConstant('{param:DIR|{localappdata}\Programs\Agentloft}')) + 'agentloft.exe';
+  if FileExists(App) then
+    Exec(App, '', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   StopDaemon();

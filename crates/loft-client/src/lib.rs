@@ -18,6 +18,8 @@ mod native;
 pub use native::{connect_or_spawn, daemon_binary};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ssh;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod update;
 
 /// Whether `destination` can be handed to `ssh` as a host: an alias from
 /// `~/.ssh/config`, `host`, `user@host`, `host:port` is not one (use an

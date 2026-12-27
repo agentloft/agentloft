@@ -1088,7 +1088,16 @@ pub enum Request {
         check: Option<String>,
     },
     /// Check GitHub Releases for a newer Agentloft build (`Response::AppUpdate`).
-    CheckAppUpdate,
+    CheckAppUpdate {
+        /// Ask GitHub again even if the last answer is recent.
+        #[serde(default)]
+        force: bool,
+    },
+    /// Download the latest release for the daemon's computer and check it
+    /// (`Response::AppUpdateReady`). Installing it is the app's part.
+    DownloadAppUpdate {
+        version: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1417,6 +1426,11 @@ pub enum Response {
     },
     AppUpdate {
         update: AppUpdateInfo,
+    },
+    /// Release `version` is downloaded and checked, at `path`.
+    AppUpdateReady {
+        version: String,
+        path: String,
     },
 }
 

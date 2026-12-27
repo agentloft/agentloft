@@ -494,8 +494,23 @@ pub struct VerifyCheckResult {
     pub duration_ms: u64,
 }
 
-/// Latest Agentloft release check (`Request::CheckAppUpdate`).
+/// What changed in one release of Agentloft.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseNotes {
+    pub version: String,
+    /// `2026-12-26`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// The release's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Markdown; none for a release that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
+}
+
+/// Latest Agentloft release check (`Request::CheckAppUpdate`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppUpdateInfo {
     pub current: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -504,4 +519,17 @@ pub struct AppUpdateInfo {
     pub url: Option<String>,
     #[serde(default)]
     pub update_available: bool,
+    /// The releases newer than this one, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<ReleaseNotes>,
+    /// What changed in the release that is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_notes: Option<ReleaseNotes>,
+    /// Bytes to download, when `Request::DownloadAppUpdate` can fetch the
+    /// latest release for the daemon's computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_size: Option<u64>,
+    /// The latest release is downloaded and checked already.
+    #[serde(default)]
+    pub downloaded: bool,
 }

@@ -4989,6 +4989,7 @@ dependencies = [
  "loft-protocol",
  "miniz_oxide 0.8.9",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

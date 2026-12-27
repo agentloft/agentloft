@@ -5288,7 +5288,7 @@ async fn git_file_action_stages_unstages_and_discards() {
 }
 
 #[tokio::test]
-async fn verify_checks_and_hunk_patch_and_app_update() {
+async fn verify_checks_and_hunk_patch() {
     let f = fixture();
     let work = tempfile::tempdir().unwrap();
     let p = work.path();
@@ -5372,28 +5372,86 @@ async fn verify_checks_and_hunk_patch_and_app_update() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
+}
 
-    // App update check with fake fetcher.
+#[tokio::test]
+async fn a_newer_agentloft_is_found_downloaded_and_checked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = tempfile::tempdir().unwrap();
-    let core_with_fetch = Core::new(
+    let sum = "ab".repeat(32);
+    let assets: Vec<_> = [
+        "Agentloft-macos-arm64.dmg",
+        "Agentloft-windows-x64-setup.exe",
+        "Agentloft-linux-x64.tar.gz",
+    ]
+    .iter()
+    .map(|name| {
+        serde_json::json!({
+            "name": name, "size": 3, "digest": format!("sha256:{sum}"),
+            "browser_download_url": format!(
+                "https://github.com/agentloft/agentloft/releases/download/v99.0.0/{name}"
+            ),
+        })
+    })
+    .collect();
+    let body = serde_json::json!([{
+        "tag_name": "v99.0.0", "body": "## What's new\n- Things", "assets": assets,
+    }])
+    .to_string();
+    let (asked, fetched) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (a, f) = (asked.clone(), fetched.clone());
+    let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            fetch: Some(Arc::new(|_| {
-                Ok(r#"{"tag_name":"v99.0.0","html_url":"https://github.com/agentloft/agentloft/releases/tag/v99.0.0"}"#.into())
+            fetch: Some(Arc::new(move |_| {
+                a.fetch_add(1, Ordering::SeqCst);
+                Ok(body.clone())
             })),
+            // The first download arrives damaged.
+            download: Some(Arc::new(move |_, file, _| {
+                std::fs::write(file, "new")?;
+                let first = f.fetch_add(1, Ordering::SeqCst) == 0;
+                Ok(if first {
+                    "00".repeat(32)
+                } else {
+                    "ab".repeat(32)
+                })
+            })),
+            updates_dir: dir.path().join("updates"),
             ..Default::default()
         },
     );
-    let Response::AppUpdate { update } = core_with_fetch
-        .handle(Request::CheckAppUpdate)
-        .await
-        .unwrap()
-    else {
-        panic!("expected AppUpdate");
+    let check = || async {
+        match core.handle(Request::CheckAppUpdate { force: false }).await {
+            Ok(Response::AppUpdate { update }) => update,
+            other => panic!("{other:?}"),
+        }
     };
-    assert!(update.update_available);
-    assert_eq!(update.latest.as_deref(), Some("99.0.0"));
+    let update = check().await;
+    assert!(update.update_available && !update.downloaded);
+    assert_eq!(update.notes[0].changes.as_deref(), Some("- Things"));
+    if update.download_size.is_none() {
+        return; // No release for this platform.
+    }
+    let download = |version: &str| {
+        core.handle(Request::DownloadAppUpdate {
+            version: version.into(),
+        })
+    };
+    assert!(download("98.0.0").await.is_err());
+    let damaged = download("99.0.0").await.unwrap_err();
+    assert!(damaged.message.contains("checksum"), "{}", damaged.message);
+    assert!(!check().await.downloaded);
+    let Response::AppUpdateReady { path, .. } = download("99.0.0").await.unwrap() else {
+        panic!("expected AppUpdateReady");
+    };
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    assert!(check().await.downloaded);
+    // Once checked it isn't fetched again, and GitHub was asked once.
+    download("99.0.0").await.unwrap();
+    assert_eq!(fetched.load(Ordering::SeqCst), 2);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

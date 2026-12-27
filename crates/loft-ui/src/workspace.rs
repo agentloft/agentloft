@@ -35,6 +35,7 @@ actions!(
         AddProject,
         FocusSearch,
         About,
+        CheckForUpdates,
         Quit,
         TogglePanel,
         ApproveOnce,
@@ -93,6 +94,7 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
     vec![
         Menu::new("Agentloft").items([
             MenuItem::action("About Agentloft", About),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
@@ -1263,6 +1265,25 @@ impl WorkspaceView {
                 if let Ok(spec) = std::env::var("AGENTLOFT_DEV_CLICK") {
                     dev_click(spec, window, cx);
                 }
+            }
+            // `appupdate:notes` opens What's new, `appupdate:install` takes
+            // the newer Agentloft (`AGENTLOFT_UPDATE_FEED`), 6 s in.
+            Some(("appupdate", what)) => {
+                self.panel_open = false;
+                let install = what == "install";
+                cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(6))
+                        .await;
+                    let _ = cx.update(|window, cx| {
+                        if install {
+                            crate::updates::shared(cx).update(cx, |u, cx| u.update_now(cx));
+                        } else {
+                            crate::updates::open_notes(window, cx);
+                        }
+                    });
+                })
+                .detach();
             }
             // `update:<harness>`: install that agent's newer release, as
             // its Update button does, 4 s in (once its toast is up).
@@ -4881,20 +4902,25 @@ impl WorkspaceView {
                                 p,
                                 cx.listener(|this, _, _, cx| this.open_settings(cx)),
                             ))
-                            // An agent has a newer release (Settings ▸ Agents).
-                            .when(self.store.read(cx).any_agent_update(), |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(3.))
-                                        .right(px(3.))
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(p.sidebar)
-                                        .bg(p.accent),
-                                )
-                            }),
+                            // An agent has a newer release (Settings ▸ Agents),
+                            // or Agentloft does (Settings ▸ About).
+                            .when(
+                                self.store.read(cx).any_agent_update()
+                                    || crate::updates::waiting(cx),
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(3.))
+                                            .right(px(3.))
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(p.sidebar)
+                                            .bg(p.accent),
+                                    )
+                                },
+                            ),
                     ),
             )
             .into_any_element()
@@ -7297,6 +7323,13 @@ impl Render for WorkspaceView {
                 crate::new_in::open_sources(cx.entity(), &this.store, window, cx)
             }))
             .on_action(cx.listener(|_, _: &About, window, cx| show_about(window, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
+                let store = this.store.clone();
+                cx.defer(move |cx| {
+                    crate::settings::open(store, Some(crate::settings::Section::About), cx);
+                    crate::updates::shared(cx).update(cx, |u, cx| u.check(true, cx));
+                });
+            }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 crate::palette::open(cx.entity(), &this.store, window, cx)
             }))

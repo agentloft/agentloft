@@ -49,6 +49,7 @@ pub mod theme;
 pub mod themes;
 mod thread_ref;
 mod title_bar;
+mod updates;
 mod video;
 mod view;
 /// Dictation's microphone.

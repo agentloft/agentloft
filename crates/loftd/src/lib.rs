@@ -32,6 +32,15 @@ pub static EXE_MTIME: std::sync::LazyLock<Option<i64>> = std::sync::LazyLock::ne
         .and_then(|exe| loft_protocol::file_mtime_ms(&exe))
 });
 
+/// Where Agentloft's releases are listed. A debug build can be shown a
+/// stand-in on this computer (`AGENTLOFT_UPDATE_FEED=http://127.0.0.1:…`).
+fn update_feed() -> String {
+    std::env::var("AGENTLOFT_UPDATE_FEED")
+        .ok()
+        .filter(|url| cfg!(debug_assertions) && url.starts_with("http://127.0.0.1:"))
+        .unwrap_or_else(|| loft_core::UPDATE_FEED.to_owned())
+}
+
 pub struct DaemonOptions {
     pub paths: Paths,
     pub harnesses: Vec<Arc<dyn Harness>>,
@@ -119,6 +128,11 @@ impl Daemon {
                     std::sync::Arc::new(|url: &str| http::get_text(url, 1 << 20))
                         as loft_core::Fetcher
                 }),
+                download: opts
+                    .check_agent_updates
+                    .then(|| std::sync::Arc::new(http::download) as loft_core::Downloader),
+                update_feed: update_feed(),
+                updates_dir: paths.updates_dir(),
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },

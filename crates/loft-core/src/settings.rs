@@ -212,6 +212,11 @@ const KEYS: &[Key] = &[
         about: "After each turn, offer the agent's guess at your next message in the empty composer (Tab takes it); the agent is asked once per turn, Claude on Haiku (default on)",
     },
     Key {
+        key: "updates.mode",
+        kind: Kind::OneOf(&["notify", "auto", "off"]),
+        about: "New releases of Agentloft: \"notify\" says so and lets the user choose, \"auto\" downloads and installs them, \"off\" doesn't check; null = notify",
+    },
+    Key {
         key: "voice.enabled",
         kind: Kind::Bool,
         about: "Show the microphone button in the composer for dictation (default on)",

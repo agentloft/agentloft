@@ -61,6 +61,10 @@ impl Paths {
     pub fn db_file(&self) -> PathBuf {
         self.home.join("agentloft.db")
     }
+    /// Newer releases of Agentloft, downloaded and waiting to be installed.
+    pub fn updates_dir(&self) -> PathBuf {
+        self.home.join("updates")
+    }
     pub fn backups_dir(&self) -> PathBuf {
         self.home.join("backups")
     }
@@ -271,6 +275,34 @@ pub struct Config {
     pub pricing: std::collections::BTreeMap<String, ModelPrice>,
     pub usage: UsageConfig,
     pub voice: VoiceConfig,
+    pub updates: UpdatesConfig,
+}
+
+/// `[updates]` in config.toml: new releases of Agentloft itself.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// `notify` (the default), `auto` (download and install them) or `off`.
+    pub mode: String,
+    /// The release the user chose to skip; later ones are still offered.
+    pub skip: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMode {
+    Notify,
+    Auto,
+    Off,
+}
+
+impl UpdatesConfig {
+    pub fn mode(&self) -> UpdateMode {
+        match self.mode.trim() {
+            "auto" => UpdateMode::Auto,
+            "off" => UpdateMode::Off,
+            _ => UpdateMode::Notify,
+        }
+    }
 }
 
 /// `[voice]` in config.toml: dictation into the composer. Speech is turned

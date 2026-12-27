@@ -4,6 +4,7 @@
 
 mod agent_limits;
 mod agent_updates;
+mod app_update;
 mod automations;
 mod browser;
 mod cleanup;
@@ -211,6 +212,12 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
+    /// Downloads a newer Agentloft (`None`: never downloads).
+    pub download: Option<Downloader>,
+    /// Where Agentloft's releases are listed ([`UPDATE_FEED`]).
+    pub update_feed: String,
+    /// Where newer releases are downloaded to (`~/.agentloft/updates`).
+    pub updates_dir: PathBuf,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -225,6 +232,7 @@ pub struct CoreOptions {
 }
 
 pub use agent_updates::Fetcher;
+pub use app_update::{Downloader, FEED as UPDATE_FEED};
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -240,6 +248,9 @@ impl Default for CoreOptions {
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
+            download: None,
+            update_feed: UPDATE_FEED.to_owned(),
+            updates_dir: std::env::temp_dir().join("agentloft-updates"),
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -313,6 +324,8 @@ pub struct Core {
     queued_ids: std::sync::atomic::AtomicU64,
     /// The agents' latest releases, per channel (`agent_updates.rs`).
     latest_releases: agent_updates::Latest,
+    /// Agentloft's own latest release (`app_update.rs`).
+    app_updates: app_update::AppUpdates,
     /// Harnesses whose CLI is being updated now.
     updating: Mutex<std::collections::HashSet<String>>,
     /// Voice input's models and the processes that run them.
@@ -520,6 +533,7 @@ impl Core {
             // From the clock, so ids from before a restart aren't given again.
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
             latest_releases: Default::default(),
+            app_updates: Default::default(),
             updating: Mutex::new(Default::default()),
             opts,
             // Scripts (D)
@@ -932,32 +946,6 @@ impl Core {
             (std::time::Instant::now(), status.clone()),
         );
         Ok(Response::HarnessStatus { status })
-    }
-
-    /// Check GitHub Releases for a newer Agentloft desktop/daemon release.
-    async fn check_app_update(&self) -> CoreResult<loft_protocol::AppUpdateInfo> {
-        let current = env!("CARGO_PKG_VERSION").to_owned();
-        let Some(fetch) = self.opts.fetch.clone() else {
-            return Ok(loft_protocol::AppUpdateInfo {
-                current,
-                latest: None,
-                url: None,
-                update_available: false,
-            });
-        };
-        let info = tokio::task::spawn_blocking(move || {
-            let url = "https://api.github.com/repos/agentloft/agentloft/releases/latest";
-            let body = fetch(url).map_err(|e| {
-                ErrorBody::new(
-                    ErrorCode::Internal,
-                    format!("Couldn't check for updates: {e}"),
-                )
-            })?;
-            parse_app_update(&current, &body)
-        })
-        .await
-        .map_err(internal)??;
-        Ok(info)
     }
 
     /// Install the harness CLI's latest release with the package manager it
@@ -2663,9 +2651,16 @@ impl Core {
             Request::RunVerify { thread_id, check } => Ok(Response::VerifyResults {
                 results: self.run_verify(&thread_id, check.as_deref()).await?,
             }),
-            Request::CheckAppUpdate => Ok(Response::AppUpdate {
-                update: self.check_app_update().await?,
+            Request::CheckAppUpdate { force } => Ok(Response::AppUpdate {
+                update: self.check_app_update(force).await?,
             }),
+            Request::DownloadAppUpdate { version } => {
+                let path = self.download_app_update(&version).await?;
+                Ok(Response::AppUpdateReady {
+                    version,
+                    path: path.to_string_lossy().into_owned(),
+                })
+            }
         }
     }
 
@@ -3269,32 +3264,6 @@ pub(crate) fn harness_config(
             }
         }
     }
-}
-
-fn parse_app_update(current: &str, body: &str) -> CoreResult<loft_protocol::AppUpdateInfo> {
-    let json = serde_json::from_str::<serde_json::Value>(body)
-        .map_err(|_| ErrorBody::new(ErrorCode::Internal, "Couldn't read release metadata."))?;
-    let tag = json
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let url = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let latest = tag.map(|t| t.trim_start_matches('v').to_owned());
-    let update_available = latest
-        .as_deref()
-        .is_some_and(|l| agent_updates::is_newer(l, current));
-    Ok(loft_protocol::AppUpdateInfo {
-        current: current.to_owned(),
-        latest,
-        url,
-        update_available,
-    })
 }
 
 /// Run a fast, non-interactive CLI status command with a short timeout.
