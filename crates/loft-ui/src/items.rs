@@ -33,7 +33,7 @@ pub(crate) fn local_image_path(raw: &str, cwd: &str) -> Option<std::path::PathBu
     let path = raw.strip_prefix("file://").unwrap_or(raw);
     Some(match path.strip_prefix("~/") {
         Some(rest) => crate::host::user_home().join(rest),
-        None => std::path::Path::new(cwd).join(path),
+        None => loft_config::path_in(cwd, path),
     })
 }
 
@@ -2274,8 +2274,7 @@ pub(crate) fn tool_pics(item: &Item, cwd: &str) -> Vec<crate::image_preview::Pic
     }) else {
         return Vec::new();
     };
-    let path = std::path::Path::new(cwd).join(path);
-    vec![Pic::file(path, thread)]
+    vec![Pic::file(loft_config::path_in(cwd, path), thread)]
 }
 
 /// Thumbnails of what `items` saw, if they saw any pictures.
@@ -3780,6 +3779,13 @@ mod tests {
         assert!(parse_img_tag("<img src=\"a\"> <b>").is_none());
         assert!(parse_img_tag("<p>hi</p>").is_none());
         assert_eq!(local_image_path("https://x.dev/a.png", "/w"), None);
+        // A Windows computer's file, as a URL and as Antigravity gives it.
+        for raw in ["file:///C:/me/a.png", "/C:/me/a.png", "C:/me/a.png"] {
+            assert_eq!(
+                local_image_path(raw, r"C:\proj"),
+                Some(std::path::PathBuf::from("C:/me/a.png"))
+            );
+        }
         assert_eq!(
             local_image_path("a.png", "/w"),
             Some(std::path::PathBuf::from("/w/a.png"))

@@ -133,14 +133,15 @@ fn percent_decode_path(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Strip `file://` (decoding `%XX` escapes when present) from a path or URL.
+/// Strip `file://` (decoding `%XX` escapes when present) from a path or URL,
+/// and the slash a URL has before a Windows drive.
 fn strip_file_url(raw: &str) -> std::borrow::Cow<'_, str> {
-    match raw.strip_prefix("file://") {
-        Some(rest) => percent_decode_path(rest)
-            .map(std::borrow::Cow::Owned)
-            .unwrap_or(std::borrow::Cow::Borrowed(rest)),
-        None => std::borrow::Cow::Borrowed(raw),
-    }
+    use std::borrow::Cow;
+    let Some(rest) = raw.strip_prefix("file://") else {
+        return Cow::Borrowed(loft_config::drop_drive_slash(raw));
+    };
+    let rest = loft_config::drop_drive_slash(rest);
+    percent_decode_path(rest).map_or(Cow::Borrowed(rest), Cow::Owned)
 }
 
 /// Where a trailing `:12` or `:12:5` line suffix starts.
@@ -477,7 +478,7 @@ impl Core {
             FsRoot::Thread(id) => Some(id.clone()),
             FsRoot::Project(_) => None,
         };
-        let anywhere = std::path::Path::new(rel_path).is_absolute()
+        let anywhere = std::path::Path::new(loft_config::drop_drive_slash(rel_path)).is_absolute()
             || rel_path.starts_with("~/")
             || rel_path.starts_with("file://");
         let full = if anywhere {
@@ -1049,6 +1050,14 @@ mod tests {
             thread_id: thread_id.cloned(),
             offset: 0,
         }
+    }
+
+    #[test]
+    fn a_windows_path_or_url_has_no_slash_before_its_drive() {
+        assert_eq!(strip_file_url("file:///C:/me/a%20b.png"), "C:/me/a b.png");
+        assert_eq!(strip_file_url("/C:/me/a.png"), "C:/me/a.png");
+        assert_eq!(strip_file_url("file:///tmp/a.png"), "/tmp/a.png");
+        assert_eq!(strip_file_url("/tmp/a.png"), "/tmp/a.png");
     }
 
     #[tokio::test]

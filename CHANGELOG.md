@@ -5,6 +5,10 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
+## Unreleased
+
+- **On Windows:** screenshots and other pictures Antigravity looks at are shown instead of empty boxes, also in threads you already have.
+
 ## 0.0.14
 
 - **Updates:** Agentloft now tells you when a new version is out and shows what changed. Update right away, later, or skip that version; Settings ▸ About can also install updates automatically or turn the checks off.

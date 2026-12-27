@@ -897,6 +897,34 @@ pub fn plain_path(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Whether `path` starts with a Windows drive (`C:/…`, `C:\…`). Asked on
+/// every system: a browser or a Mac also shows a Windows computer's threads.
+fn has_drive(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+/// `/C:/dir/file` as `C:/dir/file`. The path of a `file:///C:/…` URL has
+/// that slash, some agents (Antigravity) report files that way, and Windows
+/// refuses it as a file name. Any other path is left as it is.
+pub fn drop_drive_slash(path: &str) -> &str {
+    match path.strip_prefix('/') {
+        Some(rest) if has_drive(rest) => rest,
+        _ => path,
+    }
+}
+
+/// The file `path` names in a thread working in `cwd`, when either may be
+/// another computer's: a Windows path is whole on any system, though only
+/// Windows' own `Path` knows that.
+pub fn path_in(cwd: &str, path: &str) -> PathBuf {
+    let path = drop_drive_slash(path);
+    if has_drive(path) {
+        return PathBuf::from(path);
+    }
+    Path::new(cwd).join(path)
+}
+
 /// `~` and `~/…` (on Windows also `~\…`) resolved against the user's home
 /// folder.
 pub fn expand_tilde(path: &str) -> PathBuf {
@@ -2131,6 +2159,23 @@ name = "No command"
     }
 
     #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_whole_with_or_without_a_url_slash() {
+        for (path, whole) in [
+            ("/C:/Users/me/a.png", "C:/Users/me/a.png"),
+            ("C:/Users/me/a.png", "C:/Users/me/a.png"),
+            (r"C:\Users\me\a.png", r"C:\Users\me\a.png"),
+        ] {
+            assert_eq!(drop_drive_slash(path), whole);
+            assert_eq!(path_in(r"D:\proj", path), PathBuf::from(whole));
+        }
+        for path in ["/tmp/a.png", "a.png", "/C/a.png", "/C:", "/", ""] {
+            assert_eq!(drop_drive_slash(path), path);
+        }
+        assert_eq!(path_in("/w", "a.png"), Path::new("/w").join("a.png"));
+        assert_eq!(path_in("/w", "/tmp/a.png"), PathBuf::from("/tmp/a.png"));
+    }
+
     #[test]
     fn real_paths_are_written_plainly() {
         let dir = tempfile::tempdir().unwrap();

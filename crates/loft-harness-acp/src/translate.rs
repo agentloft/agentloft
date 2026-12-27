@@ -2717,7 +2717,7 @@ fn diff_text(content: Option<&Value>, cwd: &str) -> String {
                 .filter(|b| b.get("type").and_then(Value::as_str) == Some("diff"))
                 .map(|b| {
                     unified_diff(
-                        &relative(&str_at(b, "path"), cwd),
+                        &relative(loft_config::drop_drive_slash(&str_at(b, "path")), cwd),
                         b.get("oldText").and_then(Value::as_str).unwrap_or_default(),
                         &str_at(b, "newText"),
                     )
@@ -2881,6 +2881,7 @@ fn tool_body(
         };
     }
     let name = tool.name.as_deref().unwrap_or_default();
+    let mut shown_title = tool.title.clone();
     let (tool_name, tool_kind) = match kind {
         "execute" => ("Shell".to_owned(), ToolKind::Command),
         "edit" | "delete" | "move" => (
@@ -2946,7 +2947,12 @@ fn tool_body(
                 ])
             });
             if let Some(p) = path {
-                input.insert("file_path".into(), json!(p));
+                // Antigravity on Windows: `/C:/…`, in the title too.
+                let file = loft_config::drop_drive_slash(&p);
+                if file != p {
+                    shown_title = shown_title.replace(&p, file);
+                }
+                input.insert("file_path".into(), json!(file));
             }
         }
         _ => {}
@@ -3020,7 +3026,7 @@ fn tool_body(
             }
         })
     } else {
-        tool.title.clone()
+        shown_title
     };
     let title = one_line(&title, 200);
     ItemBody::ToolCall {
@@ -3362,6 +3368,7 @@ fn kiro_context_info(u: &Value) -> Option<(ContextUse, Value)> {
                 .get("uri")
                 .and_then(Value::as_str)
                 .and_then(|u| u.strip_prefix("file://"))
+                .map(loft_config::drop_drive_slash)
                 .unwrap_or(name);
             let tokens = item.get("tokens").and_then(Value::as_u64).unwrap_or(0);
             memory_files.push(json!({
@@ -4387,6 +4394,22 @@ mod tests {
         let out = t.set_model(Some("gemini-3-flash".into()));
         assert_eq!(sends(&out)[0]["method"], "session/set_model");
         assert_eq!(sends(&out)[0]["params"]["modelId"], "gemini-3-flash");
+    }
+
+    /// As Antigravity 1.5 reports a file on Windows: the path of its URL.
+    #[test]
+    fn a_windows_file_is_named_without_the_urls_slash() {
+        let mut t = ready();
+        t.start_turn("go");
+        let out = t.on_line(&update(json!({
+            "sessionUpdate":"tool_call","toolCallId":"r1","kind":"read","status":"completed",
+            "title":"File /C:/Users/me/media_0.png",
+            "locations":[{"path":"/C:/Users/me/media_0.png"}],
+            "rawInput":{"Path":"C:\\Users\\me\\media_0.png"}
+        })));
+        let said = format!("{:?}", events(&out));
+        assert!(said.contains("C:/Users/me/media_0.png"), "{said}");
+        assert!(!said.contains("/C:/"), "{said}");
     }
 
     #[test]
