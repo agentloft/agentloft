@@ -5,7 +5,7 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
-## Unreleased
+## 0.0.15
 
 - **On Windows:** screenshots and other pictures Antigravity looks at are shown instead of empty boxes, also in threads you already have.
 - Suggested next messages use Claude Code's own suggestions when it has one, and now also work with Antigravity and Kiro.
