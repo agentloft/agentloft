@@ -5,7 +5,7 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
-## Unreleased
+## 0.0.14
 
 - **Updates:** Agentloft now tells you when a new version is out and shows what changed. Update right away, later, or skip that version; Settings ▸ About can also install updates automatically or turn the checks off.
 - **On a phone:** the agent's suggested next message has a **Use** button, since there is no Tab key to accept it with.
