@@ -6293,16 +6293,19 @@ impl WorkspaceView {
                                                     .flex_none()
                                                     .gap_2()
                                                     .items_center()
-                                                    .when(!narrow && offers_suggestion, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(p.faint_foreground)
-                                                                .child(format!(
-                                                                    "{} to accept",
-                                                                    crate::keymap::display("tab")
-                                                                )),
-                                                        )
+                                                    .when(offers_suggestion, |d| {
+                                                        let id = thread_id.clone();
+                                                        d.child(suggestion_button(
+                                                            narrow,
+                                                            p,
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.use_suggestion(
+                                                                        &id, window, cx,
+                                                                    );
+                                                                },
+                                                            ),
+                                                        ))
                                                     })
                                                     .when(
                                                         !narrow && running && !stop_hint.is_empty(),
@@ -7670,6 +7673,41 @@ fn icon_button(
         .child(Icon::new(icon).small())
         .claims_press()
         .on_click(move |e, w, cx| handler(e, w, cx))
+        .into_any_element()
+}
+
+/// Puts the agent's suggested next message in the composer: ⇥'s hint where
+/// there is room for one, a button on a phone, which has no ⇥.
+fn suggestion_button(
+    narrow: bool,
+    p: &Palette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    div()
+        .id("use-suggestion")
+        .flex_none()
+        .text_xs()
+        .cursor_pointer()
+        .map(|d| {
+            if narrow {
+                d.h(px(30.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.border)
+                    .text_color(p.foreground)
+                    .hover(|d| d.bg(p.hover))
+                    .child("Use")
+            } else {
+                d.text_color(p.faint_foreground)
+                    .hover(|d| d.text_color(p.foreground))
+                    .child(format!("{} to accept", crate::keymap::display("tab")))
+            }
+        })
+        .claims_press()
+        .on_click(on_click)
         .into_any_element()
 }
 

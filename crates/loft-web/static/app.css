@@ -98,4 +98,55 @@ html, body {
   font-weight: 600;
   text-decoration: none;
 }
+/* Asked for when the browser won't let the app read the clipboard. Near the
+   top, clear of the on-screen keyboard. */
+#paste {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: max(24px, 10vh) 16px 16px;
+  background: rgb(0 0 0 / 0.45);
+}
+#paste .card {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 380px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg);
+}
+#paste p { margin: 0 0 10px; }
+#paste textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--field);
+  color: var(--fg);
+  /* Any smaller and a phone zooms the page in on it. */
+  font-size: 16px;
+  line-height: 1.4;
+  font-family: inherit;
+  resize: none;
+}
+#paste textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+#paste button {
+  display: block;
+  margin: 10px 0 0 auto;
+  height: 38px;
+  padding: 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+#copy-box { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; }
 #pair-error { min-height: 1.5em; color: var(--danger) !important; }

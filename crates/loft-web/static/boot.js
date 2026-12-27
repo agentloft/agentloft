@@ -181,6 +181,8 @@ async function startApp() {
   try {
     // The app says when it has drawn its first frame.
     addEventListener("agentloft-ready", () => boot.remove(), { once: true });
+    const { prepareBrowser } = await import("./browser.js");
+    prepareBrowser();
     const { default: init } = await import("./loft_web.js");
     await init({ module_or_path: appModule() });
   } catch (err) {

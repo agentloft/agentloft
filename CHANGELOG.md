@@ -8,6 +8,10 @@ with the change itself, and rename that heading to the version when releasing
 ## Unreleased
 
 - **Updates:** Agentloft now tells you when a new version is out and shows what changed. Update right away, later, or skip that version; Settings ▸ About can also install updates automatically or turn the checks off.
+- **On a phone:** the agent's suggested next message has a **Use** button, since there is no Tab key to accept it with.
+- **On a phone:** tapping, or pressing and holding, in the message box no longer hides the keyboard.
+- **On a phone:** Paste works where the browser won't let Agentloft read the clipboard (as on the website): it asks you to paste into a box instead of doing nothing.
+- **In a browser:** copying over plain HTTP on your own network works; it used to freeze the page.
 
 ## 0.0.13
 

@@ -127,12 +127,24 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.composers
+            .get(thread_id)
+            .is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window))
+            && self.use_suggestion(thread_id, window, cx)
+    }
+
+    /// The suggested next message goes into the empty composer, focused or
+    /// not: tapped on a phone, it shouldn't bring up the keyboard.
+    pub(super) fn use_suggestion(
+        &mut self,
+        thread_id: &ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(composer) = self.composers.get(thread_id).cloned() else {
             return false;
         };
-        if !composer.read(cx).focus_handle(cx).is_focused(window)
-            || !composer.read(cx).value().is_empty()
-        {
+        if !composer.read(cx).value().is_empty() {
             return false;
         }
         let text = self

@@ -22,6 +22,13 @@
   </div>
   <p id="pair-error" role="alert"></p>
 </main>
+<div id="paste" role="dialog" aria-modal="true" aria-labelledby="paste-title" hidden>
+  <div class="card">
+    <p id="paste-title">Press and hold in the box, then tap <b>Paste</b>.</p>
+    <textarea id="paste-input" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste here" aria-label="Paste here"></textarea>
+    <button id="paste-cancel" type="button">Cancel</button>
+  </div>
+</div>
 <script type="module" src="boot.js"></script>
 </body>
 </html>
