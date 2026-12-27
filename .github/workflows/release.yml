@@ -386,6 +386,7 @@ jobs:
           & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\dist\Agentloft" "/DOutputDir=$PWD\dist" packaging/windows/agentloft.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Update an install in place
+        timeout-minutes: 10
         shell: pwsh
         run: |
           # As the app does it (crates/loft-client/src/update.rs): silently,
@@ -395,7 +396,11 @@ jobs:
           $setup = "$PWD\dist\Agentloft-windows-x64-setup.exe"
           $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "`"/DIR=$dir`""
           foreach ($more in @(@(), @('/RELAUNCH=1'))) {
-            $run = Start-Process $setup -Wait -PassThru -ArgumentList ($silent + $more)
+            # Not -Wait: that also waits for what setup starts, and the app it
+            # opens again stays open. Reading Handle keeps the exit code.
+            $run = Start-Process $setup -PassThru -ArgumentList ($silent + $more)
+            $null = $run.Handle
+            if (-not $run.WaitForExit(240000)) { throw 'Setup did not finish' }
             if ($run.ExitCode -ne 0) { throw "Setup failed ($($run.ExitCode))" }
             if (-not (Test-Path "$dir\unins000.exe")) { throw 'No uninstaller beside the app' }
             if (-not $more -and (Test-Path $env:AGENTLOFT_HOME)) { throw 'A plain silent install opened the app' }
