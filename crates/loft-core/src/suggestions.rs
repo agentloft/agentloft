@@ -24,11 +24,19 @@ const MAX_CHARS: usize = 300;
 pub(crate) const SYSTEM: &str = "You predict the next message a person will send to their coding agent, for the autocomplete of a chat app. You never talk to the person and never write as the agent.";
 
 /// Comes after the exchange: what is read last is what the model follows.
-const PROMPT: &str = "Write the next message this person will send to the agent. They give the instructions; the agent does the work and reports back. So the message asks the agent to do or answer something new: a follow-up the agent offered, a check of its work, or the obvious next step. Write in the person's voice, never the agent's: the agent asks \"Did that work for you?\" or \"Want me to add tests?\"; the person says \"add tests too\" or \"now make it faster\". Don't ask about something the agent's reply already answers.
+/// A reply that ends with a question comes first, with examples: told only to
+/// "answer it", Haiku gave the agent's own question back about one time in ten
+/// ("Should I release it now, or wait?").
+const PROMPT: &str = "Write the next message this person will send to the agent. The person decides and gives instructions; the agent does the work, reports back and asks for decisions. Write in the person's voice, never the agent's.
 
-Write it the way this person writes: short (usually under 12 words), concrete, in their language. Reply with the message only: no quotes, no label, no explanation.
+If the agent's reply asks the person something, the message is their answer, not the question again: pick what they most likely want and say it as a decision.
+- Agent: \"Want me to add tests?\" Person: \"yes, add tests\"
+- Agent: \"Should I deploy now, or wait for the review?\" Person: \"deploy it now\"
+- Agent: \"Which port should it use?\" Person: \"use 8080\"
 
-If the agent asked the person a question, answer it the way they most likely would. If there is no clear next step, reply with nothing at all.";
+Otherwise it asks the agent for something new: a follow-up the agent mentioned, a check of its work, or the obvious next step, like \"now make it faster\". Don't ask about something the reply already answers.
+
+Write it the way this person writes: short (usually under 12 words), concrete, in their language. Reply with the message only: no quotes, no label, no explanation. If there is no clear next step, reply with nothing at all.";
 
 /// Agents the core can ask for a one-off answer (`Core::ask_once`).
 pub(crate) fn can_ask(harness: &HarnessId) -> bool {
@@ -64,6 +72,18 @@ pub(crate) fn prompt(prompt: &str, reply: &str) -> String {
     )
 }
 
+/// How the agent speaks to the person, never the other way round. A
+/// suggestion that starts like this is the agent's question given back.
+const AGENT_OPENINGS: &[&str] = &[
+    "want me to",
+    "do you want me to",
+    "would you like",
+    "should i ",
+    "shall i ",
+    "let me know if",
+    "did that work for you",
+];
+
 /// The suggestion in an agent's reply, without quotes or a label; `None`
 /// when it gave none or something no one would type.
 pub(crate) fn clean(reply: &str) -> Option<String> {
@@ -84,6 +104,9 @@ pub(crate) fn clean(reply: &str) -> Option<String> {
         _ => text,
     };
     let lower = text.to_lowercase();
+    if AGENT_OPENINGS.iter().any(|o| lower.starts_with(o)) {
+        return None;
+    }
     if text.is_empty()
         || text.chars().count() > MAX_CHARS
         || matches!(
@@ -120,6 +143,24 @@ mod tests {
             clean("Do both:\n- a\n- b").as_deref(),
             Some("Do both:\n- a\n- b")
         );
+    }
+
+    #[test]
+    fn the_agents_own_question_is_not_a_suggestion() {
+        for echoed in [
+            "Want me to release it as 0.0.15 now, or hold it for more fixes?",
+            "\"Should I release it now as 0.0.15, or wait?\"",
+            "Would you like me to push it?",
+        ] {
+            assert_eq!(clean(echoed), None, "{echoed}");
+        }
+        for asked in [
+            "yes, release it as 0.0.15 now",
+            "I want you to push it",
+            "Can you push it and check CI?",
+        ] {
+            assert_eq!(clean(asked).as_deref(), Some(asked));
+        }
     }
 
     #[test]

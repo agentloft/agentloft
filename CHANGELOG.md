@@ -8,6 +8,7 @@ with the change itself, and rename that heading to the version when releasing
 ## Unreleased
 
 - **On Windows:** screenshots and other pictures Antigravity looks at are shown instead of empty boxes, also in threads you already have.
+- The suggested next message answers the agent's question instead of sometimes repeating it back to you.
 
 ## 0.0.14
 
