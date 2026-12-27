@@ -12,6 +12,7 @@ with the change itself, and rename that heading to the version when releasing
 - **On a phone:** tapping, or pressing and holding, in the message box no longer hides the keyboard.
 - **On a phone:** Paste works where the browser won't let Agentloft read the clipboard (as on the website): it asks you to paste into a box instead of doing nothing.
 - **In a browser:** copying over plain HTTP on your own network works; it used to freeze the page.
+- **On Windows:** a terminal window no longer flashes by when you switch threads.
 
 ## 0.0.13
 

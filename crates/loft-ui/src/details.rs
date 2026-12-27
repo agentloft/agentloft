@@ -500,8 +500,17 @@ impl DetailsCard {
                     .background_executor()
                     .spawn(async move {
                         let run = |cmd: &str, args: &[&str]| {
-                            std::process::Command::new(cmd)
-                                .args(args)
+                            let mut cmd = std::process::Command::new(cmd);
+                            // The app has no console, so Windows would open
+                            // one for git: a terminal flashing by on every
+                            // thread switch.
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::CommandExt as _;
+                                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                                cmd.creation_flags(CREATE_NO_WINDOW);
+                            }
+                            cmd.args(args)
                                 .output()
                                 .ok()
                                 .filter(|o| o.status.success())
