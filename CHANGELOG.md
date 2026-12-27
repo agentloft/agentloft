@@ -5,7 +5,7 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
-## Unreleased
+## 0.0.16
 
 - **Codex:** questions asked with Codex's async user-input tool now open the interactive question card (and stay open to answer even after the turn finishes).
 - **Inline HTML views:** streamed views now render immediately when opened instead of stalling on "Drawing…", ACP agents' views open cleanly on web and mobile, and macOS views allow CDN fetches/images and refresh after external scripts load.
