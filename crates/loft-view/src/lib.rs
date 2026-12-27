@@ -50,6 +50,18 @@ pub fn is_tool(tool: &str) -> bool {
         .is_some_and(|head| head.ends_with("agentloft__"))
 }
 
+/// Whether a tool call (checking both its `tool` name and `title`, including
+/// legacy/ACP names such as `Mcp_agentloft_show_ui` or `("Other", "@agentloft/show_ui")`)
+/// is Agentloft's `show_ui` view tool.
+pub fn is_tool_call(tool: &str, title: &str) -> bool {
+    is_tool(tool)
+        || tool
+            .strip_prefix("mcp_agentloft_")
+            .or_else(|| tool.strip_prefix("Mcp_agentloft_"))
+            == Some(TOOL)
+        || (tool == "Other" && title == format!("@agentloft/{TOOL}"))
+}
+
 /// What an agent hands `show_ui`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct View {
@@ -504,6 +516,15 @@ mod tests {
         assert!(!is_tool("mcp__other__show_ui"));
         assert!(!is_tool("show_ui"));
         assert!(!is_tool("mcp__agentloft__browser_click"));
+        assert!(is_tool_call("mcp__agentloft__show_ui", ""));
+        assert!(is_tool_call(
+            "Mcp_agentloft_show_ui",
+            "Run mcp_agentloft_show_ui"
+        ));
+        assert!(is_tool_call("mcp_agentloft_show_ui", ""));
+        assert!(is_tool_call("Other", "@agentloft/show_ui"));
+        assert!(!is_tool_call("Other", "@other/show_ui"));
+        assert!(!is_tool_call("Shell", "@agentloft/show_ui"));
     }
 
     #[test]

@@ -33,6 +33,7 @@ function copyWithCommand(text) {
     box.value = text;
     document.body.append(box);
     box.select();
+    box.setSelectionRange(0, text.length);
     document.execCommand("copy");
     box.remove();
     before?.focus({ preventScroll: true });
@@ -107,13 +108,13 @@ function fixClipboard() {
   const clipboard = {
     writeText: async (text) => {
       if (!own) {
-        if (!copyWithCommand(text)) throw new DOMException("Couldn't copy", "NotAllowedError");
+        if (!copyWithCommand(text)) console.warn("agentloft: clipboard copy failed");
         return;
       }
       try {
         await own.writeText(text);
       } catch (error) {
-        if (!copyWithCommand(text)) throw error;
+        if (!copyWithCommand(text)) console.warn("agentloft: clipboard copy failed", error);
       }
     },
     read: async () => {

@@ -181,20 +181,22 @@
   };
 
   // The page itself only: it changed by its own doing (a timer, an answer
-  // that came in). The host shows a picture of it most of the time, and
-  // wants a new one. At most five times a second.
+  // that came in, or an external CDN script/image finishing its load). The
+  // host shows a picture of it most of the time, and wants a new one. At most
+  // five times a second.
   let told = 0;
   let telling = 0;
+  const noteChanged = () => {
+    if (!real || telling) return;
+    telling = setTimeout(() => {
+      telling = 0;
+      told = performance.now();
+      post({ kind: "changed" });
+    }, Math.max(0, 200 - (performance.now() - told)));
+  };
   const changes =
     real && typeof MutationObserver === "function"
-      ? new MutationObserver(() => {
-          if (telling) return;
-          telling = setTimeout(() => {
-            telling = 0;
-            told = performance.now();
-            post({ kind: "changed" });
-          }, Math.max(0, 200 - (performance.now() - told)));
-        })
+      ? new MutationObserver(noteChanged)
       : null;
 
   // Whether the page has the keyboard at all (it was clicked into).
@@ -256,8 +258,14 @@
     (event) => post({ kind: "blocked", url: String(event.blockedURI || "") }),
     true,
   );
-  // Images and fonts arriving change the height without a resize of ours.
-  listen(document, "load", measure, true);
+  // Images, scripts and fonts arriving change the height or paint onto
+  // canvases without mutating the DOM.
+  const onLoad = () => {
+    measure();
+    noteChanged();
+  };
+  listen(document, "load", onLoad, true);
+  listen(window, "load", onLoad, false);
   if (real) {
     listen(document, "mouseover", onOver, true);
     listen(document, "mousedown", onOver, true);

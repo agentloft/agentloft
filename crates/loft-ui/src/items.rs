@@ -503,6 +503,7 @@ pub fn render_row(
         && ix > 0
         && matches!(state.rows.get(ix - 1), Some(Row::Item(j))
             if crate::store::is_steer(&model.items, *j));
+    let narrow = crate::theme::is_narrow(window);
     let content = match row {
         // Your messages say where they're drawn (the turn map lights the
         // ticks of those in view).
@@ -517,6 +518,7 @@ pub fn render_row(
                     &model.items[*i],
                     p,
                     !follows_steer,
+                    narrow,
                 ))
                 // Said while the agent was working: marked as a steer, in
                 // the space a message keeps above itself. Steers said one
@@ -631,7 +633,7 @@ pub(crate) fn render_item(
     item: &Item,
     p: &Palette,
 ) -> AnyElement {
-    render_item_spaced(thread, state, item, p, true)
+    render_item_spaced(thread, state, item, p, true, false)
 }
 
 /// `render_item`; `space_above` is the room a message of yours keeps above
@@ -642,6 +644,7 @@ fn render_item_spaced(
     item: &Item,
     p: &Palette,
     space_above: bool,
+    narrow: bool,
 ) -> AnyElement {
     if crate::ask::is_record(item) {
         return crate::ask::render_record(thread, state, item, p);
@@ -1021,11 +1024,12 @@ fn render_item_spaced(
                                     }),
                             )
                             // Under the bubble: show more, and copy on hover
-                            // (or while it shows ✓).
+                            // (always visible on narrow/touch screens or while
+                            // it shows ✓).
                             .child(
                                 h_flex().gap_1().items_center().children(toggle).child(
                                     div()
-                                        .when(!pinned, |d| d.invisible())
+                                        .when(!pinned && !narrow, |d| d.invisible())
                                         .group_hover(group, |d| d.visible())
                                         .child(copy_button(
                                             copy_id,

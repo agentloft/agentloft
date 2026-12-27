@@ -1102,10 +1102,11 @@ pub(crate) fn render_record(
     let open = request.is_some_and(|r| r.status == RequestStatus::Open);
     let declined = item.status == ItemStatus::Declined
         || request.is_some_and(|r| {
-            matches!(
-                r.decision,
-                Some(DecisionKind::Deny | DecisionKind::DenyAndStop)
-            )
+            r.status == RequestStatus::Expired
+                || matches!(
+                    r.decision,
+                    Some(DecisionKind::Deny | DecisionKind::DenyAndStop)
+                )
         });
     let fold_key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
     let unfolded = state.is_expanded(&fold_key, false);

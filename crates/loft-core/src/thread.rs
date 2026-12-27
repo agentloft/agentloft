@@ -1157,6 +1157,7 @@ impl ThreadActor {
                 "a turn is already running in this thread",
             ));
         }
+        self.dismiss_async_questions()?;
         self.turn_started = false;
         self.turn_deferred_handoff =
             is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
@@ -1350,6 +1351,7 @@ impl ThreadActor {
         let Some(turn) = self.turn.clone() else {
             return self.send_message(text, attachments);
         };
+        self.dismiss_async_questions()?;
         let can_steer = self
             .core
             .harness(&self.thread.harness)
@@ -1972,13 +1974,35 @@ impl ThreadActor {
                 "secret requests must be answered with submit_secret",
             ));
         }
+        let open_req = self.find_open_request(&native)?;
+        let is_async_question = open_req
+            .as_ref()
+            .is_some_and(RuntimeRequest::is_async_question);
+        let plan = open_req
+            .as_ref()
+            .is_some_and(|r| r.kind == RequestKind::Plan);
+        if is_async_question && self.session.is_none() {
+            let questions = open_req
+                .as_ref()
+                .map(RuntimeRequest::questions)
+                .unwrap_or_default();
+            self.resolve_request_with(&native, Some(decision), answer.clone())?;
+            if matches!(
+                decision,
+                DecisionKind::AllowOnce | DecisionKind::AllowSession
+            ) && let Some(reply) = answer
+            {
+                let text = reply.format_answers(&questions);
+                if !text.is_empty() {
+                    return self.send_message(text, Vec::new());
+                }
+            }
+            return Ok(Response::Ok);
+        }
         let session = self
             .session
             .as_ref()
             .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "session is not running"))?;
-        let plan = self
-            .find_open_request(&native)?
-            .is_some_and(|r| r.kind == RequestKind::Plan);
         session
             .commands
             .send(SessionCommand::Respond {
@@ -2375,12 +2399,15 @@ impl ThreadActor {
                     return Ok(());
                 };
                 let ItemBody::ToolCall {
-                    tool, input: slot, ..
+                    tool,
+                    title,
+                    input: slot,
+                    ..
                 } = &mut item.body
                 else {
                     return Ok(());
                 };
-                let view = loft_view::is_tool(tool);
+                let view = loft_view::is_tool_call(tool, title);
                 if partial && let Some(map) = input.as_object_mut() {
                     // Marks an input that isn't all there yet.
                     map.insert(loft_view::PARTIAL.into(), true.into());
@@ -2705,17 +2732,32 @@ impl ThreadActor {
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
         self.items = keep;
-        // Expire approvals that were never answered.
-        let open: Vec<String> = self.requests.drain().map(|(_, n)| n).collect();
+        // Expire approvals that were never answered. Async questions
+        // (`detail["async"] == true`, e.g. Codex `request_user_input_async`)
+        // stay open after a completed turn so the user can still answer them.
+        if !self.requests.is_empty() {
+            let stored = self.core.with_store(|s| s.requests(&self.thread.id))?;
+            let mut by_id: HashMap<RequestId, RuntimeRequest> = stored
+                .into_iter()
+                .filter(|r| r.status == RequestStatus::Open)
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            let mut kept_requests = HashMap::new();
+            for (id, native) in self.requests.drain() {
+                if let Some(mut request) = by_id.remove(&id) {
+                    if status == TurnStatus::Completed && request.is_async_question() {
+                        kept_requests.insert(id, native);
+                    } else {
+                        request.status = RequestStatus::Expired;
+                        events.push(Event::RequestUpdated { request });
+                    }
+                }
+            }
+            self.requests = kept_requests;
+        }
         // Whoever waits on the agent's own asks hears no.
         self.agent_asked.clear();
         self.secret_asked.clear();
-        for native in open {
-            if let Some(mut request) = self.find_open_request(&native)? {
-                request.status = RequestStatus::Expired;
-                events.push(Event::RequestUpdated { request });
-            }
-        }
         if let Some(error) = error.clone().filter(|_| status == TurnStatus::Failed) {
             let item = self.new_item(
                 self.turn_id(),
@@ -2783,7 +2825,11 @@ impl ThreadActor {
             finished = Some(turn.clone());
             events.push(Event::TurnUpdated { turn });
         }
-        self.thread.status = ThreadStatus::Idle;
+        self.thread.status = if !self.requests.is_empty() || self.handovers > 0 {
+            ThreadStatus::WaitingApproval
+        } else {
+            ThreadStatus::Idle
+        };
         self.thread.updated_at_ms = now_ms();
         // Stopped by the usage limit: say so on the thread, and carry on at
         // the reset if that is wanted (the setting, or a turn that was
@@ -2817,6 +2863,7 @@ impl ThreadActor {
         self.send_next = status == TurnStatus::Completed && !self.queue.is_empty();
         if status == TurnStatus::Completed
             && self.queue.is_empty()
+            && self.requests.is_empty()
             && let Some(turn_id) = finished_id
         {
             self.want_suggestion(turn_id);
@@ -2942,8 +2989,9 @@ impl ThreadActor {
             .values()
             .filter(|i| i.thread_id == self.thread.id)
             .find(|i| {
-                matches!(&i.body, ItemBody::ToolCall { tool, input, .. }
-                    if loft_view::is_tool(tool) && input["html"].as_str() == Some(html.as_str()))
+                matches!(&i.body, ItemBody::ToolCall { tool, title, input, .. }
+                    if loft_view::is_tool_call(tool, title)
+                        && input["html"].as_str() == Some(html.as_str()))
             })
             .map(|i| i.id.clone());
         let item_id = match reported {
@@ -3024,6 +3072,50 @@ impl ThreadActor {
         Ok(requests.into_iter().find(|r| {
             r.status == RequestStatus::Open && app_id.as_ref().is_none_or(|id| &r.id == id)
         }))
+    }
+
+    /// Dismiss open async question cards when the user replies directly in chat.
+    fn dismiss_async_questions(&mut self) -> CoreResult<()> {
+        if self.requests.is_empty() {
+            return Ok(());
+        }
+        let stored = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        let mut by_id: HashMap<RequestId, RuntimeRequest> = stored
+            .into_iter()
+            .filter(|r| r.status == RequestStatus::Open)
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        let mut events = Vec::new();
+        let mut kept = HashMap::new();
+        for (id, native) in self.requests.drain() {
+            if let Some(mut request) = by_id.remove(&id) {
+                if request.is_async_question() {
+                    request.status = RequestStatus::Expired;
+                    events.push(Event::RequestUpdated { request });
+                } else {
+                    kept.insert(id, native);
+                }
+            }
+        }
+        self.requests = kept;
+        if !events.is_empty() {
+            if self.requests.is_empty()
+                && self.handovers == 0
+                && self.thread.status == ThreadStatus::WaitingApproval
+            {
+                self.thread.status = if self.turn.is_some() {
+                    ThreadStatus::Running
+                } else {
+                    ThreadStatus::Idle
+                };
+                self.thread.updated_at_ms = now_ms();
+                events.push(Event::ThreadUpdated {
+                    thread: self.thread.clone(),
+                });
+            }
+            self.core.commit(events)?;
+        }
+        Ok(())
     }
 
     fn resolve_request(&mut self, native: &str, decision: Option<DecisionKind>) -> CoreResult<()> {

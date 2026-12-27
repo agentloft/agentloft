@@ -536,7 +536,7 @@ impl Browser {
         }
     }
 
-    async fn set_view_theme(&self, page: &Arc<Page>, theme: &Theme) {
+    async fn set_view_theme(self: &Arc<Self>, page: &Arc<Page>, theme: &Theme) {
         let Some(view) = &page.view else {
             return;
         };
@@ -553,6 +553,7 @@ impl Browser {
             let _ = self
                 .run_in(page, &loft_view::theme_script(&theme), None)
                 .await;
+            self.picture_soon(page);
         }
     }
 
@@ -586,6 +587,8 @@ impl Browser {
         }
         if let Err(err) = self.write_view(page).await {
             tracing::debug!(%err, "writing a view");
+        } else {
+            self.picture_soon(page);
         }
     }
 

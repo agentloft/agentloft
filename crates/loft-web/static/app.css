@@ -148,5 +148,5 @@ html, body {
   font: inherit;
   cursor: pointer;
 }
-#copy-box { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; }
+#copy-box { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; font-size: 16px; }
 #pair-error { min-height: 1.5em; color: var(--danger) !important; }

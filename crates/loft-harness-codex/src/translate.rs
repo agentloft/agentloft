@@ -8,7 +8,7 @@ use loft_protocol::{
     Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone)]
 pub enum Out {
@@ -81,14 +81,17 @@ impl QueryPart {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum ApprovalKind {
     /// `item/commandExecution|fileChange/requestApproval` → `{decision}`.
     Decision,
     /// MCP tool call via `mcpServer/elicitation/request` → `{action}`.
     McpTool,
-    /// Questions via `item/tool/requestUserInput` → `{answers}`.
+    /// Blocking questions via `item/tool/requestUserInput` → `{answers}`.
     UserInput,
+    /// Async questions via `agentMessage.questions` (`request_user_input_async`)
+    /// → answered via `turn/steer` (mid-turn) or `turn/start` (after turn end).
+    AsyncUserInput(Vec<Question>),
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +169,9 @@ pub struct Translator {
     open_spawns: HashMap<String, String>,
     /// Spawns whose agent thread hasn't been seen yet, oldest first.
     unclaimed: VecDeque<String>,
+    /// `agentMessage` item ids that carried `questions` (`request_user_input_async`)
+    /// and were translated into `AskUserQuestion` items + question requests.
+    async_question_items: HashSet<String>,
 }
 
 /// What `/init` asks Codex to do (Codex's own command isn't available over
@@ -896,6 +902,85 @@ impl Translator {
         self.start_turn_with_handoff(text, images, None)
     }
 
+    /// Resolve and drop any open async question cards (e.g. when the user
+    /// replies directly in the composer instead of clicking the card).
+    fn dismiss_async_questions(&mut self) -> Vec<Out> {
+        let ids: Vec<String> = self
+            .approvals
+            .iter()
+            .filter(|(_, open)| matches!(open.kind, ApprovalKind::AsyncUserInput(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                self.approvals
+                    .remove(&id)
+                    .map(|_| Out::Event(HarnessEvent::RequestResolved { native_id: id }))
+            })
+            .collect()
+    }
+
+    /// Translate an `agentMessage` with `questions` (`request_user_input_async`)
+    /// into an `AskUserQuestion` record item and an open `RequestKind::Question`.
+    fn on_async_questions(&mut self, completed: bool, item: &Value) -> Vec<Out> {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            return vec![];
+        };
+        let questions = async_user_input_questions(item);
+        if questions.is_empty() {
+            return vec![];
+        }
+        let first = questions
+            .first()
+            .map(|q| q.question.clone())
+            .unwrap_or_default();
+        let already_seen = !self.async_question_items.insert(id.clone());
+        let body = ItemBody::ToolCall {
+            tool: "AskUserQuestion".into(),
+            tool_kind: ToolKind::Other,
+            title: first.clone(),
+            input: json!({ "questions": questions }),
+            output: None,
+            is_error: false,
+            images: Vec::new(),
+        };
+        let mut out = Vec::new();
+        if !already_seen {
+            out.push(Out::Event(HarnessEvent::ItemStarted {
+                native_id: id.clone(),
+                body: body.clone(),
+                parent: None,
+            }));
+            let req_id = format!("async-q:{id}");
+            self.approvals.insert(
+                req_id.clone(),
+                OpenApproval {
+                    kind: ApprovalKind::AsyncUserInput(questions.clone()),
+                    rpc_id: Value::Null,
+                    available: vec![],
+                    command: None,
+                },
+            );
+            out.push(Out::Event(HarnessEvent::RequestOpened {
+                native_id: req_id,
+                kind: RequestKind::Question,
+                title: format!("Question: {first}"),
+                detail: json!({ "questions": questions, "async": true }),
+                options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+                related_item: Some(id.clone()),
+            }));
+        }
+        if completed {
+            out.push(Out::Event(HarnessEvent::ItemCompleted {
+                native_id: id,
+                body: Some(body),
+                tool_result: None,
+                status: ItemStatus::Completed,
+            }));
+        }
+        out
+    }
+
     /// A prompt with image file paths and an optional cross-harness handoff.
     pub fn start_turn_with_handoff(
         &mut self,
@@ -903,10 +988,11 @@ impl Translator {
         images: &[String],
         handoff: Option<HandoffContext>,
     ) -> Vec<Out> {
+        let mut out = self.dismiss_async_questions();
         self.interrupted = false;
         self.usage = None;
         self.own_turn_pending = true;
-        let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
+        out.push(Out::Event(HarnessEvent::TurnStarted));
         match self.thread_id.clone() {
             Some(thread) => {
                 out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
@@ -921,13 +1007,15 @@ impl Translator {
     /// A message for the running turn (`turn/steer`); with no turn
     /// running, a new one.
     pub fn steer_with(&mut self, text: &str, images: &[String]) -> Vec<Out> {
+        let mut out = self.dismiss_async_questions();
         let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) else {
             if self.own_turn_pending || !self.queued.is_empty() {
                 // Our turn is on its way: steer it once it has an id.
                 self.steer_backlog.push((text.to_owned(), images.to_vec()));
-                return vec![];
+                return out;
             }
-            return self.start_turn_with(text, images);
+            out.extend(self.start_turn_with(text, images));
+            return out;
         };
         let mut input = vec![json!({ "type": "text", "text": text })];
         input.extend(
@@ -935,11 +1023,12 @@ impl Translator {
                 .iter()
                 .map(|path| json!({ "type": "localImage", "path": path })),
         );
-        vec![Out::Send(self.request(
+        out.push(Out::Send(self.request(
             Pending::Steer(text.to_owned(), images.to_vec()),
             "turn/steer",
             json!({ "threadId": thread, "expectedTurnId": turn, "input": input }),
-        ))]
+        )));
+        out
     }
 
     /// Send the messages that waited for the turn's id.
@@ -1001,6 +1090,28 @@ impl Translator {
         let Some(open) = self.approvals.remove(request_id) else {
             return vec![];
         };
+        if let ApprovalKind::AsyncUserInput(questions) = open.kind {
+            let mut out = vec![Out::Event(HarnessEvent::RequestResolved {
+                native_id: request_id.to_owned(),
+            })];
+            if matches!(
+                decision,
+                DecisionKind::AllowOnce | DecisionKind::AllowSession
+            ) && let Some(reply) = reply
+            {
+                let text = reply.format_answers(&questions);
+                if !text.is_empty() {
+                    if self.turn_id.is_some() || self.own_turn_pending || !self.queued.is_empty() {
+                        out.extend(self.steer_with(&text, &[]));
+                    } else {
+                        out.extend(self.start_turn(&text));
+                    }
+                }
+            } else if decision == DecisionKind::DenyAndStop {
+                out.extend(self.interrupt());
+            }
+            return out;
+        }
         if decision == DecisionKind::DenyAndStop {
             self.interrupted = true;
         }
@@ -1025,6 +1136,7 @@ impl Translator {
                     .collect();
                 json!({ "answers": answers })
             }
+            ApprovalKind::AsyncUserInput(_) => unreachable!(),
         };
         let mut out = vec![
             Out::Send(json!({ "id": open.rpc_id, "result": result })),
@@ -1337,6 +1449,9 @@ impl Translator {
             }
             "item/started" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
+                if has_async_questions(item) {
+                    return self.on_async_questions(false, item);
+                }
                 if item.get("type").and_then(Value::as_str) == Some("contextCompaction") {
                     self.compacting = item.get("id").and_then(Value::as_str).map(str::to_owned);
                 }
@@ -1365,9 +1480,15 @@ impl Translator {
                     _ => HarnessEvent::Notice { level, text },
                 })]
             }
-            "item/completed" => item_completed(p.get("item").unwrap_or(&Value::Null), &self.cwd)
-                .map(|e| vec![Out::Event(e)])
-                .unwrap_or_default(),
+            "item/completed" => {
+                let item = p.get("item").unwrap_or(&Value::Null);
+                if has_async_questions(item) {
+                    return self.on_async_questions(true, item);
+                }
+                item_completed(item, &self.cwd)
+                    .map(|e| vec![Out::Event(e)])
+                    .unwrap_or_default()
+            }
             "item/agentMessage/delta" => delta(p, DeltaChannel::Text),
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 delta(p, DeltaChannel::Reasoning)
@@ -1437,11 +1558,20 @@ impl Translator {
                 if let Some(u) = usage.as_mut() {
                     u.duration_ms = turn.get("durationMs").and_then(Value::as_u64);
                 }
-                let mut out: Vec<Out> = self
-                    .approvals
-                    .drain()
-                    .map(|(id, _)| Out::Event(HarnessEvent::RequestResolved { native_id: id }))
-                    .collect();
+                let mut out = Vec::new();
+                // Blocking approvals end with the turn; async questions stay
+                // open after a completed turn so the user can still answer.
+                let mut kept = HashMap::new();
+                for (id, open) in self.approvals.drain() {
+                    if status == TurnStatus::Completed
+                        && matches!(open.kind, ApprovalKind::AsyncUserInput(_))
+                    {
+                        kept.insert(id, open);
+                    } else {
+                        out.push(Out::Event(HarnessEvent::RequestResolved { native_id: id }));
+                    }
+                }
+                self.approvals = kept;
                 // Subagents not heard back from end with the turn.
                 let open: Vec<String> = self.open_spawns.keys().cloned().collect();
                 for spawn in open {
@@ -1814,6 +1944,68 @@ fn tool_body(item: &Value, cwd: &str) -> Option<ItemBody> {
         }
         _ => return None,
     })
+}
+
+/// `agentMessage` with `questions: Array<AsyncUserInputQuestion>`
+/// (`request_user_input_async`).
+fn has_async_questions(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("agentMessage")
+        && item
+            .get("questions")
+            .and_then(Value::as_array)
+            .is_some_and(|qs| !qs.is_empty())
+}
+
+/// `agentMessage.questions` (`AsyncUserInputQuestion`: `{ title, options }`)
+/// in canonical form.
+fn async_user_input_questions(item: &Value) -> Vec<Question> {
+    item.get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(ix, q)| {
+            let title = q
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let options: Vec<QuestionOption> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    o.as_str()
+                        .map(|label| QuestionOption {
+                            label: label.to_owned(),
+                            description: String::new(),
+                        })
+                        .or_else(|| {
+                            let label = o.get("label").and_then(Value::as_str)?;
+                            Some(QuestionOption {
+                                label: label.to_owned(),
+                                description: o
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            })
+                        })
+                })
+                .collect();
+            Some(Question {
+                id: format!("q{ix}"),
+                header: String::new(),
+                question: title,
+                multi_select: false,
+                allow_other: true,
+                secret: false,
+                options,
+            })
+        })
+        .collect()
 }
 
 /// `item/tool/requestUserInput`'s questions in canonical form.
@@ -2718,6 +2910,143 @@ mod tests {
         let Out::Send(v) = &out[0] else { panic!() };
         assert_eq!(v["id"], 7);
         assert_eq!(v["result"]["answers"]["db"]["answers"][0], "SQLite");
+    }
+
+    #[test]
+    fn async_questions_open_card_and_steer_mid_turn() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("t1".into());
+        t.turn_id = Some("u1".into());
+        // Codex 0.180.0 `request_user_input_async`: item/started then item/completed
+        // with `delivery: "async"` and `questions: [{ title, options }]`.
+        let started = r#"{"method":"item/started","params":{"threadId":"t1","turnId":"u1","item":{"type":"agentMessage","id":"call_q1","text":"What is your favorite color?\n- Red\n- Blue","phase":"final_answer","delivery":"async","questions":[{"title":"What is your favorite color?","options":["Red","Blue"]},{"title":"Any notes?","options":null}]}}}"#;
+        let completed = r#"{"method":"item/completed","params":{"threadId":"t1","turnId":"u1","item":{"type":"agentMessage","id":"call_q1","text":"What is your favorite color?\n- Red\n- Blue","phase":"final_answer","delivery":"async","questions":[{"title":"What is your favorite color?","options":["Red","Blue"]},{"title":"Any notes?","options":null}]}}}"#;
+        let out = t.on_line(started);
+        assert!(matches!(
+            &out[0],
+            Out::Event(HarnessEvent::ItemStarted {
+                native_id,
+                body: ItemBody::ToolCall { tool, .. },
+                ..
+            }) if native_id == "call_q1" && tool == "AskUserQuestion"
+        ));
+        let Out::Event(HarnessEvent::RequestOpened {
+            native_id,
+            kind,
+            detail,
+            related_item,
+            ..
+        }) = &out[1]
+        else {
+            panic!("expected RequestOpened, got {out:?}");
+        };
+        assert_eq!(*kind, RequestKind::Question);
+        assert_eq!(detail["async"], true);
+        assert_eq!(related_item.as_deref(), Some("call_q1"));
+        let qs: Vec<Question> = serde_json::from_value(detail["questions"].clone()).unwrap();
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0].question, "What is your favorite color?");
+        assert_eq!(qs[0].options.len(), 2);
+        assert!(qs[0].allow_other);
+        assert!(qs[1].options.is_empty() && qs[1].allow_other);
+
+        // item/completed finishes the item without opening a duplicate request.
+        let done = t.on_line(completed);
+        assert_eq!(done.len(), 1);
+        assert!(matches!(
+            &done[0],
+            Out::Event(HarnessEvent::ItemCompleted { native_id, .. }) if native_id == "call_q1"
+        ));
+
+        // Answering while the turn is active steers the running turn.
+        let reply = RequestReply {
+            answers: vec![
+                loft_protocol::QuestionAnswer {
+                    id: qs[0].id.clone(),
+                    answers: vec!["Blue".into()],
+                },
+                loft_protocol::QuestionAnswer {
+                    id: qs[1].id.clone(),
+                    answers: vec!["Keep it brief".into()],
+                },
+            ],
+            message: None,
+        };
+        let ans = t.respond(native_id, DecisionKind::AllowOnce, Some(reply));
+        let sent = ans
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v) => Some(v),
+                _ => None,
+            })
+            .expect("expected turn/steer");
+        assert_eq!(sent["method"], "turn/steer");
+        assert_eq!(sent["params"]["expectedTurnId"], "u1");
+        assert_eq!(
+            sent["params"]["input"][0]["text"],
+            "- What is your favorite color?: Blue\n- Any notes?: Keep it brief"
+        );
+    }
+
+    #[test]
+    fn async_questions_survive_turn_completed_and_start_next_turn() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("t1".into());
+        t.turn_id = Some("u1".into());
+        let item = r#"{"method":"item/started","params":{"threadId":"t1","turnId":"u1","item":{"type":"agentMessage","id":"call_q2","text":"Pick one","delivery":"async","questions":[{"title":"Pick one","options":["A","B"]}]}}}"#;
+        let out = t.on_line(item);
+        let req_id = match &out[1] {
+            Out::Event(HarnessEvent::RequestOpened { native_id, .. }) => native_id.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        // Turn completes while waiting for the user's answer: request stays open.
+        let end = t.on_line(
+            r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"completed"}}}"#,
+        );
+        assert!(
+            !end.iter()
+                .any(|o| matches!(o, Out::Event(HarnessEvent::RequestResolved { .. }))),
+            "async question must stay open across completed turn: {end:?}"
+        );
+
+        // Answering after turn/completed starts a new turn with the answer.
+        let reply = RequestReply {
+            answers: vec![loft_protocol::QuestionAnswer {
+                id: "q0".into(),
+                answers: vec!["B".into()],
+            }],
+            message: None,
+        };
+        let ans = t.respond(&req_id, DecisionKind::AllowOnce, Some(reply));
+        assert!(
+            ans.iter()
+                .any(|o| matches!(o, Out::Event(HarnessEvent::TurnStarted)))
+        );
+        let sent = ans
+            .iter()
+            .find_map(|o| match o {
+                Out::Send(v) => Some(v),
+                _ => None,
+            })
+            .expect("expected turn/start");
+        assert_eq!(sent["method"], "turn/start");
+        assert_eq!(sent["params"]["input"][0]["text"], "Pick one: B");
+
+        // Sending a regular message while another async question is open dismisses it.
+        t.turn_id = Some("u2".into());
+        let out2 = t.on_line(
+            r#"{"method":"item/started","params":{"threadId":"t1","turnId":"u2","item":{"type":"agentMessage","id":"call_q3","text":"Again?","delivery":"async","questions":[{"title":"Again?","options":["Yes","No"]}]}}}"#,
+        );
+        let req_id2 = match &out2[1] {
+            Out::Event(HarnessEvent::RequestOpened { native_id, .. }) => native_id.clone(),
+            other => panic!("{other:?}"),
+        };
+        let steer_out = t.steer_with("Never mind", &[]);
+        assert!(steer_out.iter().any(|o| matches!(
+            o,
+            Out::Event(HarnessEvent::RequestResolved { native_id }) if native_id == &req_id2
+        )));
     }
 
     #[test]

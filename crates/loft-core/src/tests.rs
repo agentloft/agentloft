@@ -459,6 +459,256 @@ async fn question_answers_reach_the_agent_and_stay_on_record() {
 }
 
 #[tokio::test]
+async fn async_question_stays_open_after_turn_and_answers_start_next_turn() {
+    use loft_harness::{
+        Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionHandle,
+    };
+
+    struct AsyncQuestionHarness;
+    impl Harness for AsyncQuestionHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId("async-q".into())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                steer: true,
+                ..Default::default()
+            }
+        }
+        fn open_session(&self, _cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+            let (handle, mut ends) = SessionHandle::pair();
+            tokio::spawn(async move {
+                let mut counter = 0u32;
+                while let Some(cmd) = ends.commands.recv().await {
+                    match cmd {
+                        SessionCommand::StartTurn(input) => {
+                            counter += 1;
+                            let _ = ends.events.send(HarnessEvent::TurnStarted);
+                            let item_id = format!("q-item-{counter}");
+                            let req_id = format!("async-q:{item_id}");
+                            if input.text.contains("ask") {
+                                let questions = vec![loft_protocol::Question {
+                                    id: "q0".into(),
+                                    header: String::new(),
+                                    question: "Favorite color?".into(),
+                                    options: vec![
+                                        loft_protocol::QuestionOption {
+                                            label: "Red".into(),
+                                            description: String::new(),
+                                        },
+                                        loft_protocol::QuestionOption {
+                                            label: "Blue".into(),
+                                            description: String::new(),
+                                        },
+                                    ],
+                                    multi_select: false,
+                                    allow_other: true,
+                                    secret: false,
+                                }];
+                                let _ = ends.events.send(HarnessEvent::ItemStarted {
+                                    native_id: item_id.clone(),
+                                    body: ItemBody::ToolCall {
+                                        tool: "AskUserQuestion".into(),
+                                        tool_kind: loft_protocol::ToolKind::Other,
+                                        title: "Favorite color?".into(),
+                                        input: serde_json::json!({ "questions": questions }),
+                                        output: None,
+                                        is_error: false,
+                                        images: vec![],
+                                    },
+                                    parent: None,
+                                });
+                                let _ = ends.events.send(HarnessEvent::RequestOpened {
+                                    native_id: req_id,
+                                    kind: loft_protocol::RequestKind::Question,
+                                    title: "Question: Favorite color?".into(),
+                                    detail: serde_json::json!({ "questions": questions, "async": true }),
+                                    options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+                                    related_item: Some(item_id.clone()),
+                                });
+                                let _ = ends.events.send(HarnessEvent::ItemCompleted {
+                                    native_id: item_id,
+                                    body: None,
+                                    tool_result: None,
+                                    status: ItemStatus::Completed,
+                                });
+                            } else {
+                                let msg_id = format!("m-{counter}");
+                                let _ = ends.events.send(HarnessEvent::ItemStarted {
+                                    native_id: msg_id.clone(),
+                                    body: ItemBody::AssistantMessage {
+                                        text: format!("Echo: {}", input.text),
+                                    },
+                                    parent: None,
+                                });
+                                let _ = ends.events.send(HarnessEvent::ItemCompleted {
+                                    native_id: msg_id,
+                                    body: None,
+                                    tool_result: None,
+                                    status: ItemStatus::Completed,
+                                });
+                            }
+                            let _ = ends.events.send(HarnessEvent::TurnCompleted {
+                                status: TurnStatus::Completed,
+                                usage: None,
+                                error: None,
+                            });
+                        }
+                        SessionCommand::Respond {
+                            native_request_id,
+                            decision,
+                            reply,
+                        } => {
+                            let _ = ends.events.send(HarnessEvent::RequestResolved {
+                                native_id: native_request_id,
+                            });
+                            if decision == DecisionKind::AllowOnce
+                                && let Some(reply) = reply
+                            {
+                                let answer = reply.format_answers(&[loft_protocol::Question {
+                                    id: "q0".into(),
+                                    question: "Favorite color?".into(),
+                                    ..Default::default()
+                                }]);
+                                let _ = ends.events.send(HarnessEvent::TurnStarted);
+                                let _ = ends.events.send(HarnessEvent::ItemStarted {
+                                    native_id: "ans-reply".into(),
+                                    body: ItemBody::AssistantMessage {
+                                        text: format!("Picked: {answer}"),
+                                    },
+                                    parent: None,
+                                });
+                                let _ = ends.events.send(HarnessEvent::ItemCompleted {
+                                    native_id: "ans-reply".into(),
+                                    body: None,
+                                    tool_result: None,
+                                    status: ItemStatus::Completed,
+                                });
+                                let _ = ends.events.send(HarnessEvent::TurnCompleted {
+                                    status: TurnStatus::Completed,
+                                    usage: None,
+                                    error: None,
+                                });
+                            }
+                        }
+                        SessionCommand::Shutdown => break,
+                        _ => {}
+                    }
+                }
+            });
+            Ok(handle)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let core = Core::new(
+        Store::open(&db).unwrap(),
+        vec![Arc::new(AsyncQuestionHarness)],
+        CoreOptions {
+            flush_interval: Duration::from_millis(20),
+            secrets_dir: dir.path().join("secrets"),
+            ..Default::default()
+        },
+    );
+    let Response::Project { project } = core
+        .handle(Request::AddProject {
+            path: dir.path().to_string_lossy().into_owned(),
+            name: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Response::Thread { thread } = core
+        .handle(Request::CreateThread {
+            project_id: project.id,
+            harness: HarnessId("async-q".into()),
+            title: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    // 1. Agent asks an async question and immediately completes the turn.
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "please ask".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, turn_done).await;
+    let (thread_now, turns, _, requests) = thread_snapshot(&core, &thread.id);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, TurnStatus::Completed);
+    assert_eq!(thread_now.status, ThreadStatus::WaitingApproval);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].status, RequestStatus::Open);
+
+    // 2. Answering the card after turn/completed starts the next turn and delivers it.
+    let reply = loft_protocol::RequestReply {
+        answers: vec![loft_protocol::QuestionAnswer {
+            id: "q0".into(),
+            answers: vec!["Blue".into()],
+        }],
+        message: None,
+    };
+    core.handle(Request::RespondRequest {
+        thread_id: thread.id.clone(),
+        request_id: requests[0].id.clone(),
+        decision: DecisionKind::AllowOnce,
+        reply: Some(reply),
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 2
+            && turns[1].status == TurnStatus::Completed
+            && t.status == ThreadStatus::Idle
+    })
+    .await;
+    let (_, _, items, requests) = thread_snapshot(&core, &thread.id);
+    assert_eq!(requests[0].status, RequestStatus::Resolved);
+    assert!(items.iter().any(|i| matches!(&i.body,
+        ItemBody::AssistantMessage { text } if text.contains("Favorite color?: Blue"))));
+
+    // 3. Another async question dismissed when the user types a message instead.
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "please ask again".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |_, turns| {
+        turns.len() == 3 && turns[2].status == TurnStatus::Completed
+    })
+    .await;
+    let (_, _, _, requests) = thread_snapshot(&core, &thread.id);
+    assert_eq!(requests.last().unwrap().status, RequestStatus::Open);
+
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "actually never mind".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, |t, turns| {
+        turns.len() == 4
+            && turns[3].status == TurnStatus::Completed
+            && t.status == ThreadStatus::Idle
+    })
+    .await;
+    let (_, _, _, requests) = thread_snapshot(&core, &thread.id);
+    assert_eq!(requests.last().unwrap().status, RequestStatus::Expired);
+}
+
+#[tokio::test]
 async fn approving_a_plan_leaves_read_only_mode() {
     let f = fixture();
     let thread = new_thread(&f.core, f._dir.path()).await;

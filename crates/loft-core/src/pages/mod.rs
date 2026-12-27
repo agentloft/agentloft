@@ -744,6 +744,12 @@ impl Browser {
         }
         if start {
             self.start_pictures(page).await;
+            if page.view.is_some() {
+                // A static view that already finished painting before the
+                // first viewer subscribed may not emit a screencast frame on
+                // its own: take its picture right away.
+                self.picture_soon(page);
+            }
         } else if stop {
             if let Some(view) = &page.view {
                 view.left_alone();
@@ -1352,6 +1358,9 @@ impl Browser {
             .await;
         lock(&page.state).last_cast = 0;
         self.start_pictures(page).await;
+        if page.view.is_some() {
+            self.picture_soon(page);
+        }
     }
 
     /// Ask Chrome for pictures of the page. It refuses for a moment while a

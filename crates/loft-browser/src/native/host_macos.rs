@@ -1054,8 +1054,9 @@ fn no_peer_connections(wk: &WKWebView) -> bool {
     false
 }
 
-/// WebKit content rules: nothing loads but scripts, styles and fonts from
-/// `hosts`. (One rule a host: WebKit's filters have no `a|b`.)
+/// WebKit content rules: nothing loads but non-document resources from
+/// `hosts` (matching Chrome's `allowed_url` policy). (One rule a host:
+/// WebKit's filters have no `a|b`.)
 fn rules(hosts: &[&str]) -> String {
     let mut rules = vec![serde_json::json!({
         "trigger": { "url-filter": ".*" },
@@ -1065,7 +1066,7 @@ fn rules(hosts: &[&str]) -> String {
         serde_json::json!({
             "trigger": {
                 "url-filter": format!("^https://{}/", host.replace('.', "\\.")),
-                "resource-type": ["script", "style-sheet", "font"],
+                "resource-type": ["script", "style-sheet", "font", "raw", "image", "svg-document"],
             },
             "action": { "type": "ignore-previous-rules" },
         })

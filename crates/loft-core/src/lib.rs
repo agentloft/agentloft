@@ -1584,10 +1584,13 @@ impl Core {
         let found = found
             .filter(|i| &i.thread_id == thread)
             .ok_or_else(not_a_view)?;
-        let loft_protocol::ItemBody::ToolCall { tool, input, .. } = &found.body else {
+        let loft_protocol::ItemBody::ToolCall {
+            tool, title, input, ..
+        } = &found.body
+        else {
             return Err(not_a_view());
         };
-        if !loft_view::is_tool(tool) {
+        if !loft_view::is_tool_call(tool, title) {
             return Err(not_a_view());
         }
         let done = input[loft_view::PARTIAL] != true;

@@ -940,6 +940,18 @@ impl RuntimeRequest {
             .get("secret")
             .and_then(|s| serde_json::from_value(s.clone()).ok())
     }
+
+    /// An async question (e.g. Codex `request_user_input_async`) stays open
+    /// after a completed turn so the user can answer it even when the agent
+    /// yields back to wait.
+    pub fn is_async_question(&self) -> bool {
+        self.kind == RequestKind::Question
+            && self
+                .detail
+                .get("async")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    }
 }
 
 /// Default auto-delete timeout for ephemeral secret files (5 minutes).
@@ -1071,6 +1083,42 @@ pub struct RequestReply {
     /// Words for the agent (a plan sent back: what to change).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+impl RequestReply {
+    /// Format question answers as plain text for an agent that accepts replies
+    /// as a user message / steer (e.g. Codex `request_user_input_async`).
+    pub fn format_answers(&self, questions: &[Question]) -> String {
+        let mut lines = Vec::new();
+        for answer in &self.answers {
+            let joined = answer
+                .answers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if joined.is_empty() {
+                continue;
+            }
+            let prompt = questions
+                .iter()
+                .find(|q| q.id == answer.id)
+                .map(|q| q.question.trim())
+                .filter(|q| !q.is_empty())
+                .unwrap_or(answer.id.as_str());
+            lines.push((prompt, joined));
+        }
+        match lines.as_slice() {
+            [] => String::new(),
+            [(prompt, ans)] => format!("{prompt}: {ans}"),
+            many => many
+                .iter()
+                .map(|(prompt, ans)| format!("- {prompt}: {ans}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
