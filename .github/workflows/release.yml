@@ -5,7 +5,6 @@ name: Release
 #   like v0.1.0-rc1, as a pre-release).
 # - A push to the `release-test` branch, or running it by hand, builds
 #   everything without publishing: the files are the run's artifacts.
-# - Every night it builds on main, only to keep the build caches warm.
 #
 # What it publishes (the website's download buttons link to these names):
 #   Agentloft-macos-arm64.dmg
@@ -20,17 +19,14 @@ name: Release
 # Build caches: GitHub lets a run read only the caches of its own ref and of
 # main. A tag's run can never read another tag's, so every release used to
 # compile every dependency from nothing (13-20 minutes a platform). So the
-# caches are saved on main only: by the nightly run, which builds whenever
-# the dependencies changed since its last cache, and by running this by hand
-# on main. A tag's run reads them and saves nothing (a cache saved under a
-# tag is never read again, and uploading it took one to two minutes).
+# caches are saved on main only, when running this workflow by hand on main.
+# A tag's run reads them and saves nothing (a cache saved under a tag is
+# never read again, and uploading it took one to two minutes).
 
 on:
   push:
     tags: ["v*"]
     branches: [release-test]
-  schedule:
-    - cron: "23 3 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -48,9 +44,6 @@ env:
   # run reads the library CI built on main (same Zig, target and flags, so
   # the same library) instead of building it with Zig (one to four minutes).
   GHOSTTY_VT_CACHE_DIR: ${{ github.workspace }}/.ghostty-vt
-  # The nightly run only warms the caches: when its dependencies are cached
-  # exactly as they are now, it has nothing to add and skips the build.
-  WARM_ONLY: ${{ github.event_name == 'schedule' }}
 
 jobs:
   web:
@@ -90,11 +83,9 @@ jobs:
         run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
       # Building libghostty-vt (the terminal) downloads its Zig packages,
       # and a dropped download has failed releases: tried up to three times.
-      - if: env.WARM_ONLY != 'true' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
+      - run: |
           for try in 1 2 3; do cargo xtask web --release && exit 0; sleep 30; done; exit 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name != 'schedule'
         with:
           name: web
           path: target/web
@@ -139,14 +130,12 @@ jobs:
       # client goes in when it is packaged.
       # Building libghostty-vt (the terminal) downloads its Zig packages,
       # and a dropped download has failed releases: tried up to three times.
-      - if: env.WARM_ONLY != 'true' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
+      - run: |
           for try in 1 2 3; do cargo xtask bundle --stable --no-web && exit 0; sleep 30; done; exit 1
       # The web job builds the browser client meanwhile and is nearly always
       # done by now (5 minutes from nothing, against 13 or more here). Taken
       # from this run's artifacts as soon as it is there.
       - name: Web client (from the web job)
-        if: github.event_name != 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -164,7 +153,6 @@ jobs:
           echo "::error::no web client after 20 minutes"
           exit 1
       - name: Disk image
-        if: github.event_name != 'schedule'
         run: |
           mkdir -p dmg
           ditto target/bundle/stable/Agentloft.app dmg/Agentloft.app
@@ -179,7 +167,6 @@ jobs:
           size=$(( $(du -sm dmg | cut -f1) * 5 / 4 + 100 ))
           hdiutil create -volname Agentloft -srcfolder dmg -size "${size}m" -ov -format UDZO dist/Agentloft-macos-arm64.dmg
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name != 'schedule'
         with:
           name: macos
           path: dist/Agentloft-macos-arm64.dmg
@@ -222,8 +209,7 @@ jobs:
         run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
       # Building libghostty-vt (the terminal) downloads its Zig packages,
       # and a dropped download has failed releases: tried up to three times.
-      - if: env.WARM_ONLY != 'true' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
+      - run: |
           foreach ($try in 1..3) {
             cargo build --release -p loft-app -p loftd
             if ($LASTEXITCODE -eq 0) { exit 0 }
@@ -231,7 +217,6 @@ jobs:
           }
           exit 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name != 'schedule'
         with:
           name: build-windows
           path: |
@@ -245,7 +230,6 @@ jobs:
   # for it). CI runs the same tests on every push to main.
   test-windows:
     name: Test Windows (config, client, daemon end to end)
-    if: github.event_name != 'schedule'
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -316,11 +300,9 @@ jobs:
         run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
       # Building libghostty-vt (the terminal) downloads its Zig packages,
       # and a dropped download has failed releases: tried up to three times.
-      - if: env.WARM_ONLY != 'true' || steps.rust-cache.outputs.cache-hit != 'true'
-        run: |
+      - run: |
           for try in 1 2 3; do cargo build --release -p loft-app -p loftd && exit 0; sleep 30; done; exit 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name != 'schedule'
         with:
           name: build-linux
           path: |
@@ -331,7 +313,6 @@ jobs:
   package-windows:
     name: Package Windows
     needs: [web, build-windows]
-    if: github.event_name != 'schedule'
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -427,7 +408,6 @@ jobs:
   package-linux:
     name: Package Linux
     needs: [web, build-linux]
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
