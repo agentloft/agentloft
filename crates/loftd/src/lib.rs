@@ -228,8 +228,10 @@ async fn accept_loop(
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
-                    if !loft_client::local::peer_allowed(&stream, &paths.run_dir()) {
-                        tracing::warn!("rejected connection from another user");
+                    if let Err(refused) =
+                        loft_client::local::check_peer(&stream, &paths.run_dir())
+                    {
+                        tracing::warn!("rejected a connection: {refused}");
                         continue;
                     }
                     tokio::spawn(conn::serve_local(stream, hub.clone()));

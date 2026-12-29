@@ -12,6 +12,29 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
+/// Why the program at the other end of the socket isn't talked to.
+#[derive(Debug)]
+pub enum Refused {
+    /// It runs as another user.
+    OtherUser,
+    /// Whose it is couldn't be found out, which is no reason to trust it:
+    /// the system call that failed, and how.
+    Unverified { call: &'static str, err: io::Error },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OtherUser => write!(f, "it is another user's program"),
+            Self::Unverified { call, err } => {
+                write!(f, "couldn't verify whose program it is: {call}: {err}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Start `cmd` apart from this process, as the daemon is: its own process
 /// group (signals for this one's terminal don't reach it) and, on Windows,
 /// no console window. The daemon's children (git, agents, shells) share its
@@ -67,15 +90,16 @@ mod unix {
     }
 
     /// Only the user who owns the data home may connect.
-    pub fn peer_allowed(stream: &ServerStream, home_dir: &Path) -> bool {
+    pub fn check_peer(stream: &ServerStream, home_dir: &Path) -> Result<(), Refused> {
         use std::os::unix::fs::MetadataExt as _;
-        let Ok(cred) = stream.peer_cred() else {
-            return false;
-        };
-        let Ok(meta) = std::fs::metadata(home_dir) else {
-            return false;
-        };
-        cred.uid() == meta.uid()
+        let unverified = |call| move |err| Refused::Unverified { call, err };
+        let cred = stream.peer_cred().map_err(unverified("peer_cred"))?;
+        let meta = std::fs::metadata(home_dir).map_err(unverified("stat the data home"))?;
+        if cred.uid() == meta.uid() {
+            Ok(())
+        } else {
+            Err(Refused::OtherUser)
+        }
     }
 }
 
@@ -85,6 +109,7 @@ mod windows {
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
+    use windows_sys::Win32::Foundation::HANDLE;
 
     pub type ServerStream = NamedPipeServer;
     pub type ClientStream = NamedPipeClient;
@@ -93,19 +118,32 @@ mod windows {
     const ERROR_PIPE_BUSY: i32 = 231;
 
     pub async fn connect(socket: &Path) -> io::Result<ClientStream> {
+        // Before the daemon looks at who connected.
+        static VERIFIABLE: std::sync::Once = std::sync::Once::new();
+        VERIFIABLE.call_once(|| {
+            // SAFETY: a constant that stands for this process; never closed.
+            #[allow(unsafe_code)]
+            let this = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+            // Most connections work without it.
+            if let Err(err) = let_user_verify(this) {
+                tracing::warn!("couldn't let this user's programs verify this one: {err}");
+            }
+        });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match ClientOptions::new().open(socket.as_os_str()) {
-                // Anyone may make a pipe of a name nobody holds: another
-                // user's program could be serving ours while the daemon
-                // isn't running, and hear everything the app says.
-                Ok(client) if !same_user(pipe_process(&client, false)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "another user's program is serving Agentloft's pipe",
-                    ));
+                Ok(client) => {
+                    // Anyone may make a pipe of a name nobody holds: another
+                    // user's program could be serving ours while the daemon
+                    // isn't running, and hear everything the app says.
+                    return match pipe_process(&client, false).and_then(same_user) {
+                        Ok(()) => Ok(client),
+                        Err(refused) => Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("not using what serves Agentloft's pipe: {refused}"),
+                        )),
+                    };
                 }
-                Ok(client) => return Ok(client),
                 Err(err)
                     if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
                         && tokio::time::Instant::now() < deadline =>
@@ -160,14 +198,25 @@ mod windows {
 
     /// Only this user's programs (the pipe's default security already lets
     /// only them, administrators and the system write to it).
-    pub fn peer_allowed(stream: &ServerStream, _home_dir: &Path) -> bool {
-        same_user(pipe_process(stream, true))
+    pub fn check_peer(stream: &ServerStream, _home_dir: &Path) -> Result<(), Refused> {
+        pipe_process(stream, true).and_then(same_user)
+    }
+
+    /// The system call `call` just failed.
+    fn unverified(call: &'static str) -> Refused {
+        Refused::Unverified {
+            call,
+            err: io::Error::last_os_error(),
+        }
     }
 
     /// The process at the other end of a pipe: its client (`client`) or
     /// its server.
     #[allow(unsafe_code)]
-    fn pipe_process(pipe: &impl std::os::windows::io::AsRawHandle, client: bool) -> Option<u32> {
+    fn pipe_process(
+        pipe: &impl std::os::windows::io::AsRawHandle,
+        client: bool,
+    ) -> Result<u32, Refused> {
         use windows_sys::Win32::System::Pipes::{
             GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
         };
@@ -181,65 +230,355 @@ mod windows {
                 GetNamedPipeServerProcessId(handle, &mut pid)
             }
         };
-        (ok != 0).then_some(pid)
+        if ok == 0 {
+            return Err(unverified(if client {
+                "GetNamedPipeClientProcessId"
+            } else {
+                "GetNamedPipeServerProcessId"
+            }));
+        }
+        Ok(pid)
     }
 
     /// Whether process `pid` runs as the user this one does.
-    fn same_user(pid: Option<u32>) -> bool {
-        let Some(pid) = pid else { return false };
-        match (process_user(Some(pid)), process_user(None)) {
-            (Some(theirs), Some(mine)) => theirs == mine,
-            _ => false,
+    fn same_user(pid: u32) -> Result<(), Refused> {
+        if process_user(Some(pid))? == process_user(None)? {
+            Ok(())
+        } else {
+            Err(Refused::OtherUser)
         }
     }
 
     /// The account (SID, as bytes) process `pid` runs as; `None`: this one.
     #[allow(unsafe_code)]
-    fn process_user(pid: Option<u32>) -> Option<Vec<u8>> {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    fn process_user(pid: Option<u32>) -> Result<Vec<u8>, Refused> {
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::Security::{
             GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
         };
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        // SAFETY: every handle is checked before use and closed after;
-        // the token's user is read from a buffer aligned for it, within
-        // the length the system wrote.
+        // SAFETY: every handle is checked before use and closed after (a
+        // failure's error is read before that); the token's user is read
+        // from a buffer aligned for it, within the length the system wrote.
         unsafe {
             let process: HANDLE = match pid {
                 Some(pid) => OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid),
                 None => GetCurrentProcess(),
             };
             if process.is_null() {
-                return None;
+                return Err(unverified("OpenProcess"));
             }
             let mut token: HANDLE = std::ptr::null_mut();
-            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+            let opened = if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
+                Ok(())
+            } else {
+                Err(unverified("OpenProcessToken"))
+            };
             if pid.is_some() {
                 CloseHandle(process);
             }
-            if !opened {
-                return None;
-            }
+            opened?;
             // u64s: aligned for the pointers in TOKEN_USER.
             let mut buf = vec![0u64; 64];
             let mut len = 0u32;
-            let read = GetTokenInformation(
+            let read = if GetTokenInformation(
                 token,
                 TokenUser,
                 buf.as_mut_ptr().cast(),
                 (buf.len() * 8) as u32,
                 &mut len,
-            ) != 0;
+            ) != 0
+            {
+                Ok(())
+            } else {
+                Err(unverified("GetTokenInformation"))
+            };
             CloseHandle(token);
-            if !read {
-                return None;
-            }
+            read?;
             let user = &*(buf.as_ptr() as *const TOKEN_USER);
             let sid = user.User.Sid;
             let n = GetLengthSid(sid) as usize;
-            Some(std::slice::from_raw_parts(sid as *const u8, n).to_vec())
+            Ok(std::slice::from_raw_parts(sid as *const u8, n).to_vec())
         }
+    }
+
+    /// Let this user's other programs see whose `process` is, as
+    /// [`process_user`] asks: nothing else about it, and nobody else.
+    ///
+    /// An elevated process (what SSH starts for an administrator) is open
+    /// only to administrators, the system and its own logon session. The
+    /// daemon the desktop app started is none of these, though its user is
+    /// the same, so it couldn't verify the bridge and turned it away. The
+    /// process and its token are guarded separately.
+    #[allow(unsafe_code)]
+    fn let_user_verify(process: HANDLE) -> Result<(), Refused> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::TOKEN_QUERY;
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let user = process_user(None)?;
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the caller's live process handle; the token's is checked
+        // before use and closed after.
+        unsafe {
+            allow(process, &user, PROCESS_QUERY_LIMITED_INFORMATION)?;
+            if OpenProcessToken(process, READ_CONTROL | WRITE_DAC, &mut token) == 0 {
+                return Err(unverified("OpenProcessToken"));
+            }
+            let allowed = allow(token, &user, TOKEN_QUERY);
+            CloseHandle(token);
+            allowed
+        }
+    }
+
+    /// Add `rights` for the account `sid` to who may open `object`, keeping
+    /// every entry already there.
+    ///
+    /// # Safety
+    /// `object` is a live handle to a kernel object, open for `READ_CONTROL`
+    /// and `WRITE_DAC`, and `sid` holds a valid SID.
+    #[allow(unsafe_code)]
+    unsafe fn allow(object: HANDLE, sid: &[u8], rights: u32) -> Result<(), Refused> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
+            SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+            TRUSTEE_W,
+        };
+        use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE};
+        // These return their error instead of setting the thread's.
+        let done = |call, code: u32| match code {
+            0 => Ok(()),
+            code => Err(Refused::Unverified {
+                call,
+                err: io::Error::from_raw_os_error(code as i32),
+            }),
+        };
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: rights,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                // By `TrusteeForm`, a SID and not a name; only read.
+                ptstrName: sid.as_ptr() as *mut u16,
+            },
+        };
+        let mut current: *mut ACL = std::ptr::null_mut();
+        let mut new: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: the handle and SID are the caller's; `current` points into
+        // `descriptor`, and both that and `new` are freed once, after use.
+        unsafe {
+            done(
+                "GetSecurityInfo",
+                GetSecurityInfo(
+                    object,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut current,
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                ),
+            )?;
+            // No list at all lets everyone in: one with only our entry
+            // would shut the others out.
+            let changed = if current.is_null() {
+                Ok(())
+            } else {
+                done(
+                    "SetEntriesInAclW",
+                    SetEntriesInAclW(1, &entry, current, &mut new),
+                )
+                .and_then(|()| {
+                    done(
+                        "SetSecurityInfo",
+                        SetSecurityInfo(
+                            object,
+                            SE_KERNEL_OBJECT,
+                            DACL_SECURITY_INFORMATION,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            new,
+                            std::ptr::null(),
+                        ),
+                    )
+                })
+            };
+            LocalFree(new.cast());
+            LocalFree(descriptor);
+            changed
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(unsafe_code)]
+    mod tests {
+        use super::*;
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+            SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::*;
+        use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_VM_READ,
+        };
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain([0]).collect()
+        }
+
+        fn ok(result: i32) {
+            assert_ne!(result, 0, "{}", io::Error::last_os_error());
+        }
+
+        /// Open `process` and its token only to the system and
+        /// administrators, as an elevated process of another logon session
+        /// is to the desktop's programs.
+        fn close_to_the_user(process: HANDLE) {
+            let sddl = wide("D:(A;;GA;;;SY)(A;;GA;;;BA)");
+            let mut descriptor = std::ptr::null_mut();
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: a live process handle; what is made here is freed here.
+            unsafe {
+                ok(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                ));
+                ok(OpenProcessToken(process, WRITE_DAC, &mut token));
+                for object in [process, token] {
+                    ok(SetKernelObjectSecurity(
+                        object,
+                        DACL_SECURITY_INFORMATION,
+                        descriptor,
+                    ));
+                }
+                CloseHandle(token);
+                LocalFree(descriptor);
+            }
+        }
+
+        /// Run `f` as this user's desktop programs run: no administrator's
+        /// rights, medium integrity.
+        fn not_elevated<T>(f: impl FnOnce() -> T) -> T {
+            let medium = wide("S-1-16-8192");
+            let mut own: HANDLE = std::ptr::null_mut();
+            let mut limited: HANDLE = std::ptr::null_mut();
+            let mut label: PSID = std::ptr::null_mut();
+            // SAFETY: handles are checked and closed here; the thread is
+            // its own again before anything is asserted about `f`.
+            unsafe {
+                ok(OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ALL_ACCESS,
+                    &mut own,
+                ));
+                ok(CreateRestrictedToken(
+                    own,
+                    LUA_TOKEN,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    &mut limited,
+                ));
+                ok(ConvertStringSidToSidW(medium.as_ptr(), &mut label));
+                let integrity = TOKEN_MANDATORY_LABEL {
+                    Label: SID_AND_ATTRIBUTES {
+                        Sid: label,
+                        Attributes: 0x20, // SE_GROUP_INTEGRITY
+                    },
+                };
+                ok(SetTokenInformation(
+                    limited,
+                    TokenIntegrityLevel,
+                    (&raw const integrity).cast(),
+                    size_of_val(&integrity) as u32 + GetLengthSid(label),
+                ));
+                ok(ImpersonateLoggedOnUser(limited));
+                let result = f();
+                ok(RevertToSelf());
+                LocalFree(label);
+                CloseHandle(limited);
+                CloseHandle(own);
+                result
+            }
+        }
+
+        #[test]
+        fn an_elevated_program_can_be_verified_and_nothing_more() {
+            // Waits for a key that never comes.
+            let mut child = std::process::Command::new("cmd")
+                .args(["/d", "/c", "pause"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let process = child.as_raw_handle();
+            let pid = child.id();
+            // The daemon can always ask about itself; this test, however it
+            // was started, should too.
+            // SAFETY: a constant that stands for this process.
+            let_user_verify(unsafe { GetCurrentProcess() }).unwrap();
+            close_to_the_user(process);
+            let before = not_elevated(|| same_user(pid));
+            let granted = let_user_verify(process);
+            let after = not_elevated(|| same_user(pid));
+            // SAFETY: a handle opened here is closed here.
+            let readable = not_elevated(|| unsafe {
+                let handle = OpenProcess(PROCESS_VM_READ, 0, pid);
+                !handle.is_null() && CloseHandle(handle) != 0
+            });
+            let _ = child.kill();
+            let _ = child.wait();
+
+            match before {
+                Err(Refused::Unverified { call, err }) => {
+                    assert_eq!((call, err.raw_os_error()), ("OpenProcess", Some(5)));
+                }
+                other => panic!("a program that can't be verified: {other:?}"),
+            }
+            granted.unwrap();
+            after.unwrap();
+            assert!(!readable, "it may be verified, not read");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_says_whether_the_user_was_known() {
+        assert_eq!(
+            Refused::OtherUser.to_string(),
+            "it is another user's program"
+        );
+        let said = Refused::Unverified {
+            call: "OpenProcess",
+            err: io::Error::from_raw_os_error(5),
+        }
+        .to_string();
+        assert!(said.contains("couldn't verify"), "{said}");
+        assert!(said.contains("OpenProcess"), "{said}");
+        assert!(said.contains("os error 5"), "{said}");
+        assert!(!said.contains("another user"), "{said}");
     }
 }

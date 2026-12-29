@@ -11,6 +11,7 @@ with the change itself, and rename that heading to the version when releasing
 - Agents go on with a page once its content is there, instead of waiting for every last picture and ad.
 - **Browser tabs respond evenly:** a key or click made just after the page came to rest no longer waits behind a screenshot of it.
 - **Browser tabs no longer stop responding** for up to 20 seconds when a page changes while you are still scrolling it.
+- **On Windows:** connecting to a Windows computer over SSH works when the account there is an administrator; it used to end with "daemon closed the connection during handshake". Update Agentloft on that computer.
 
 ## 0.0.16
 
