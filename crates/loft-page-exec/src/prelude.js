@@ -19,7 +19,7 @@
   const IMAGE_KEY = '__loft_image';
   const LOCATOR_TIMEOUT = 10000;
   const WAIT_TIMEOUT = 30000;
-  const POLL = 100;
+  const POLL = 50;
 
   const hide = (object, props) => {
     for (const key of Object.keys(props)) {
@@ -524,12 +524,14 @@
 
     // The one element an action needs, as a ref: strict, and waiting for
     // it to appear.
-    async _resolve(timeout) {
+    // `settle`: for a read, not an action (what the last action set off
+    // shows first).
+    async _resolve(timeout, settle) {
       if (this._ref !== undefined) return this._ref;
       const limit = timeoutOr(timeout, this._page._timeout ?? LOCATOR_TIMEOUT);
       const start = Date.now();
       for (;;) {
-        const found = await this._send('locate', { steps: this._steps, limit: 5 });
+        const found = await this._send('locate', { steps: this._steps, limit: 5, settle });
         const count = Number(found && found.count) || 0;
         const refs = (found && found.refs) || [];
         if (count === 1 || (count > 1 && lastIsNth(this._steps))) return refs[0];
@@ -553,17 +555,24 @@
       return this._send('eval_on', { refs: [ref], function: fn, arg });
     }
 
+    // `_on` for what a script wants to know: a page asked right after a
+    // click would answer with how it was before.
+    async _read(fn, arg, timeout) {
+      const ref = await this._resolve(timeout, true);
+      return this._send('eval_on', { refs: [ref], function: fn, arg, settle: this._ref !== undefined || undefined });
+    }
+
     async _all(fn, arg) {
       let refs;
       if (this._ref !== undefined) {
         refs = [this._ref];
       } else {
-        const found = await this._send('locate', { steps: this._steps, limit: 500 });
+        const found = await this._send('locate', { steps: this._steps, limit: 500, settle: true });
         refs = Array.isArray(found && found.refs) ? found.refs : [];
         const count = Number(found && found.count) || 0;
         if (count > refs.length) warn(`${this}: only the first ${refs.length} of ${count} elements were read`);
       }
-      return this._send('eval_on', { refs, function: fn, arg, all: true });
+      return this._send('eval_on', { refs, function: fn, arg, all: true, settle: this._ref !== undefined || undefined });
     }
 
     // Composition
@@ -671,9 +680,10 @@
     }
     async setChecked(checked, options = {}) {
       checked = !!checked;
-      if ((await this.isChecked(options)) === checked) return undefined;
+      const now = () => this._on(ON.isChecked, undefined, options && options.timeout);
+      if ((await now()) === checked) return undefined;
       await this.click(options);
-      if ((await this.isChecked(options)) !== checked) {
+      if ((await now()) !== checked) {
         throw new Error(`${this}: clicking it did not make it ${checked ? 'checked' : 'unchecked'}`);
       }
       return undefined;
@@ -724,7 +734,7 @@
       if (typeof fn === 'function') source = fn.toString();
       else if (typeof fn === 'string') source = `(el, arg) => (${fn})`;
       else throw new TypeError('evaluate needs a function (el, arg) => …, or an expression of el');
-      return this._on(source, arg, options && options.timeout);
+      return this._read(source, arg, options && options.timeout);
     }
     evaluateAll(fn, arg) {
       if (typeof fn !== 'function') throw new TypeError('evaluateAll needs a function (elements, arg) => …');
@@ -734,31 +744,31 @@
       throw unsupported('evaluateHandle()', 'use evaluate() and return plain data');
     }
     textContent(options = {}) {
-      return this._on(ON.textContent, undefined, options && options.timeout);
+      return this._read(ON.textContent, undefined, options && options.timeout);
     }
     innerText(options = {}) {
-      return this._on(ON.innerText, undefined, options && options.timeout);
+      return this._read(ON.innerText, undefined, options && options.timeout);
     }
     innerHTML(options = {}) {
-      return this._on(ON.innerHTML, undefined, options && options.timeout);
+      return this._read(ON.innerHTML, undefined, options && options.timeout);
     }
     inputValue(options = {}) {
-      return this._on(ON.inputValue, undefined, options && options.timeout);
+      return this._read(ON.inputValue, undefined, options && options.timeout);
     }
     getAttribute(name, options = {}) {
-      return this._on(ON.getAttribute, safeString(name), options && options.timeout);
+      return this._read(ON.getAttribute, safeString(name), options && options.timeout);
     }
     isChecked(options = {}) {
-      return this._on(ON.isChecked, undefined, options && options.timeout);
+      return this._read(ON.isChecked, undefined, options && options.timeout);
     }
     isDisabled(options = {}) {
-      return this._on(ON.isDisabled, undefined, options && options.timeout);
+      return this._read(ON.isDisabled, undefined, options && options.timeout);
     }
     async isEnabled(options = {}) {
-      return !(await this._on(ON.isDisabled, undefined, options && options.timeout));
+      return !(await this._read(ON.isDisabled, undefined, options && options.timeout));
     }
     isEditable(options = {}) {
-      return this._on(ON.isEditable, undefined, options && options.timeout);
+      return this._read(ON.isEditable, undefined, options && options.timeout);
     }
     focus(options = {}) {
       return this._on(ON.focus, undefined, options && options.timeout);
@@ -770,7 +780,7 @@
       return this._on(ON.dispatchEvent, { type: safeString(type), init: init || {} }, options && options.timeout);
     }
     boundingBox(options = {}) {
-      return this._on(ON.boundingBox, undefined, options && options.timeout);
+      return this._read(ON.boundingBox, undefined, options && options.timeout);
     }
     scrollIntoViewIfNeeded(options = {}) {
       return this._on(ON.scrollIntoView, undefined, options && options.timeout);
@@ -789,17 +799,21 @@
     }
 
     // Queries that don't wait
-    async isVisible() {
+    isVisible() {
+      return this._visible(true);
+    }
+    async _visible(settle) {
       try {
         let ref = this._ref;
         if (ref === undefined) {
-          const found = await this._send('locate', { steps: this._steps, limit: 1 });
+          const found = await this._send('locate', { steps: this._steps, limit: 1, settle });
           const count = Number(found && found.count) || 0;
           if (!count) return false;
           if (count > 1 && !lastIsNth(this._steps)) return true;
           ref = found.refs[0];
         }
-        return !!(await this._send('eval_on', { refs: [ref], function: ON.visible }));
+        const asked = settle && this._ref !== undefined ? true : undefined;
+        return !!(await this._send('eval_on', { refs: [ref], function: ON.visible, settle: asked }));
       } catch (_) {
         return false;
       }
@@ -807,16 +821,19 @@
     async isHidden() {
       return !(await this.isVisible());
     }
-    async count() {
+    count() {
+      return this._count(true);
+    }
+    async _count(settle) {
       if (this._ref !== undefined) {
         try {
-          await this._send('eval_on', { refs: [this._ref], function: ON.attached });
+          await this._send('eval_on', { refs: [this._ref], function: ON.attached, settle });
           return 1;
         } catch (_) {
           return 0;
         }
       }
-      const found = await this._send('locate', { steps: this._steps, limit: 0 });
+      const found = await this._send('locate', { steps: this._steps, limit: 0, settle });
       return Number(found && found.count) || 0;
     }
     async all() {
@@ -847,10 +864,11 @@
       const start = Date.now();
       for (;;) {
         let done;
-        if (want === 'attached') done = (await this.count()) > 0;
-        else if (want === 'detached') done = (await this.count()) === 0;
-        else if (want === 'visible') done = await this.isVisible();
-        else done = !(await this.isVisible());
+        // Something that is to go may not have come yet.
+        if (want === 'attached') done = (await this._count()) > 0;
+        else if (want === 'detached') done = (await this._count(true)) === 0;
+        else if (want === 'visible') done = await this._visible();
+        else done = !(await this._visible(true));
         if (done) return undefined;
         if (Date.now() - start >= limit) {
           throw timeoutError(`${this}: did not become ${want} within ${limit} ms`);

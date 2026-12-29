@@ -362,6 +362,7 @@ impl Browser {
             session: session.clone(),
             input,
             shaping: tokio::sync::Mutex::new(()),
+            documents: tokio::sync::watch::Sender::new(0),
             state: Mutex::new(State {
                 info: info.clone(),
                 frame: None,
@@ -383,6 +384,8 @@ impl Browser {
                 cast: super::Pictures::Sent,
                 pointer_at: None,
                 pointer_checking: false,
+                fields_checking: false,
+                fields_again: false,
             }),
             preview: false,
             view: Some(ViewPage {

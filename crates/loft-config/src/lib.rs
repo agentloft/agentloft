@@ -495,8 +495,9 @@ pub struct BrowserConfig {
     /// Chromium, Edge or Brave that is installed.
     pub executable: Option<String>,
     /// Agents' pointer and keys move like a person's (curved paths, paced
-    /// typing, gliding scrolls): a little slower, and less likely to be
-    /// taken for a bot. Unset: on.
+    /// typing, gliding scrolls) on websites: slower, and less likely to be
+    /// taken for a bot. Pages on this computer and its own network are
+    /// driven at full speed either way. Unset: on.
     pub human_input: Option<bool>,
 }
 

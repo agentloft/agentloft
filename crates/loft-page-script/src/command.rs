@@ -211,6 +211,10 @@ pub enum BrowserCommand {
         steps: Vec<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+        /// The answer is what was asked for, not the way to an action:
+        /// what the last action set off is let show first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle: bool,
     },
     /// Run `function` (JavaScript source, `(el, arg) => …`) in the page's
     /// own world on the element `refs[0]` stands for, or (`all`) on the
@@ -224,6 +228,9 @@ pub enum BrowserCommand {
         arg: serde_json::Value,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all: bool,
+        /// As for `locate`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle: bool,
     },
     // Capture (B): ADR-0017 §8, the daemon's browser only.
     /// Compare a fresh screenshot with a baseline (the tab's last
@@ -443,6 +450,24 @@ pub enum TabsOp {
 }
 
 impl BrowserCommand {
+    /// Whether it answers with what the page shows, so that what the last
+    /// action set off should be let show first. `wait_for` does when it
+    /// waits for something to go: that may not have come yet.
+    pub fn reads_page(&self) -> bool {
+        match self {
+            Self::Snapshot { .. }
+            | Self::Eval { .. }
+            | Self::Screenshot(_)
+            | Self::ScreenshotDiff(_)
+            | Self::WebMcp { .. } => true,
+            Self::Locate { settle, .. } | Self::EvalOn { settle, .. } => *settle,
+            Self::WaitFor {
+                text_gone, state, ..
+            } => text_gone.is_some() || matches!(state.as_deref(), Some("hidden" | "detached")),
+            _ => false,
+        }
+    }
+
     /// The `action` tag, for logs and error messages.
     pub fn action(&self) -> &'static str {
         match self {
@@ -594,6 +619,26 @@ pub enum BrowserError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reading_commands_are_told_from_acting_ones() {
+        let reads = |command| {
+            serde_json::from_value::<BrowserCommand>(command)
+                .unwrap()
+                .reads_page()
+        };
+        assert!(reads(json!({"action": "snapshot"})));
+        assert!(reads(json!({"action": "eval", "script": "1"})));
+        assert!(reads(json!({"action": "screenshot"})));
+        assert!(reads(json!({"action": "wait_for", "text_gone": "Saving"})));
+        assert!(!reads(json!({"action": "wait_for", "text": "Saved"})));
+        assert!(!reads(json!({"action": "click", "ref_id": 1})));
+        // A script's locator, looked up to act on or to read.
+        assert!(!reads(json!({"action": "locate", "steps": []})));
+        assert!(reads(
+            json!({"action": "locate", "steps": [], "settle": true})
+        ));
+    }
 
     #[test]
     fn wire_shape_is_stable() {

@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::sync::MutexGuard;
 
-/// The longest [`Input::settle`] waits for a frame that doesn't come.
+/// The longest [`Agent::settle`] waits for a frame that doesn't come.
 const SETTLE_LATE: Duration = Duration::from_millis(100);
-/// How long [`Input::settle`] waits for the page to answer at all.
+/// How long [`Agent::settle`] waits for the page to answer at all.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A key as the protocol wants it (US layout).
@@ -282,6 +282,24 @@ pub(super) struct Input<'a> {
     viewport: Option<Option<(f64, f64)>>,
 }
 
+impl Agent<'_> {
+    /// [`Input::settle`], for whoever holds no input.
+    pub(super) async fn settle(&self) -> Result<(), BrowserError> {
+        let body = format!(
+            "await new Promise((done) => {{\n  const late = setTimeout(done, {});\n  \
+             requestAnimationFrame(() => setTimeout(() => {{ clearTimeout(late); done(); }}));\n}});",
+            SETTLE_LATE.as_millis()
+        );
+        match self
+            .evaluate(&body, In::Helpers, SETTLE_TIMEOUT, "waiting for the page")
+            .await
+        {
+            Err(err @ (BrowserError::DialogOpen(_) | BrowserError::Closed)) => Err(err),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl<'a> Input<'a> {
     pub async fn new(agent: &'a Agent<'a>) -> Input<'a> {
         Input {
@@ -298,8 +316,12 @@ impl<'a> Input<'a> {
     }
 
     async fn send(&self, method: &str, params: Value, what: &str) -> Result<Value, BrowserError> {
-        let _shaping = self.agent.page.shaping.lock().await;
-        self.agent.send(method, params, SCRIPT_TIMEOUT, what).await
+        let page = &self.agent.page;
+        let _shaping = page.shaping.lock().await;
+        let sent = self.agent.send(method, params, SCRIPT_TIMEOUT, what);
+        // Unanswered because the page went elsewhere: it was sent, and what
+        // came of it is for the page there now to say.
+        page.answered(sent).await.unwrap_or(Ok(Value::Null))
     }
 
     async fn viewport(&mut self) -> Option<(f64, f64)> {
@@ -638,19 +660,7 @@ impl<'a> Input<'a> {
     /// agent from being so. Errors don't count (a load in between), except
     /// a dialog the key opened.
     pub async fn settle(&self) -> Result<(), BrowserError> {
-        let body = format!(
-            "await new Promise((done) => {{\n  const late = setTimeout(done, {});\n  \
-             requestAnimationFrame(() => setTimeout(() => {{ clearTimeout(late); done(); }}));\n}});",
-            SETTLE_LATE.as_millis()
-        );
-        match self
-            .agent
-            .evaluate(&body, In::Helpers, SETTLE_TIMEOUT, "waiting for the page")
-            .await
-        {
-            Err(err @ (BrowserError::DialogOpen(_) | BrowserError::Closed)) => Err(err),
-            _ => Ok(()),
-        }
+        self.agent.settle().await
     }
 
     /// Put `text` (and `html`) on the browser's clipboard: the daemon's

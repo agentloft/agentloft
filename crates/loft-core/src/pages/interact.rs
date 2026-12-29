@@ -30,7 +30,12 @@ use std::time::{Duration, Instant};
 /// covered (a toast fading, a layout settling).
 const COVER_RETRIES: usize = 3;
 /// How long `wait_for` waits between looks.
-const WAIT_POLL: Duration = Duration::from_millis(150);
+const WAIT_POLL: Duration = Duration::from_millis(50);
+/// How often a page that was scrolled is asked where it stands, how many
+/// times in a row it must say the same, and how long it has to begin.
+const SCROLL_POLL: Duration = Duration::from_millis(16);
+const SCROLL_STILL: u32 = 3;
+const SCROLL_BEGINS: Duration = Duration::from_millis(150);
 /// Pointer moves on the way of a drag, unless told.
 const DRAG_STEPS: u32 = 10;
 /// How long a drag that has begun is given to turn into an HTML5 one.
@@ -370,8 +375,6 @@ impl Agent<'_> {
             }
         };
         Input::new(self).await.move_to(point, 1).await?;
-        // Menus and tooltips open a moment after the pointer arrives.
-        tokio::time::sleep(Duration::from_millis(150)).await;
         Ok(json!({ "hovered": element, "x": point.x, "y": point.y }))
     }
 
@@ -503,19 +506,26 @@ impl Agent<'_> {
                 )
             }
         };
-        Input::new(self).await.wheel(at, dx, dy).await?;
-        // Where it stands once it stops moving.
         let args = json!({ "target": element, "x": at.x, "y": at.y, "pageTop": page_top });
-        let mut last = Value::Null;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            let now = action_result(
+        let stands = async || {
+            action_result(
                 self.helper_at(Helper::ScrollState, target, args.clone())
                     .await?,
                 target.ref_id,
-            )?;
-            if now == last || Instant::now() >= deadline {
+            )
+        };
+        let before = stands().await.unwrap_or(Value::Null);
+        Input::new(self).await.wheel(at, dx, dy).await?;
+        // Where it stands once it stops moving (it glides, slowly at first
+        // and at last).
+        let turned = Instant::now();
+        let (mut last, mut same) = (Value::Null, 0);
+        loop {
+            tokio::time::sleep(SCROLL_POLL).await;
+            let now = stands().await?;
+            same = if now == last { same + 1 } else { 1 };
+            let begun = now != before || turned.elapsed() >= SCROLL_BEGINS;
+            if (begun && same >= SCROLL_STILL) || turned.elapsed() >= Duration::from_secs(1) {
                 return Ok(now);
             }
             last = now;

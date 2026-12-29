@@ -5,6 +5,13 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
+## Unreleased
+
+- **Agents use the browser much faster:** filling in, selecting and clicking no longer pause for half a second after every step. On pages from your own computer or network, a step takes a few hundredths of a second, and a form filled in by a script is done in under a second instead of six. On websites the human-like mouse and typing stay, without the pauses.
+- Agents go on with a page once its content is there, instead of waiting for every last picture and ad.
+- **Browser tabs respond evenly:** a key or click made just after the page came to rest no longer waits behind a screenshot of it.
+- **Browser tabs no longer stop responding** for up to 20 seconds when a page changes while you are still scrolling it.
+
 ## 0.0.16
 
 - **Codex:** questions asked with Codex's async user-input tool now open the interactive question card (and stay open to answer even after the turn finishes).

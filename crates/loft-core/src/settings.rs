@@ -159,7 +159,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "browser.human_input",
         kind: Kind::Bool,
-        about: "Agents' mouse and keys in the browser move like a person's (curved paths, paced typing, gliding scrolls): a little slower, less likely to be flagged as a bot; null = on",
+        about: "Agents' mouse and keys in the browser move like a person's (curved paths, paced typing, gliding scrolls) on websites: slower, less likely to be flagged as a bot; pages on this computer and its own network are always driven at full speed; null = on",
     },
     Key {
         key: "titles.generate",

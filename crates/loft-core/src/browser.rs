@@ -121,7 +121,8 @@ impl Core {
             command => {
                 let id = self.agent_tab(thread_id, tab, true).await?;
                 self.pages.used_by_agent(&id);
-                let options = self.drive_options(Some(&thread));
+                let mut options = self.drive_options(Some(&thread));
+                options.human_input &= !self.pages.is_own_page(&id);
                 let ran = self.pages.drive_with(&id, command, &options).await;
                 let (new_tabs, notes) = self.pages.take_news(&id);
                 match ran {

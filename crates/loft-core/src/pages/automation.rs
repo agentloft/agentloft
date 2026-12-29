@@ -43,13 +43,23 @@ pub const AGENT_PAGE_SIZE: (u32, u32, f32) = (1280, 800, 2.0);
 const TELL_EVERY: Duration = Duration::from_secs(1);
 /// The isolated world the helpers run in.
 const WORLD: &str = "agentloft";
-/// How often a load in progress is looked at.
-const POLL: Duration = Duration::from_millis(50);
+/// A load in progress is looked at when the browser says something of it
+/// ([`Driver::moved`]), and at least this often.
+const POLL: Duration = Duration::from_millis(250);
+/// How long a page that has its content is given to finish loading (its
+/// pictures, frames, ads) before an agent goes on with it: some pages take
+/// many seconds more, or never finish.
+const LOAD_PATIENCE: Duration = Duration::from_millis(1500);
 /// A navigation that hasn't started after this long never will (it was
 /// within the document, or nothing happened).
 const NEVER_STARTED: Duration = Duration::from_millis(1500);
-/// How long a click or key press has to start a navigation.
+/// How long what a click or key press sets off (a request, then a
+/// navigation or a redraw) has to show, before the page is read.
 const NAVIGATION_GRACE: Duration = Duration::from_millis(500);
+/// The same for the pointer coming to rest on something (a menu, a tooltip).
+const HOVER_GRACE: Duration = Duration::from_millis(150);
+/// A navigation a page put off for longer than this isn't what an action did.
+const SCHEDULED_SOON: f64 = 0.5;
 /// A file address longer than this isn't one.
 const MAX_URL: usize = 8192;
 
@@ -62,6 +72,10 @@ pub(super) struct Driver {
     /// Held for the length of one command.
     turn: tokio::sync::Mutex<()>,
     loads: Mutex<Loads>,
+    /// Told whenever `loads` changes.
+    moved: tokio::sync::Notify,
+    /// What the last action may still set off ([`Agent::let_it_show`]).
+    owed: Mutex<Option<Owed>>,
     world: Mutex<World>,
     /// `file:` addresses (without their fragment) the daemon loaded itself.
     files: Mutex<HashSet<String>>,
@@ -112,6 +126,13 @@ struct Loads {
     started_at: u64,
     stopped_at: u64,
     loading: bool,
+    /// `events` when the page last asked to go somewhere: the browser says
+    /// so before the load starts.
+    asked_at: u64,
+    /// The load under way has its document, and since when all of its
+    /// content (`DOMContentLoaded`).
+    committed: bool,
+    ready: Option<Instant>,
     /// The document is the browser's error page (the load failed).
     error_page: bool,
     /// A `file:` address the page was stopped from opening, and when.
@@ -122,13 +143,26 @@ struct Loads {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Mark(u64);
 
+/// What an action may still set off.
+#[derive(Debug, Clone, Copy)]
+struct Owed {
+    /// Loads that began since the action are its doing.
+    mark: Mark,
+    /// Until when it may begin to show.
+    until: Instant,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Progress {
+    /// The page asked to go somewhere since the mark.
+    asked: bool,
     /// A load began since the mark.
     started: bool,
     /// ... and has finished.
     finished: bool,
     loading: bool,
+    /// Since when its content is there, if it is.
+    ready: Option<Instant>,
     error_page: bool,
     blocked: Option<String>,
 }
@@ -141,9 +175,11 @@ impl Loads {
     fn progress(&self, mark: Mark) -> Progress {
         let started = self.started_at > mark.0;
         Progress {
+            asked: self.asked_at > mark.0,
             started,
             finished: started && self.stopped_at > self.started_at,
             loading: self.loading,
+            ready: self.ready.filter(|_| started),
             error_page: self.error_page,
             blocked: self
                 .blocked
@@ -221,8 +257,37 @@ impl Browser {
                 loads.loading = event.method.ends_with("StartedLoading");
                 if loads.loading {
                     loads.started_at = loads.events;
+                    loads.committed = false;
+                    loads.ready = None;
                 } else {
                     loads.stopped_at = loads.events;
+                }
+                driver.moved.notify_waiters();
+            }
+            // Said before the load starts, and before the browser answers
+            // anything asked of the page after what caused it.
+            "Page.frameRequestedNavigation" | "Page.frameScheduledNavigation"
+                if main(params["frameId"].as_str())
+                    && params["disposition"]
+                        .as_str()
+                        .is_none_or(|d| d == "currentTab")
+                    && params["delay"].as_f64().is_none_or(|d| d <= SCHEDULED_SOON) =>
+            {
+                let driver = driver();
+                let mut loads = lock(&driver.loads);
+                loads.events += 1;
+                loads.asked_at = loads.events;
+                driver.moved.notify_waiters();
+            }
+            "Page.domContentEventFired"
+                if event.session.as_deref() == Some(page.session.as_str()) =>
+            {
+                let driver = driver();
+                let mut loads = lock(&driver.loads);
+                // Not the document being left.
+                if loads.committed {
+                    loads.ready = Some(Instant::now());
+                    driver.moved.notify_waiters();
                 }
             }
             "Page.frameNavigated" if !params["frame"]["parentId"].is_string() => {
@@ -231,7 +296,10 @@ impl Browser {
                 world.document += 1;
                 world.context = None;
                 let url = params["frame"]["url"].as_str().unwrap_or_default();
-                lock(&driver.loads).error_page = url.starts_with("chrome-error:");
+                let mut loads = lock(&driver.loads);
+                loads.error_page = url.starts_with("chrome-error:");
+                loads.committed = true;
+                loads.ready = None;
             }
             // A page (or a frame of it) loading a local file: only one the
             // daemon loaded itself (see `allow_file`).
@@ -251,6 +319,7 @@ impl Browser {
                         let mut loads = lock(&driver.loads);
                         loads.events += 1;
                         loads.blocked = Some((loads.events, url.to_owned()));
+                        driver.moved.notify_waiters();
                     }
                     (
                         "Fetch.failRequest",
@@ -372,6 +441,13 @@ impl Pages {
         agent.run(command).await
     }
 
+    /// Whether the tab shows a page of the user's own (`origins::is_local`):
+    /// nothing there looks for bots, so agents needn't move like people.
+    pub fn is_own_page(&self, id: &PageId) -> bool {
+        self.info(id)
+            .is_some_and(|info| super::origins::is_local(&info.url))
+    }
+
     /// Send the page to a local file: a client on this computer asked (a
     /// browser session may not).
     pub async fn open_file(&self, id: &PageId, url: &str) -> Result<(), ErrorBody> {
@@ -432,6 +508,9 @@ impl Agent<'_> {
                 | BrowserCommand::Locate { .. }
                 | BrowserCommand::EvalOn { .. }
         );
+        if !matches!(command, BrowserCommand::Dialog { .. }) {
+            self.let_it_show(command.reads_page()).await;
+        }
         let result = match self.run_command(command).await {
             // What the command did opened a dialog, which stopped it: that
             // is its result.
@@ -534,7 +613,13 @@ impl Agent<'_> {
                 let result = self.select(&target, &values).await?;
                 Ok(self.after_action(before, result).await)
             }
-            BrowserCommand::Hover { target } => self.hover(&target).await,
+            BrowserCommand::Hover { target } => {
+                let mark = self.mark();
+                let result = self.hover(&target).await?;
+                // Menus and tooltips open a moment after the pointer arrives.
+                self.owe(mark, HOVER_GRACE);
+                Ok(result)
+            }
             BrowserCommand::Drag { from, to, steps } => {
                 let before = self.before_action().await;
                 let result = self.drag(&from, &to, steps).await?;
@@ -574,8 +659,13 @@ impl Agent<'_> {
                 function,
                 arg,
                 all,
+                settle: _,
             } => self.eval_on(&refs, &function, arg, all).await,
-            BrowserCommand::Locate { steps, limit } => action_result(
+            BrowserCommand::Locate {
+                steps,
+                limit,
+                settle: _,
+            } => action_result(
                 self.helper(Helper::Locate, json!({ "steps": steps, "limit": limit }))
                     .await?,
                 None,
@@ -799,13 +889,18 @@ impl Agent<'_> {
         }
     }
 
-    /// Wait until a load that began after `mark` finishes.
+    /// Wait until a load that began after `mark` finishes, or has had its
+    /// content for a while ([`LOAD_PATIENCE`]). Whether it is still loading.
     ///
     /// A navigation that never starts (within the document, or a no-op)
     /// succeeds after a short grace period.
-    pub(super) async fn wait_for_load(&self, mark: Mark, what: &str) -> Result<(), BrowserError> {
+    pub(super) async fn wait_for_load(&self, mark: Mark, what: &str) -> Result<bool, BrowserError> {
         let start = Instant::now();
         loop {
+            let moved = self.driver.moved.notified();
+            tokio::pin!(moved);
+            // From here on, so that nothing said meanwhile is missed.
+            moved.as_mut().enable();
             let progress = self.progress(mark);
             if let Some(url) = &progress.blocked {
                 return Err(local_file_blocked(what, url));
@@ -817,10 +912,16 @@ impl Agent<'_> {
                          or the load was cancelled)"
                     )));
                 }
-                return Ok(());
+                return Ok(false);
+            }
+            let patience = progress
+                .ready
+                .map(|at| LOAD_PATIENCE.saturating_sub(at.elapsed()));
+            if patience.is_some_and(|left| left.is_zero()) {
+                return Ok(true);
             }
             if !progress.started && start.elapsed() >= NEVER_STARTED {
-                return Ok(());
+                return Ok(false);
             }
             if self.closed() {
                 return Err(BrowserError::Closed);
@@ -834,8 +935,55 @@ impl Agent<'_> {
                     after: NAVIGATION_TIMEOUT,
                 });
             }
-            tokio::time::sleep(POLL).await;
+            let _ = tokio::time::timeout(patience.unwrap_or(POLL).min(POLL), moved).await;
         }
+    }
+
+    /// Note that what was just done may show for `grace` from now.
+    fn owe(&self, mark: Mark, grace: Duration) {
+        *lock(&self.driver.owed) = Some(Owed {
+            mark,
+            until: Instant::now() + grace,
+        });
+    }
+
+    /// Before a command: let what the last action set off show.
+    ///
+    /// An action answers as soon as the page has dealt with it, and what
+    /// comes of it by way of a request (a form sent by script, then the
+    /// next page) comes later. Only a command that reads the page
+    /// (`reads`) would be wrong for going ahead, so only that one waits,
+    /// for what is left of the action's grace: a form filled in ten steps
+    /// waits once, and an agent that took longer than that to decide on
+    /// its next step not at all. A page already on its way to another is
+    /// waited for by any command.
+    async fn let_it_show(&self, reads: bool) {
+        let Some(owed) = *lock(&self.driver.owed) else {
+            return;
+        };
+        let held = || self.driver.dialogs.held().is_some();
+        loop {
+            let moved = self.driver.moved.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable();
+            let progress = self.progress(owed.mark);
+            if progress.started {
+                if !held() {
+                    let _ = self.wait_for_load(owed.mark, "the new page").await;
+                }
+                break;
+            }
+            let left = owed.until.saturating_duration_since(Instant::now());
+            if left.is_zero() || held() || self.closed() {
+                break;
+            }
+            if !reads {
+                // Still owed, to the next command that reads.
+                return;
+            }
+            let _ = tokio::time::timeout(left.min(Duration::from_millis(50)), moved).await;
+        }
+        *lock(&self.driver.owed) = None;
     }
 
     // -- the commands -------------------------------------------------------------
@@ -874,10 +1022,9 @@ impl Agent<'_> {
             )));
         }
         // No loader: it moved within the document, and is there already.
-        if reply["loaderId"].as_str().is_some_and(|l| !l.is_empty()) {
-            self.wait_for_load(mark, &target).await?;
-        }
-        Ok(self.summary().await)
+        let loading = reply["loaderId"].as_str().is_some_and(|l| !l.is_empty())
+            && self.wait_for_load(mark, &target).await?;
+        Ok(self.arrived(loading).await)
     }
 
     /// Refuse a local file outside the thread's workspace and its own
@@ -936,8 +1083,8 @@ impl Agent<'_> {
             &format!("going to {what}"),
         )
         .await?;
-        self.wait_for_load(mark, what).await?;
-        Ok(self.summary().await)
+        let loading = self.wait_for_load(mark, what).await?;
+        Ok(self.arrived(loading).await)
     }
 
     async fn reload(&self) -> Result<Value, BrowserError> {
@@ -953,8 +1100,18 @@ impl Agent<'_> {
             &format!("reloading {what}"),
         )
         .await?;
-        self.wait_for_load(mark, &what).await?;
-        Ok(self.summary().await)
+        let loading = self.wait_for_load(mark, &what).await?;
+        Ok(self.arrived(loading).await)
+    }
+
+    /// Where a navigation led; `loading`: parts of the page are still on
+    /// their way.
+    async fn arrived(&self, loading: bool) -> Value {
+        let mut at = self.summary().await;
+        if loading {
+            at["still_loading"] = json!(STILL_LOADING);
+        }
+        at
     }
 
     /// Where things stood before a click, typing or a key press.
@@ -965,6 +1122,11 @@ impl Agent<'_> {
     /// After a click, typing or a key press: wait for any navigation it
     /// caused, and say where the page is now (and whether it is a bot
     /// check). Not while a dialog it opened holds the page.
+    ///
+    /// No guessing how long to wait: once the page has handled the input,
+    /// the browser has said whether it asked to go somewhere. What the
+    /// page does later of its own accord is for whoever reads it next
+    /// ([`Agent::let_it_show`]).
     pub(super) async fn after_action(
         &self,
         (mark, url_before): (Mark, Value),
@@ -973,19 +1135,34 @@ impl Agent<'_> {
         let held = || self.driver.dialogs.held().is_some();
         let start = Instant::now();
         let mut navigated = false;
-        while start.elapsed() < NAVIGATION_GRACE && !held() {
+        if !held() {
+            let _ = self.settle().await;
+        }
+        while !held() {
+            let moved = self.driver.moved.notified();
+            tokio::pin!(moved);
+            moved.as_mut().enable();
             let progress = self.progress(mark);
             if progress.started || progress.blocked.is_some() {
                 navigated = true;
                 break;
             }
-            tokio::time::sleep(POLL).await;
+            let left = NAVIGATION_GRACE.saturating_sub(start.elapsed());
+            if !progress.asked || left.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(left, moved).await;
         }
-        if navigated
-            && !held()
-            && let Err(err) = self.wait_for_load(mark, "the new page").await
-        {
-            result["navigation_error"] = json!(err.to_string());
+        if navigated {
+            if !held() {
+                match self.wait_for_load(mark, "the new page").await {
+                    Ok(true) => result["still_loading"] = json!(STILL_LOADING),
+                    Ok(false) => {}
+                    Err(err) => result["navigation_error"] = json!(err.to_string()),
+                }
+            }
+        } else {
+            self.owe(mark, NAVIGATION_GRACE);
         }
         let now = self.summary().await;
         result["navigated"] = json!(navigated || now["url"] != url_before);
@@ -1024,6 +1201,10 @@ impl Agent<'_> {
         eval_reply(reply)
     }
 }
+
+/// Said of a page an agent goes on with before all of it has loaded.
+const STILL_LOADING: &str = "the page's content is there; pictures or other parts are still \
+                             loading (browser_wait_for what you need, if it is missing)";
 
 /// What a page was stopped from opening, for the agent.
 fn local_file_blocked(what: &str, url: &str) -> BrowserError {
@@ -1091,6 +1272,24 @@ mod tests {
     }
 
     #[test]
+    fn a_page_can_be_used_before_all_of_it_has_loaded() {
+        let mut loads = Loads::default();
+        let mark = loads.mark();
+        loads.events += 1;
+        loads.asked_at = loads.events;
+        let p = loads.progress(mark);
+        assert!(p.asked && !p.started && p.ready.is_none());
+        loads.events += 1;
+        loads.started_at = loads.events;
+        loads.loading = true;
+        loads.ready = Some(Instant::now());
+        let p = loads.progress(mark);
+        assert!(p.started && !p.finished && p.ready.is_some());
+        // Not a load from before the mark.
+        assert!(loads.progress(loads.mark()).ready.is_none());
+    }
+
+    #[test]
     fn file_addresses() {
         assert!(is_file_url(" FILE:///tmp/a.html"));
         assert!(!is_file_url("https://example.com/file:x"));
@@ -1139,6 +1338,84 @@ mod tests {
                 element.starts_with(what).then(|| id.parse().ok())?
             })
             .unwrap_or_else(|| panic!("no {what} in {outline}"))
+    }
+
+    /// Actions answer as soon as the page has dealt with them, and what they
+    /// set off later (a navigation, a redraw) is still there for whatever
+    /// reads the page next, however soon.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_actions_are_quick_and_what_comes_later_is_seen() {
+        const PAGE: &str = "<!doctype html><title>One</title><input id=name>\
+            <p id=out>before</p>\
+            <button id=late onclick=\"setTimeout(() => out.textContent = 'after', 250)\">Draw</button>\
+            <button id=go onclick=\"setTimeout(() => location.href = 'two.html', 250)\">Go</button>\
+            <a id=link href=\"two.html\">Two</a>";
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one.html");
+        std::fs::write(&one, PAGE).unwrap();
+        std::fs::write(
+            dir.path().join("two.html"),
+            "<!doctype html><title>Two</title>",
+        )
+        .unwrap();
+        let one = url::Url::from_file_path(&one).unwrap().to_string();
+        let two = one.replace("one.html", "two.html");
+        let (bus, _heard) = tokio::sync::broadcast::channel(1024);
+        let pages = Pages::default();
+        let (width, height, scale) = AGENT_PAGE_SIZE;
+        let page = pages
+            .open(
+                ThreadId::new(),
+                crate::pages::Which::Current,
+                None,
+                width,
+                height,
+                scale,
+                None,
+                &dir.path().join("profile"),
+                bus,
+            )
+            .await
+            .unwrap();
+        // The page goes there by itself: it has to be let.
+        {
+            let (browser, page) = pages.page(&page.id).unwrap();
+            browser.allow_file(&page, &two).await.unwrap();
+        }
+        let search = loft_page_script::DEFAULT_SEARCH_TEMPLATE;
+        let drive = async |command: Value| {
+            let command: BrowserCommand = serde_json::from_value(command).unwrap();
+            pages.drive(&page.id, command, search).await.unwrap()
+        };
+        let open = async || drive(json!({ "action": "navigate", "url": one })).await;
+
+        open().await;
+        // The quickest of a few: another test's browser may be busy.
+        let mut quickest = Duration::MAX;
+        for n in 0..5 {
+            let began = Instant::now();
+            drive(json!({ "action": "fill", "selector": "#name", "value": n.to_string() })).await;
+            quickest = quickest.min(began.elapsed());
+        }
+        assert!(quickest < Duration::from_millis(250), "{quickest:?}");
+
+        // Drawn later: the next look has it.
+        drive(json!({ "action": "click", "selector": "#late" })).await;
+        let read = drive(json!({ "action": "eval", "script": "out.textContent" })).await;
+        assert!(read.to_string().contains("after"), "{read}");
+
+        // Gone somewhere later: likewise.
+        drive(json!({ "action": "click", "selector": "#go" })).await;
+        let snap = drive(json!({ "action": "snapshot" })).await;
+        assert_eq!(snap["title"], "Two", "{snap}");
+
+        // Gone at once: the action itself says so.
+        open().await;
+        let click = drive(json!({ "action": "click", "selector": "#link" })).await;
+        assert_eq!(click["navigated"], true, "{click}");
+        assert_eq!(click["title"], "Two", "{click}");
+        pages.shutdown().await;
     }
 
     /// An agent's whole path against a real browser: navigate, read the

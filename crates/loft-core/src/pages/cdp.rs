@@ -127,15 +127,23 @@ impl Cdp {
         tokio::spawn(async move {
             let mut buffer: Vec<u8> = Vec::new();
             let mut chunk = vec![0u8; 256 * 1024];
+            // How much of `buffer` is known to hold no end of a message. A
+            // picture comes in dozens of pieces (a pipe carries 64 KB at a
+            // time): looked through from the start for each, a megabyte is
+            // read ten times over, sixty times a second.
+            let mut searched = 0;
             'read: loop {
                 let n = match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
                 buffer.extend_from_slice(&chunk[..n]);
-                while let Some(end) = buffer.iter().position(|b| *b == 0) {
-                    let message: Vec<u8> = buffer.drain(..=end).collect();
-                    match parse(&message[..end]) {
+                let mut start = 0;
+                while let Some(found) = buffer[searched..].iter().position(|b| *b == 0) {
+                    let end = searched + found;
+                    let message = &buffer[start..end];
+                    (start, searched) = (end + 1, end + 1);
+                    match parse(message) {
                         Some(Incoming::Reply { id, result }) => {
                             if let Some(tx) = lock(&waiting).remove(&id) {
                                 let _ = tx.send(result);
@@ -149,6 +157,8 @@ impl Cdp {
                         None => {}
                     }
                 }
+                buffer.drain(..start);
+                searched = buffer.len();
                 if buffer.len() > MAX_MESSAGE {
                     tracing::error!("the browser sent an oversized message; dropping it");
                     break;

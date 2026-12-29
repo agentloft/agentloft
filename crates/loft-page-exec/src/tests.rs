@@ -474,8 +474,11 @@ async fn locators_count_and_read() {
         json!({"action": "locate", "steps": [
             {"role": "link", "name": "Docs", "exact": false},
             {"text": "Read", "exact": false}
-        ], "limit": 0})
+        ], "limit": 0, "settle": true})
     );
+    // On the way to an action, nothing waits.
+    let (_, fake) = go("await page.locator('li').first().click()").await;
+    assert_eq!(fake.calls()[0].1["settle"], json!(null));
 
     let (_, fake) = go(
         "await page.locator('#a >> nth=-1 >> \"Save\" >> data-testid=go >> id=x').count();\

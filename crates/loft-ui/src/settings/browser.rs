@@ -103,7 +103,7 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "Human-like input",
-                "The pointer moves along curved paths, typing and scrolling are paced like a person's. A little slower, and sites are less likely to take the agent for a bot.",
+                "The pointer moves along curved paths, typing and scrolling are paced like a person's. Slower, but websites are less likely to take the agent for a bot. Pages on this computer and your own network are always used at full speed.",
                 Switch::new("browser-human-input")
                     .cursor_pointer()
                     .checked(self.config.browser.human_input())

@@ -295,6 +295,22 @@ pub(super) async fn check_navigation(raw: &str, rules: &[OriginRule]) -> Decisio
     }
 }
 
+/// Whether a page's address is on this machine or its networks (a dev
+/// server, a router, a local file), rather than a website's.
+pub(super) fn is_local(url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    match url.scheme() {
+        "file" => true,
+        "http" | "https" => url
+            .host()
+            .map(|host| host_text(&host))
+            .is_some_and(|host| is_private(&host) || host.ends_with(".local")),
+        _ => false,
+    }
+}
+
 fn first_private(addresses: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
     addresses.into_iter().find(|ip| private_ip(*ip))
 }
@@ -489,6 +505,32 @@ mod tests {
             panic!()
         };
         assert!(why.len() < 260, "{why}");
+    }
+
+    #[test]
+    fn pages_of_ones_own_are_told_from_websites() {
+        for url in [
+            "http://localhost:3000/a",
+            "https://app.localhost",
+            "http://127.0.0.1:8080",
+            "http://[::1]:5173/",
+            "http://192.168.1.20",
+            "http://studio.local:3000",
+            "file:///tmp/a.html",
+        ] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in [
+            "",
+            "about:blank",
+            "https://example.com",
+            "https://localhost.example.com",
+            "https://example.com/?u=http://localhost",
+            "https://8.8.8.8",
+            "https://notlocal",
+        ] {
+            assert!(!is_local(url), "{url}");
+        }
     }
 
     #[test]

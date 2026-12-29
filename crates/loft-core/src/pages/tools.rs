@@ -15,6 +15,9 @@ use std::time::Duration;
 const ANNOTATE_JS: &str = include_str!("annotate.js");
 /// The world it runs in: the page's own scripts can't see it.
 const NOTES_WORLD: &str = "agentloft-notes";
+/// The pointer a page wants under a moving mouse is looked up again no
+/// sooner than this.
+const POINTER_EVERY: Duration = Duration::from_millis(40);
 /// How often notes are collected while the mode is on.
 const NOTES_EVERY: Duration = Duration::from_millis(400);
 const MIN_ZOOM: f32 = 0.25;
@@ -434,6 +437,9 @@ impl Browser {
                     return;
                 };
                 browser.check_cursor(&page, x, y).await;
+                // Not again at once: the page lays itself out to answer, and
+                // asked at every step of a scroll it has less time to draw.
+                tokio::time::sleep(POINTER_EVERY).await;
                 let mut state = lock(&page.state);
                 if state.pointer_at.is_none() {
                     state.pointer_checking = false;
@@ -468,6 +474,29 @@ impl Browser {
         if changed {
             self.announce(page);
         }
+    }
+
+    /// [`Browser::check_fields`], without waiting for it: one look at a
+    /// time, and another after it if one was asked for meanwhile.
+    pub(super) fn check_fields_soon(self: &Arc<Self>, page: &Arc<Page>) {
+        {
+            let mut state = lock(&page.state);
+            if std::mem::replace(&mut state.fields_checking, true) {
+                state.fields_again = true;
+                return;
+            }
+        }
+        let (browser, page) = (self.clone(), page.clone());
+        tokio::spawn(async move {
+            loop {
+                browser.check_fields(&page).await;
+                let mut state = lock(&page.state);
+                if !std::mem::take(&mut state.fields_again) {
+                    state.fields_checking = false;
+                    return;
+                }
+            }
+        });
     }
 
     /// Look again at what can be typed into on the page, and tell its

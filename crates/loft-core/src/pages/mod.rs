@@ -91,6 +91,11 @@ impl Pictures {
 const HERE_QUALITY: u32 = 85;
 /// A page that has held still this long gets one sharp picture.
 const STILL_AFTER: Duration = Duration::from_millis(250);
+/// How long the next input waits for the page to answer the last. A page too
+/// busy to answer gets them in order all the same: Chrome keeps them.
+const INPUT_PATIENCE: Duration = Duration::from_secs(1);
+/// How long an answer may still take once the page has gone elsewhere.
+const ANSWER_GRACE: Duration = Duration::from_millis(100);
 /// How often a watched page's title is looked at: Chrome announces a title
 /// around navigations, not when a page changes it.
 const TITLE_EVERY: Duration = Duration::from_millis(1500);
@@ -192,6 +197,10 @@ struct Page {
     /// when it is done the page is put back to the size it had when the
     /// screenshot began (so a size set in between is undone).
     shaping: tokio::sync::Mutex<()>,
+    /// Counts the documents the page has gone to. Chrome never answers
+    /// input whose document went away before dealing with it
+    /// ([`Page::answered`]).
+    documents: tokio::sync::watch::Sender<u64>,
     /// Set when the page previews a local file in the file viewer rather than
     /// being a browser tab of the thread.
     preview: bool,
@@ -205,6 +214,22 @@ impl Page {
     /// view or a file-viewer HTML preview.
     pub(super) fn is_tab(&self) -> bool {
         self.view.is_none() && !self.preview
+    }
+
+    /// The answer to input the page is being `sent`, or `None` once it has
+    /// gone to another document without answering: Chrome then never does,
+    /// and whoever waited would hold up everything after it.
+    ///
+    /// Give it input that hasn't been sent yet, in a task of its own.
+    async fn answered<T>(&self, sent: impl Future<Output = T>) -> Option<T> {
+        let mut documents = self.documents.subscribe();
+        tokio::pin!(sent);
+        tokio::select! {
+            sent = &mut sent => return Some(sent),
+            _ = documents.changed() => {}
+        }
+        // It may have been dealt with all the same, its answer on its way.
+        tokio::time::timeout(ANSWER_GRACE, sent).await.ok()
     }
 }
 
@@ -258,6 +283,10 @@ struct State {
     pointer_at: Option<(f32, f32)>,
     /// Whether that is being looked up now.
     pointer_checking: bool,
+    /// The page's text fields are being looked for now, and may have
+    /// changed again since that began.
+    fields_checking: bool,
+    fields_again: bool,
 }
 
 impl State {
@@ -1085,6 +1114,7 @@ impl Browser {
             session: session.clone(),
             input,
             shaping: tokio::sync::Mutex::new(()),
+            documents: tokio::sync::watch::Sender::new(0),
             state: Mutex::new(State {
                 info: info.clone(),
                 frame: None,
@@ -1106,6 +1136,8 @@ impl Browser {
                 cast: Pictures::Sent,
                 pointer_at: None,
                 pointer_checking: false,
+                fields_checking: false,
+                fields_again: false,
             }),
             preview,
             view: None,
@@ -1499,10 +1531,20 @@ impl Browser {
                 // meanwhile lands at its coordinates divided by that: on a
                 // dense screen, halfway to where it was aimed.
                 let _shaping = page.shaping.lock().await;
-                self.cdp.send(method, params, Some(&page.session)).await
+                // Its own task: one no longer waited for mustn't stop
+                // half-way through writing to the browser's pipe.
+                let (cdp, session) = (self.cdp.clone(), page.session.clone());
+                let sent = tokio::spawn(async move {
+                    cdp.send_within(method, params, Some(&session), INPUT_PATIENCE)
+                        .await
+                });
+                page.answered(sent).await
             };
-            if let Err(err) = sent {
-                tracing::debug!(%err, "page input");
+            match sent {
+                Some(Ok(Ok(_))) => {}
+                Some(Ok(Err(err))) => tracing::debug!(%err, "page input"),
+                Some(Err(err)) => tracing::debug!(%err, "page input"),
+                None => tracing::debug!("page input: the page went elsewhere"),
             }
             if acts {
                 self.picture_soon(&page);
@@ -1513,9 +1555,10 @@ impl Browser {
                 self.follow_pointer(&page, at);
             }
             // A click or a key may have moved the focus into a text field
-            // or out of one.
+            // or out of one. Looked at to the side: the next key doesn't
+            // wait for a script in the page.
             if page.view.is_none() && touches_focus && next.is_none() && inputs.is_empty() {
-                self.check_fields(&page).await;
+                self.check_fields_soon(&page);
             }
         }
     }
@@ -1671,6 +1714,7 @@ impl Browser {
                     state.main_frame = frame["id"].as_str().map(str::to_owned);
                     state.info.url = shown_url(&url);
                 }
+                page.documents.send_modify(|n| *n += 1);
                 if page.is_tab() {
                     // Tabs and handoff (C): a person showing the agent
                     // something; where an agent may send the tab.
@@ -1728,11 +1772,15 @@ impl Browser {
             id: page.id.clone(),
         });
         if event.method == "Page.frameStoppedLoading" {
-            self.refresh_title(&page).await;
             // A page held by a dialog runs no script until it is answered.
             if !self.dialog_held(&page.id) {
-                self.check_fields(&page).await;
+                self.check_fields_soon(&page);
             }
+            // To the side: this task hands out every page's events, the
+            // pictures among them, and a page that has just loaded can be
+            // too busy to answer for a while.
+            let browser = self.clone();
+            tokio::spawn(async move { browser.refresh_title(&page).await });
         }
     }
 
@@ -1890,11 +1938,16 @@ impl Browser {
             id: page.id.clone(),
             seq,
         });
-        // Once the page holds still, one screenshot replaces the screencast
-        // pictures. It is at the page's real scale (they are one device
-        // pixel per CSS pixel), and it is what is really there: Chrome
-        // drops the pictures it can't send while earlier ones wait to be
-        // acknowledged, the last change included.
+        // Once the page holds still, one more picture of it: what is really
+        // there. Chrome drops the pictures it can't send while earlier ones
+        // wait to be acknowledged, the last change included.
+        //
+        // For viewers elsewhere it is a screenshot, at the page's real scale
+        // (their screencast is one device pixel per CSS pixel). For the app
+        // here the screencast is that sharp already, so it is asked for
+        // again: a screenshot keeps input waiting while it is taken
+        // ([`Page::shaping`]), and people pause about this long between two
+        // keys or clicks, so every other one waited behind it.
         let (browser, page) = (self.clone(), page.clone());
         tokio::spawn(async move {
             tokio::time::sleep(STILL_AFTER).await;
@@ -1903,6 +1956,13 @@ impl Browser {
                 if state.motion != motion || state.viewers == 0 {
                     return;
                 }
+            }
+            if lock(&page.state).cast == Pictures::Here {
+                // Asked for while it runs, it goes on, beginning with the
+                // page as it is now (dropped above if nothing is new).
+                let _ = browser.try_pictures(&page).await;
+                browser.check_fields_soon(&page);
+                return;
             }
             let Some(jpeg) = browser.screenshot(&page, STILL_QUALITY).await else {
                 return;
@@ -1922,7 +1982,7 @@ impl Browser {
             });
             // Held still: where its text fields are now (it may have
             // scrolled, or laid out anew).
-            browser.check_fields(&page).await;
+            browser.check_fields_soon(&page);
         });
     }
 }
@@ -2268,6 +2328,129 @@ mod tests {
                 .is_err()
         );
         pages.shutdown().await;
+    }
+
+    /// A page left in the middle of a scroll never answers the last of it:
+    /// what the person does on the next page isn't kept waiting for that.
+    /// Needs Chrome: `cargo test -p loft-core pages::tests::live -- --ignored`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_a_page_left_while_scrolling_takes_clicks_on_the_next() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const HTML: &str = "<!doctype html><title>up</title><body style=\"height:9000px\">\
+            <script>addEventListener('mousedown', () => document.title = 'pressed')</script>";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 2048];
+                    let _ = socket.read(&mut request).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{HTML}",
+                        HTML.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (bus, _heard) = broadcast::channel(256);
+        let pages = Pages::default();
+        let page = pages
+            .open(
+                ThreadId::new(),
+                Which::Current,
+                Some(url.clone()),
+                800,
+                600,
+                1.0,
+                None,
+                &dir.path().join("profile"),
+                bus,
+            )
+            .await
+            .unwrap();
+        pages.watching(&page.id, true).await;
+        let titled = async |title: &str, within: u64| {
+            tokio::time::timeout(Duration::from_secs(within), async {
+                while pages.info(&page.id).unwrap().title != title {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+        for round in 0..6 {
+            assert!(titled("up", 20).await, "round {round}: the page came up");
+            for _ in 0..60 {
+                let wheel = PageInput::Wheel {
+                    x: 300.0,
+                    y: 300.0,
+                    dx: 0.0,
+                    dy: 12.0,
+                    modifiers: 0,
+                };
+                pages.input(&page.id, wheel).unwrap();
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            let nav = PageNav::Url {
+                url: format!("{url}?{round}"),
+            };
+            pages.navigate(&page.id, nav).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for action in [PageMouse::Down, PageMouse::Up] {
+                let click = PageInput::Mouse {
+                    action,
+                    x: 300.0,
+                    y: 300.0,
+                    button: PageButton::Left,
+                    click_count: 1,
+                    modifiers: 0,
+                };
+                pages.input(&page.id, click).unwrap();
+            }
+            assert!(titled("pressed", 5).await, "round {round}: a click got in");
+            let nav = PageNav::Url { url: url.clone() };
+            pages.navigate(&page.id, nav).await.unwrap();
+        }
+        pages.shutdown().await;
+    }
+
+    /// Input whose page goes elsewhere stops being waited for; an answer
+    /// that comes is passed on.
+    #[tokio::test]
+    async fn input_is_not_waited_for_once_its_page_is_gone() {
+        let (input, _inputs) = mpsc::unbounded_channel();
+        let page = Page {
+            id: PageId::new(),
+            target: String::new(),
+            session: String::new(),
+            input,
+            shaping: tokio::sync::Mutex::new(()),
+            documents: tokio::sync::watch::Sender::new(0),
+            state: Mutex::new(state((800, 600, 1.0))),
+            preview: false,
+            view: None,
+        };
+        assert_eq!(page.answered(async { 1 }).await, Some(1));
+        let (gone, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(page.answered(std::future::pending::<()>()), async {
+                page.documents.send_modify(|n| *n += 1);
+            })
+        })
+        .await
+        .expect("no longer waited for");
+        assert_eq!(gone, None);
+        // Dealt with before the page went, and said so just after.
+        let (late, ()) = tokio::join!(
+            page.answered(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                2
+            }),
+            async { page.documents.send_modify(|n| *n += 1) }
+        );
+        assert_eq!(late, Some(2));
     }
 
     #[test]
@@ -2765,6 +2948,8 @@ mod tests {
             cast: Pictures::Sent,
             pointer_at: None,
             pointer_checking: false,
+            fields_checking: false,
+            fields_again: false,
         }
     }
 
