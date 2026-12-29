@@ -157,6 +157,7 @@ gpui_kit::assets::icon_assets!(
         Package,
         Database,
         Server,
+        ServerOff,
         Terminal,
         Wrench,
         Zap,

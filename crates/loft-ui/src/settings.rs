@@ -53,7 +53,7 @@ pub fn dev_scroll_to_end() {
 /// Open the settings window (optionally at a section), or bring the open
 /// one to the front.
 pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
-    // Settings are this computer's, even from a window on another one.
+    // Settings are this computer's, even while another one's thread is shown.
     let store = if store.read(cx).remote().is_some() {
         crate::windows::local_store(cx).unwrap_or(store)
     } else {

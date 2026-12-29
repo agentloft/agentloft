@@ -8,6 +8,7 @@ mod app_update;
 mod automations;
 mod browser;
 mod cleanup;
+mod computer;
 mod context;
 pub mod devices;
 mod forks;
@@ -32,6 +33,7 @@ mod workbench;
 mod worktrees;
 
 pub use automations::{describe as describe_schedule, local_text, parse_local};
+pub use computer::computer_name;
 
 use anyhow::Result;
 use loft_harness::Harness;

@@ -120,7 +120,7 @@ The same interface also runs in a web browser, served by the daemon on your comp
 - **On your network:** open the pairing link (or scan its QR code) from Settings.
 - **From anywhere:** in **Settings ▸ Web access**, choose **Link this computer** and approve it at [agentloft.promptanddone.com](https://agentloft.promptanddone.com/app). That's all: the computer goes online through a Cloudflare quick tunnel by itself. There's nothing to install (Agentloft fetches Cloudflare's `cloudflared` if you don't have it) and no Cloudflare account: Cloudflare gives the computer a random address, and the website keeps track of it. Then sign in with Google on the website and open your computer from any browser. That address only lets in browsers signed in through the website (pairing links don't work there), and Agentloft's traffic goes straight to your computer, not through the website. With a domain in your own Cloudflare account you can use a name under it instead ([ADR-0019](docs/adr/0019-website-and-cloudflare-tunnel.md)).
 
-You can also open another computer's Agentloft over SSH: **File ▸ Connect to Another Computer…**.
+You can also open another computer's Agentloft over SSH: **File ▸ Connect to Another Computer…**. Its threads join your sidebar, marked with its name.
 
 ## Build from source
 

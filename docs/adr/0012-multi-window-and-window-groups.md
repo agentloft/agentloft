@@ -29,6 +29,16 @@ Both were verified in `crates/gpui/src/platform.rs` and `window.rs` on 2026-11-0
 - **Shared state:** all windows share one `loft-client` connection and store. Per-thread GPUI entities are shared, so the same thread open in two groups stays in sync while streaming.
 - **Restore:** groups, tab order, frames and per-tab UI state (scroll, dock layout) are restored on launch. Remote clients have their own `client_key` and their own groups ([ADR-0014](0014-remote-access-tailscale.md)). Tabs can mix local and remote threads, and each shows an environment badge.
 
+## Computers in one window (2026-12-29)
+Connecting to another computer over SSH used to open a window that showed only that computer. Now every window lists every connected computer's threads in one sidebar, each other computer's with its icon and name, and picking one shows it in the same window.
+
+- **A store and a workspace view per computer, one view drawn** (`crates/loft-ui/src/computers.rs`). A view never has to ask which daemon a thread is on: its composer, side panel, terminals and browser tabs are its computer's. The alternative, one store with several connections, would have put that question in every request the UI makes.
+- **Only what lists threads looks at all the stores** (`windows::stores_in`): the sidebar and its search, ⌘K, the new-thread picker, the Inbox and the Board. Everything done to a row goes to that row's store. Ids are UUIDs, so lists can be merged as they are.
+- **Picking brings the computer forward.** `AppStore::select_thread` is the person's pick and emits `StoreEvent::Front`; `show_thread` only changes what that computer shows (on connecting, or after an archive) and never switches the window. The view going out hands over how the window looks (`Look`: sidebar, search, scroll, panel and dock).
+- **Which computers are connected is the app's**, not a window's: kept in `ui-computers.json`, connected to again at launch, until Disconnect. What each showed is in the window's session (`others`, `front`). A saved window on another computer from an earlier version joins the first window.
+- One out of reach is retried every 30 s at most while it is shown, every 5 minutes at most otherwise, and at once when the app is activated or it is picked.
+- **Not done:** panes side by side are one computer's (dropping another computer's thread on a pane opens it on its own computer); automations are listed a computer at a time; @-mentioning a thread of another computer (its agent couldn't read it).
+
 ## Consequences
 **Benefits**
 - Matches how people actually work: one task can span several repos and agents.

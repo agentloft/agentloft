@@ -3,9 +3,20 @@
 //! approval while Agentloft is in the background, the Dock icon bounces
 //! and — in the app bundle — a notification banner appears.
 
-/// Show `count` on the Dock icon (`0` clears it).
-pub fn set_badge(count: usize) {
-    platform::set_badge(count);
+/// `count` threads on a computer (an SSH host, or this one) wait for
+/// approval: the Dock icon shows how many do on all of them (`0` clears it).
+pub fn set_waiting(computer: Option<&str>, count: usize) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static WAITING: RefCell<HashMap<Option<String>, usize>> = RefCell::default();
+    }
+    let all = WAITING.with(|waiting| {
+        let mut waiting = waiting.borrow_mut();
+        waiting.insert(computer.map(str::to_owned), count);
+        waiting.values().sum()
+    });
+    platform::set_badge(all);
 }
 
 /// Bounce the Dock icon and post a banner, if the app isn't frontmost.

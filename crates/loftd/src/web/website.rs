@@ -243,45 +243,6 @@ async fn post_async(
         .map_err(|e| e.to_string())?
 }
 
-/// What this computer is called, for the website's list: the name set in
-/// System Settings on a Mac, else the host name.
-pub(crate) fn computer_name() -> String {
-    #[cfg(target_os = "macos")]
-    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        && out.status.success()
-    {
-        let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    #[cfg(windows)]
-    if let Some(name) = std::env::var("COMPUTERNAME")
-        .ok()
-        .map(|n| n.trim().to_owned())
-        .filter(|n| !n.is_empty())
-    {
-        return name;
-    }
-    #[cfg(unix)]
-    let mut buf = [0u8; 256];
-    // SAFETY: gethostname writes at most `buf.len()` bytes into `buf`.
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
-    #[cfg(unix)]
-    if ok {
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        let name = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
-        if !name.is_empty() {
-            return name.trim_end_matches(".local").to_owned();
-        }
-    }
-    "A computer".into()
-}
-
 fn str_field(json: &serde_json::Value, key: &str) -> Option<String> {
     json.get(key)
         .and_then(|v| v.as_str())
@@ -351,7 +312,7 @@ impl Website {
     /// Ask `website` for a link, then wait (in the background) for someone
     /// to approve it there.
     pub(crate) async fn start_link(self: &Arc<Self>, website: String) -> Result<(), String> {
-        let name = tokio::task::spawn_blocking(computer_name)
+        let name = tokio::task::spawn_blocking(loft_core::computer_name)
             .await
             .unwrap_or_else(|_| "A computer".into());
         let reply = post_async(

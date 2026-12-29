@@ -581,6 +581,9 @@ pub enum StoreEvent {
     CommandsUpdated,
     /// Open a terminal and run a command (e.g. 1-click agent CLI login).
     RunCommand(String),
+    /// The person picked something of this computer's: its window shows it
+    /// instead of another computer's (`computers.rs`).
+    Front,
 }
 
 impl gpui_kit::EventEmitter<StoreEvent> for AppStore {}
@@ -619,12 +622,17 @@ pub enum ConnState {
 pub struct AppStore {
     runtime: crate::host::Runtime,
     paths: Paths,
-    /// The SSH host whose Agentloft this window shows; `None` for this
-    /// computer's own.
+    /// The SSH host whose Agentloft this is; `None` for this computer's own.
     remote: Option<String>,
+    /// Its window shows this computer now, rather than another of the
+    /// window's computers (`computers.rs`).
+    in_front: bool,
     /// Connection attempts that failed in a row (the wait before the next
     /// grows with them).
     failures: u32,
+    /// Counts the attempts to connect: a retry that was waiting is off once
+    /// another attempt has begun, so they never pile up.
+    attempt: u64,
     /// On an SSH host: where Agentloft keeps its data there, the user's
     /// home there, and its settings (asked for on connecting).
     there: Option<There>,
@@ -752,8 +760,20 @@ struct DeviceWatch {
     sub: Option<u64>,
 }
 
-/// Where things are on the SSH host a window shows.
+/// What `ui-sidebar.json` keeps, for every computer's projects and threads.
+#[derive(Clone)]
+struct Sidebar {
+    collapsed: HashSet<ProjectId>,
+    folded_threads: HashSet<ThreadId>,
+    pinned_projects: Vec<ProjectId>,
+    pinned_threads: Vec<ThreadId>,
+    inbox_read: HashMap<ThreadId, i64>,
+}
+
+/// Where things are on an SSH host.
 struct There {
+    /// What the computer is called (not said by an older Agentloft).
+    name: Option<String>,
     paths: Paths,
     user_home: std::path::PathBuf,
     config: loft_config::Config,
@@ -775,7 +795,9 @@ impl AppStore {
             runtime,
             paths,
             remote,
+            in_front: true,
             failures: 0,
+            attempt: 0,
             there: None,
             client: None,
             conn: ConnState::Connecting,
@@ -901,6 +923,7 @@ impl AppStore {
 
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.conn = ConnState::Connecting;
+        self.attempt += 1;
         cx.notify();
         let connecting = crate::host::connect(
             self.runtime.clone(),
@@ -925,19 +948,23 @@ impl AppStore {
                         store.failures += 1;
                         cx.notify();
                         // Another computer may be asleep or offline: try
-                        // less often the longer it stays away.
-                        if store.remote.is_some() {
-                            Duration::from_secs(2u64.pow(store.failures.min(5)).min(30))
+                        // less often the longer it stays away, and less
+                        // often still while nobody is looking at it.
+                        let wait = if store.remote.is_some() {
+                            let most = if store.in_front { 30 } else { 300 };
+                            Duration::from_secs(2u64.pow(store.failures.min(9)).min(most))
                         } else {
                             Duration::from_secs(2)
-                        }
+                        };
+                        (wait, store.attempt)
                     }) else {
                         return;
                     };
+                    let (wait, attempt) = wait;
                     cx.background_executor().timer(wait).await;
                     let _ = this.update(cx, |store, cx| {
                         // Unless "Try again" already did.
-                        if matches!(store.conn, ConnState::Disconnected(_)) {
+                        if store.attempt == attempt {
                             store.connect(cx)
                         }
                     });
@@ -1504,11 +1531,16 @@ impl AppStore {
         });
         cx.notify();
         // Reconnect (respawning the daemon if it died).
+        let attempt = self.attempt;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let _ = this.update(cx, |store, cx| store.connect(cx));
+            let _ = this.update(cx, |store, cx| {
+                if store.attempt == attempt {
+                    store.connect(cx)
+                }
+            });
         })
         .detach();
     }
@@ -1568,7 +1600,7 @@ impl AppStore {
                             .find(|t| t.status != loft_protocol::ThreadStatus::Archived)
                     {
                         let id = first.id.clone();
-                        self.select_thread(id, cx);
+                        self.show_thread(id, cx);
                     }
                     cx.notify();
                 } else if let Some(id) = self.subs.get(&sub_id)
@@ -1763,7 +1795,7 @@ impl AppStore {
         let finished =
             matches!(before, Some(Running | WaitingApproval)) && matches!(after, Idle | Error);
         let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
-        if finished && self.selected.as_ref() != Some(id) {
+        if finished && !(self.in_front && self.selected.as_ref() == Some(id)) {
             self.unread.insert(id.clone());
         }
         if finished || needs_you {
@@ -1812,7 +1844,7 @@ impl AppStore {
             .iter()
             .filter(|t| t.status == loft_protocol::ThreadStatus::WaitingApproval)
             .count();
-        crate::attention::set_badge(waiting);
+        crate::attention::set_waiting(self.remote.as_deref(), waiting);
     }
 
     // -- actions ------------------------------------------------------------
@@ -1877,7 +1909,7 @@ impl AppStore {
         entity
     }
 
-    /// In a window on another computer: its threads' and projects' images
+    /// On another computer: its threads' and projects' images
     /// come from its daemon.
     fn note_where_things_are(&self) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1917,7 +1949,16 @@ impl AppStore {
         }
     }
 
+    /// The person picked `id`: show it, and this computer if its window
+    /// shows another.
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.show_thread(id, cx);
+        cx.emit(StoreEvent::Front);
+    }
+
+    /// Make `id` the thread this computer shows, without bringing the
+    /// computer to the front of its window.
+    pub fn show_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.automations_open = false;
         self.inbox_open = false;
@@ -1996,7 +2037,7 @@ impl AppStore {
                 self.collapsed.remove(p);
             }
         }
-        self.save_sidebar();
+        self.save_sidebar(cx);
         cx.notify();
     }
 
@@ -2007,7 +2048,7 @@ impl AppStore {
         } else {
             self.folded_threads.remove(&thread);
         }
-        self.save_sidebar();
+        self.save_sidebar(cx);
         cx.notify();
     }
 
@@ -2019,7 +2060,7 @@ impl AppStore {
             }
             None => self.pinned_projects.push(project),
         }
-        self.save_sidebar();
+        self.save_sidebar(cx);
         cx.notify();
     }
 
@@ -2035,20 +2076,20 @@ impl AppStore {
                 _ => {}
             }
         }
-        self.save_sidebar();
+        self.save_sidebar(cx);
         cx.notify();
     }
 
     pub fn mark_inbox_read(&mut self, id: ThreadId, stamp: i64, cx: &mut Context<Self>) {
         self.unread.remove(&id);
         self.inbox_read.insert(id, stamp);
-        self.save_sidebar();
+        self.save_sidebar(cx);
         cx.notify();
     }
 
     pub fn mark_inbox_unread(&mut self, id: &ThreadId, cx: &mut Context<Self>) {
         if self.inbox_read.remove(id).is_some() {
-            self.save_sidebar();
+            self.save_sidebar(cx);
             cx.notify();
         }
     }
@@ -2058,11 +2099,25 @@ impl AppStore {
         for (id, stamp) in items {
             self.inbox_read.insert(id, stamp);
         }
-        self.save_sidebar();
+        self.save_sidebar(cx);
         cx.notify();
     }
 
-    fn save_sidebar(&self) {
+    /// Remember what is folded, pinned and read, and tell the other stores:
+    /// they all keep the one file, each with every computer's in it.
+    fn save_sidebar(&self, cx: &mut Context<Self>) {
+        let (me, kept) = (cx.entity_id(), self.sidebar());
+        cx.defer(move |cx| {
+            for store in crate::windows::stores(cx) {
+                if store.entity_id() != me {
+                    let kept = kept.clone();
+                    store.update(cx, |s, cx| {
+                        s.set_sidebar(kept);
+                        cx.notify();
+                    });
+                }
+            }
+        });
         let projects: Vec<&str> = self.collapsed.iter().map(|p| p.as_str()).collect();
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
@@ -2078,6 +2133,24 @@ impl AppStore {
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
         }
+    }
+
+    fn sidebar(&self) -> Sidebar {
+        Sidebar {
+            collapsed: self.collapsed.clone(),
+            folded_threads: self.folded_threads.clone(),
+            pinned_projects: self.pinned_projects.clone(),
+            pinned_threads: self.pinned_threads.clone(),
+            inbox_read: self.inbox_read.clone(),
+        }
+    }
+
+    fn set_sidebar(&mut self, kept: Sidebar) {
+        self.collapsed = kept.collapsed;
+        self.folded_threads = kept.folded_threads;
+        self.pinned_projects = kept.pinned_projects;
+        self.pinned_threads = kept.pinned_threads;
+        self.inbox_read = kept.inbox_read;
     }
 
     /// Where `thread` is shown: (column, row).
@@ -2183,6 +2256,31 @@ impl AppStore {
     /// The SSH host whose Agentloft this is, if not this computer's.
     pub fn remote(&self) -> Option<&str> {
         self.remote.as_deref()
+    }
+
+    /// What to call the computer this is, if it isn't this one: its own
+    /// name, or until that is known (and from an older Agentloft) its host.
+    pub fn computer(&self) -> Option<String> {
+        let host = self.remote.as_deref()?;
+        let name = self.there.as_ref().and_then(|there| there.name.clone());
+        Some(name.unwrap_or_else(|| host.rsplit('@').next().unwrap_or(host).to_owned()))
+    }
+
+    pub fn is_in_front(&self) -> bool {
+        self.in_front
+    }
+
+    /// Its window shows this computer now (or another). What it shows is
+    /// seen, and one that couldn't be reached is tried again.
+    pub fn set_in_front(&mut self, in_front: bool, cx: &mut Context<Self>) {
+        self.in_front = in_front;
+        if in_front {
+            if let Some(selected) = &self.selected {
+                self.unread.remove(selected);
+            }
+            self.retry_now(cx);
+        }
+        cx.notify();
     }
 
     /// The daemon runs on another computer: its files and apps aren't
@@ -2303,6 +2401,7 @@ impl AppStore {
                 let config = toml::from_str(&files.config_toml).unwrap_or_default();
                 let _ = this.update(cx, |store, cx| {
                     store.there = Some(There {
+                        name: files.computer.filter(|n| !n.trim().is_empty()),
                         paths: Paths::new(&files.home),
                         user_home: files.user_home.into(),
                         config,
@@ -2465,7 +2564,7 @@ impl AppStore {
     pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.pinned_projects.retain(|p| *p != project_id);
         self.collapsed.remove(&project_id);
-        self.save_sidebar();
+        self.save_sidebar(cx);
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
 
@@ -2510,6 +2609,8 @@ impl AppStore {
             self.select_thread(id, cx);
             return;
         }
+        // Its computer comes forward now, not once the thread is made.
+        cx.emit(StoreEvent::Front);
         let revision = self.selection_revision;
         let new_pane = std::mem::take(&mut self.next_in_new_pane);
         self.request(
@@ -2522,7 +2623,9 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
-                    store.select_thread(thread.id, cx);
+                    // (Not `select_thread`: gone on to another computer
+                    // meanwhile, it waits there.)
+                    store.show_thread(thread.id, cx);
                 }
             },
         );
@@ -2548,6 +2651,7 @@ impl AppStore {
             self.select_thread(id, cx);
             return;
         }
+        cx.emit(StoreEvent::Front);
         let revision = self.selection_revision;
         let new_pane = std::mem::take(&mut self.next_in_new_pane);
         self.request(
@@ -2562,7 +2666,7 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
-                    store.select_thread(thread.id, cx);
+                    store.show_thread(thread.id, cx);
                 }
             },
         );
@@ -2959,7 +3063,7 @@ impl AppStore {
         self.take_pane(thread_id);
         self.selected = None;
         if let Some(id) = next {
-            self.select_thread(id, cx);
+            self.show_thread(id, cx);
         }
         cx.notify();
     }
@@ -3281,6 +3385,26 @@ async fn pump(
         if disconnected {
             return;
         }
+    }
+}
+
+/// Inbox items to mark read, and when each last changed.
+pub type InboxItems = Vec<(ThreadId, i64)>;
+
+/// Mark everything in the Inbox read: each computer's store with its items.
+pub fn mark_all_inbox_read(items: Vec<(Entity<AppStore>, InboxItems)>, cx: &mut App) {
+    // One store keeps what is read on every computer and tells the others
+    // (`save_sidebar`); the unread dots are each one's own.
+    let mut all = Vec::new();
+    for (store, items) in &items {
+        all.extend(items.iter().cloned());
+        store.update(cx, |s, cx| {
+            s.unread.clear();
+            cx.notify();
+        });
+    }
+    if let Some((store, _)) = items.first() {
+        store.update(cx, |s, cx| s.mark_all_inbox_read(all, cx));
     }
 }
 

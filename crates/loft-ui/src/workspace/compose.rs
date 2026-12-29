@@ -349,6 +349,13 @@ impl WorkspaceView {
             })
             .child(hint)
             .on_drop(cx.listener(move |this, dragged: &DraggedThread, _, cx| {
+                // An agent reads its own computer's threads only.
+                if *this.store_of(&dragged.id) != this.store {
+                    this.store.update(cx, |s, cx| {
+                        s.toast_error("That thread is on another computer.".into(), cx)
+                    });
+                    return;
+                }
                 let thread = ThreadRef::new(dragged.id.clone(), &dragged.title);
                 this.add_thread_ref(&for_thread, thread, cx);
             }))

@@ -19,13 +19,16 @@ use std::rc::Rc;
 /// Pins or unpins a project.
 type PinFn = Rc<dyn Fn(ProjectId, &mut Window, &mut App)>;
 
+type Store = Entity<crate::store::AppStore>;
+
 /// Where a row leads.
 #[derive(Clone)]
 enum Target {
-    Project(ProjectId),
-    Chat,
-    /// "Add project…": the sources step.
-    Sources,
+    /// A project, a chat or "Add project…" (the sources step), each on the
+    /// computer whose store it has.
+    Project(Store, ProjectId),
+    Chat(Store),
+    Sources(Store),
     Source(Source),
     /// Run the step's action with what's typed.
     Submit(Source, String),
@@ -62,6 +65,8 @@ struct Row {
     checked: Option<bool>,
     /// A project row's project (for its icon).
     project: Option<loft_protocol::Project>,
+    /// The computer it is on, if not this one.
+    computer: Option<String>,
 }
 
 impl Row {
@@ -75,52 +80,49 @@ impl Row {
             pinned: None,
             checked: None,
             project: None,
+            computer: None,
         }
     }
 }
 
 /// Open the picker. Called from the workspace's own handlers, so it reads
 /// the store, not the view.
-pub fn open(
-    view: Entity<WorkspaceView>,
-    store: &Entity<crate::store::AppStore>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+pub fn open(view: Entity<WorkspaceView>, store: &Store, window: &mut Window, cx: &mut App) {
     open_at(Step::Projects, view, store, window, cx)
 }
 
 /// Open straight at "Add a project from…" (⌘O, the sidebar's folder button).
-pub fn open_sources(
-    view: Entity<WorkspaceView>,
-    store: &Entity<crate::store::AppStore>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+pub fn open_sources(view: Entity<WorkspaceView>, store: &Store, window: &mut Window, cx: &mut App) {
     open_at(Step::Sources, view, store, window, cx)
 }
 
 fn open_at(
     start: Step,
     view: Entity<WorkspaceView>,
-    store: &Entity<crate::store::AppStore>,
+    store: &Store,
     window: &mut Window,
     cx: &mut App,
 ) {
     // Each step gets a search field of its own (fresh text, highlight and
-    // focus): (step, its field).
+    // focus): (step, its field, the computer a project is being added on).
     let first = cx.new(|cx| CommandState::new(window, cx));
     let focus = first.clone();
-    let at = cx.new(|_| (start, first));
+    let at = cx.new(|_| (start, first, store.clone()));
     // New project: also publish to GitHub?
     let publish = cx.new(|_| false);
     store.update(cx, |s, cx| s.ensure_github_login(cx));
-    let store = store.clone();
+    let front = store.clone();
     window.open_dialog(cx, move |dialog, window, cx| {
-        let (current, state) = at.read(cx).clone();
+        let (current, state, store) = at.read(cx).clone();
         let query = state.read(cx).query(cx).to_string();
         let publishing = *publish.read(cx);
-        let rows = Rc::new(rows(&store, current, &query, publishing, cx));
+        let rows = Rc::new(match current {
+            Step::Projects => {
+                let stores = crate::windows::stores_in(window.window_handle(), cx);
+                project_rows(&front, &stores, cx)
+            }
+            _ => rows(&store, current, &query, publishing, cx),
+        });
         // Act on a row: open a thread, go to another step, or add a project.
         let pick = {
             let (rows, view, at, store, publish) = (
@@ -134,17 +136,22 @@ fn open_at(
                 let Some(row) = rows.get(ix) else {
                     return;
                 };
-                let go = |to: Step, window: &mut Window, cx: &mut App| goto(&at, to, window, cx);
+                let go = |to: Step, window: &mut Window, cx: &mut App| {
+                    goto(&at, to, store.clone(), window, cx)
+                };
                 match row.target.clone() {
-                    Target::Project(id) => {
+                    Target::Project(on, id) => {
                         window.close_dialog(cx);
-                        view.update(cx, |v, cx| v.new_thread(Some(id), cx));
+                        on.update(cx, |s, cx| s.new_thread(id, cx));
                     }
-                    Target::Chat => {
+                    Target::Chat(on) => {
                         window.close_dialog(cx);
-                        store.update(cx, |s, cx| s.new_chat(cx));
+                        on.update(cx, |s, cx| s.new_chat(cx));
                     }
-                    Target::Sources => go(Step::Sources, window, cx),
+                    Target::Sources(on) => {
+                        on.update(cx, |s, cx| s.ensure_github_login(cx));
+                        goto(&at, Step::Sources, on, window, cx)
+                    }
                     // Another computer's folders can't be browsed from
                     // here: its path is typed instead.
                     Target::Source(Source::Folder) if store.read(cx).remote().is_some() => {
@@ -198,6 +205,7 @@ fn open_at(
             })
         };
         let toggle_pin = {
+            // Any computer's store keeps the pins of them all.
             let store = store.clone();
             Rc::new(move |id: ProjectId, window: &mut Window, cx: &mut App| {
                 store.update(cx, |s, cx| s.toggle_pinned(id, cx));
@@ -233,6 +241,7 @@ fn open_at(
                         let pin = toggle_pin.clone();
                         let mut keywords = vec![r.name.clone()];
                         keywords.extend(r.detail.clone());
+                        keywords.extend(r.computer.clone());
                         CommandItem::new()
                             .label(r.name.clone())
                             .keywords(keywords)
@@ -281,7 +290,8 @@ fn open_at(
                                 Step::Enter(_) => Step::Sources,
                                 _ => Step::Projects,
                             };
-                            goto(&keys_at, back, window, cx);
+                            let on = keys_at.read(cx).2.clone();
+                            goto(&keys_at, back, on, window, cx);
                             return;
                         }
                         // ⌘↩ creates the new project.
@@ -302,7 +312,7 @@ fn open_at(
                         if m.shift && ks.key == "p" {
                             cx.stop_propagation();
                             let selected = keys_state.read(cx).selected_index().map(|i| i.row);
-                            if let Some(Target::Project(id)) = selected
+                            if let Some(Target::Project(_, id)) = selected
                                 .and_then(|i| keys_rows.get(i))
                                 .map(|r| r.target.clone())
                             {
@@ -338,23 +348,23 @@ fn open_at(
 }
 
 /// Show another step, with a fresh search field that has the keys.
-fn goto(at: &Entity<(Step, Entity<CommandState>)>, to: Step, window: &mut Window, cx: &mut App) {
+fn goto(
+    at: &Entity<(Step, Entity<CommandState>, Store)>,
+    to: Step,
+    on: Store,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let fresh = cx.new(|cx| CommandState::new(window, cx));
-    at.update(cx, |a, _| *a = (to, fresh.clone()));
+    at.update(cx, |a, _| *a = (to, fresh.clone(), on));
     fresh.update(cx, |s, cx| s.focus(window, cx));
     window.refresh();
 }
 
-/// The rows for a step.
-fn rows(
-    store: &Entity<crate::store::AppStore>,
-    step: Step,
-    query: &str,
-    publishing: bool,
-    cx: &App,
-) -> Vec<Row> {
+/// The rows for a step after the first (which is [`project_rows`]).
+fn rows(store: &Store, step: Step, query: &str, publishing: bool, cx: &App) -> Vec<Row> {
     match step {
-        Step::Projects => project_rows(store, cx),
+        Step::Projects => Vec::new(),
         Step::Sources => {
             let mut rows = vec![
                 Row::plain(
@@ -507,36 +517,56 @@ fn slug(name: &str) -> String {
 }
 
 /// The current project, then no project, then pinned projects (in pin
-/// order), then the rest by name; "Add project…" last.
-fn project_rows(store: &Entity<crate::store::AppStore>, cx: &App) -> Vec<Row> {
-    let store = store.read(cx);
-    let current = store
-        .selected
-        .as_ref()
-        .and_then(|id| store.workspace.thread(id))
-        .map(|t| t.project_id.clone());
-    let pinned = &store.pinned_projects;
-    let mut projects: Vec<&loft_protocol::Project> = store
-        .workspace
-        .projects
+/// order), then the rest by name; "Add project…" last. The computer in front
+/// comes first wherever others have the same.
+fn project_rows(front: &Store, stores: &[Store], cx: &App) -> Vec<Row> {
+    let current = {
+        let store = front.read(cx);
+        store
+            .selected
+            .as_ref()
+            .and_then(|id| store.workspace.thread(id))
+            .map(|t| t.project_id.clone())
+    };
+    let pinned = &front.read(cx).pinned_projects;
+    // The computers, the one in front first.
+    let mut computers: Vec<&Store> = stores.iter().filter(|s| *s != front).collect();
+    computers.insert(0, front);
+    let mut projects: Vec<(&Store, &loft_protocol::Project)> = computers
         .iter()
-        .filter(|p| !store.is_chats(p))
+        .flat_map(|on| {
+            let store = on.read(cx);
+            store
+                .workspace
+                .projects
+                .iter()
+                .filter(|p| !store.is_chats(p))
+                .map(move |p| (*on, p))
+        })
         .collect();
-    projects.sort_by_key(|p| {
+    projects.sort_by_key(|(_, p)| {
         (
             Some(&p.id) != current.as_ref(),
             pinned.iter().position(|x| *x == p.id).unwrap_or(usize::MAX),
             p.name.to_lowercase(),
         )
     });
+    // No project, on each computer there is (one not reached yet has none).
+    let chats = || {
+        computers
+            .iter()
+            .filter(|on| *on == &front || on.read(cx).client().is_some())
+            .enumerate()
+            .map(|(ix, on)| chat_row(on, ix == 0, cx))
+    };
     let mut rows = Vec::new();
     let mut n = 0;
-    for p in projects {
+    for (on, p) in projects {
         let is_current = Some(&p.id) == current.as_ref();
         let path = crate::workspace::tilde_path_str(&p.root_path);
         n += 1;
         rows.push(Row {
-            target: Target::Project(p.id.clone()),
+            target: Target::Project(on.clone(), p.id.clone()),
             name: p.name.clone(),
             detail: Some(if is_current {
                 format!("Current · {path}")
@@ -548,21 +578,31 @@ fn project_rows(store: &Entity<crate::store::AppStore>, cx: &App) -> Vec<Row> {
             pinned: Some(pinned.contains(&p.id)),
             checked: None,
             project: Some(p.clone()),
+            computer: on.read(cx).computer(),
         });
         // No project sits right under the current one (or first).
         if rows.len() == 1 && is_current {
-            rows.push(chat_row());
+            rows.extend(chats());
         }
     }
-    if !rows.iter().any(|r| matches!(r.target, Target::Chat)) {
-        rows.insert(0, chat_row());
+    if !rows.iter().any(|r| matches!(r.target, Target::Chat(_))) {
+        rows.splice(0..0, chats());
     }
-    rows.push(Row::plain(
-        Target::Sources,
-        "Add project…",
-        "New, local folder, git URL or GitHub",
-        IconName::Plus,
-    ));
+    for on in &computers {
+        let store = on.read(cx);
+        if *on != front && store.client().is_none() {
+            continue;
+        }
+        rows.push(Row {
+            computer: store.computer(),
+            ..Row::plain(
+                Target::Sources((*on).clone()),
+                "Add project…",
+                "New, local folder, git URL or GitHub",
+                IconName::Plus,
+            )
+        });
+    }
     rows
 }
 
@@ -574,12 +614,13 @@ fn project_keys(n: usize) -> String {
     crate::keymap::display(&format!("secondary-{n}"))
 }
 
-fn chat_row() -> Row {
+fn chat_row(on: &Store, first: bool, cx: &App) -> Row {
     Row {
-        target: Target::Chat,
+        target: Target::Chat(on.clone()),
+        computer: on.read(cx).computer(),
         name: "No project".into(),
         detail: None,
-        shortcut: Some(crate::keymap::display(NO_PROJECT_KEYS)),
+        shortcut: first.then(|| crate::keymap::display(NO_PROJECT_KEYS)),
         icon: Some(IconName::MessageSquareDashed),
         pinned: None,
         checked: None,
@@ -590,7 +631,7 @@ fn chat_row() -> Row {
 fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
     let p = Palette::of(cx);
     let badge: AnyElement = match (&row.target, row.icon) {
-        (Target::Project(_), _) => match &row.project {
+        (Target::Project(..), _) => match &row.project {
             Some(project) => crate::project_icon::badge(project, 22., &p),
             None => crate::project_icon::initials_badge(&row.name, 22., &p),
         },
@@ -601,7 +642,7 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
     };
     // Projects: a pin, shown on hover (always once pinned).
     let pin = match (&row.target, row.pinned) {
-        (Target::Project(id), Some(pinned)) => {
+        (Target::Project(_, id), Some(pinned)) => {
             let (id, name) = (id.clone(), row.name.clone());
             let tip = format!(
                 "{} {name} ({})",
@@ -652,7 +693,11 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
         _ => None,
     };
     gpui_kit::component::h_flex()
-        .id(gpui_kit::SharedString::from(format!("new-in-{}", row.name)))
+        .id(gpui_kit::SharedString::from(format!(
+            "new-in-{}-{}",
+            row.name,
+            row.computer.as_deref().unwrap_or("")
+        )))
         .group("new-in-row")
         .w_full()
         .gap_3()
@@ -665,6 +710,11 @@ fn render_row(row: &Row, toggle_pin: PinFn, cx: &App) -> AnyElement {
                 .min_w_0()
                 .child(div().truncate().child(row.name.clone()))
                 .when_some_detail(row.detail.clone(), &p),
+        )
+        .children(
+            row.computer
+                .clone()
+                .map(|name| crate::workspace::computer_tag(name, true, &p).text_xs()),
         )
         .children(pin)
         .children(row.checked.map(|on| {

@@ -7,6 +7,7 @@ with the change itself, and rename that heading to the version when releasing
 
 ## Unreleased
 
+- **Other computers in the same window:** connecting to another computer over SSH no longer opens a second window. Its threads are listed in the sidebar with this computer's, each with an icon and the computer's name, and picking one shows it right there. Search, ⌘K, the Inbox, the Board and the new-thread picker cover every connected computer. Agentloft connects again at launch, until you disconnect in Settings ▸ Other computers.
 - "Waiting on" under a reply stays one line when the agent runs a long script in the background, instead of showing the whole script.
 
 ## 0.0.17

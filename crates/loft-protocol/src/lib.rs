@@ -1819,6 +1819,9 @@ pub struct UiFiles {
     pub home: String,
     /// The user's home folder there.
     pub user_home: String,
+    /// What the daemon's computer is called ("Abit's MacBook Pro").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
     /// `config.toml` (empty if there is none). A browser session gets it
     /// with agents' environment values hidden and `[web]` left out.
     pub config_toml: String,

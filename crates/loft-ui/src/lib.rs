@@ -15,6 +15,7 @@ pub mod brand;
 mod browser_paste;
 mod btw;
 mod completion;
+mod computers;
 mod context_inspector;
 mod details;
 mod embed;

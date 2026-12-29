@@ -709,6 +709,7 @@ impl Core {
             user_home: std::env::home_dir()
                 .map(|h| h.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            computer: Some(crate::computer::known_name().to_owned()),
             home: home.to_string_lossy().into_owned(),
         }))
     }

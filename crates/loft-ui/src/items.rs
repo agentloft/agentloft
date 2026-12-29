@@ -45,7 +45,7 @@ pub(crate) fn local_images(
 ) -> impl Fn(&gpui_kit::SharedUri) -> gpui_kit::ImageSource + Send + Sync + 'static {
     move |uri: &gpui_kit::SharedUri| match local_image_path(uri.as_ref(), &cwd) {
         // From this computer's disk, or through the daemon in a browser or
-        // a window on another computer.
+        // for another computer's thread.
         Some(path) => crate::host::image_or_blank(&path, thread.as_ref()),
         None => gpui_kit::ImageSource::from(uri.clone()),
     }

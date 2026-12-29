@@ -44,6 +44,9 @@ bytes.workspace = true
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 
 [target.'cfg(unix)'.dependencies]
+# This computer's name (computer.rs); on a Mac, also which simulator app is in
+# front: its process's Darwin role (devices/ios.rs).
+libc.workspace = true
 # The headless browser's DevTools pipes, on its fds 3 and 4 (pages/cdp.rs).
 command-fds = { version = "0.3.3", features = ["tokio"] }
 
@@ -56,8 +59,6 @@ tempfile.workspace = true
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]
 workspace-hack.workspace = true
-# Which simulator app is in front: its process's Darwin role (devices/ios.rs).
-libc.workspace = true
 
 [lints]
 workspace = true

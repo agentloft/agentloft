@@ -69,14 +69,22 @@ pub fn column_for(thread: &Thread) -> Option<Column> {
 }
 
 pub struct BoardPage {
-    store: Entity<AppStore>,
     project_filter: Option<ProjectId>,
 }
 
+/// One thread on the board.
+struct Card {
+    /// Its computer's store, and that computer's name if it isn't this one.
+    store: Entity<AppStore>,
+    computer: Option<String>,
+    thread: Thread,
+    project: String,
+    unread: bool,
+}
+
 impl BoardPage {
-    pub fn new(store: Entity<AppStore>) -> Self {
+    pub fn new() -> Self {
         Self {
-            store,
             project_filter: None,
         }
     }
@@ -87,17 +95,28 @@ impl Render for BoardPage {
         let p = Palette::of(cx);
         let narrow = crate::theme::is_narrow(window);
         let mobile_col_w = (f32::from(window.viewport_size().width) - 48.).clamp(240., 320.);
-        let store = self.store.read(cx);
-        let projects: Vec<(ProjectId, String)> = store
-            .workspace
-            .projects
-            .iter()
-            .filter(|pr| !store.is_chats(pr))
-            .map(|pr| (pr.id.clone(), pr.name.clone()))
-            .collect();
+        // Every computer's.
+        let stores = crate::windows::stores_in(window.window_handle(), cx);
+        let mut projects: Vec<(ProjectId, String, Option<String>)> = Vec::new();
+        for store in &stores {
+            let store = store.read(cx);
+            projects.extend(
+                store
+                    .workspace
+                    .projects
+                    .iter()
+                    .filter(|pr| !store.is_chats(pr))
+                    .map(|pr| (pr.id.clone(), pr.name.clone(), store.computer())),
+            );
+        }
 
-        let mut cols: [Vec<(Thread, String, bool)>; 4] = Default::default();
-        for thread in &store.workspace.threads {
+        let mut cols: [Vec<Card>; 4] = Default::default();
+        let threads = stores.iter().flat_map(|entity| {
+            let threads = entity.read(cx).workspace.threads.iter();
+            threads.map(move |thread| (entity, thread))
+        });
+        for (entity, thread) in threads {
+            let store = entity.read(cx);
             if let Some(filter) = &self.project_filter
                 && &thread.project_id != filter
             {
@@ -123,10 +142,16 @@ impl Render for BoardPage {
                 Column::InReview => 2,
                 Column::Done => 3,
             };
-            cols[idx].push((thread.without_commands(), proj_name, unread));
+            cols[idx].push(Card {
+                store: entity.clone(),
+                computer: store.computer(),
+                thread: thread.without_commands(),
+                project: proj_name,
+                unread,
+            });
         }
         for col in &mut cols {
-            col.sort_by_key(|a| std::cmp::Reverse(a.0.updated_at_ms));
+            col.sort_by_key(|a| std::cmp::Reverse(a.thread.updated_at_ms));
         }
 
         // Project filter strip.
@@ -155,7 +180,7 @@ impl Render for BoardPage {
                     cx.notify();
                 })),
         );
-        for (pid, name) in projects {
+        for (pid, name, computer) in projects {
             let active = self.project_filter.as_ref() == Some(&pid);
             let pid_click = pid.clone();
             filter_bar = filter_bar.child(
@@ -175,7 +200,11 @@ impl Render for BoardPage {
                         d.text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
+                    .flex()
+                    .gap_1p5()
+                    .items_center()
                     .child(name)
+                    .children(computer.map(|c| crate::workspace::computer_tag(c, true, &p)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.project_filter = Some(pid_click.clone());
                         cx.notify();
@@ -279,7 +308,9 @@ impl Render for BoardPage {
                         .child("No threads"),
                 );
             } else {
-                for (thread, proj_name, unread) in items.iter().take(40) {
+                for card in items.iter().take(40) {
+                    let (thread, proj_name, unread) = (&card.thread, &card.project, &card.unread);
+                    let (store_open, store_arch) = (card.store.clone(), card.store.clone());
                     let tid = thread.id.clone();
                     let tid_open = tid.clone();
                     let tid_arch = tid.clone();
@@ -306,7 +337,7 @@ impl Render for BoardPage {
                         None
                     };
                     let pr_opt = thread.pull_request.clone();
-                    let store_pr = self.store.clone();
+                    let store_pr = card.store.clone();
                     let tid_pr = tid.clone();
 
                     cards = cards.child(
@@ -320,8 +351,8 @@ impl Render for BoardPage {
                             .border_color(p.border)
                             .cursor_pointer()
                             .hover(|d| d.border_color(p.accent.opacity(0.6)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                store_open
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
                             }))
                             .child(
@@ -366,9 +397,9 @@ impl Render for BoardPage {
                                                 .build(window, cx)
                                             })
                                             .claims_press()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |_, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.store.update(cx, |s, cx| {
+                                                store_arch.update(cx, |s, cx| {
                                                     s.archive_thread(tid_arch.clone(), false, cx)
                                                 });
                                             })),
@@ -391,6 +422,10 @@ impl Render for BoardPage {
                                                 .child(proj_name.clone()),
                                         )
                                     })
+                                    .children(card.computer.clone().map(|name| {
+                                        crate::workspace::computer_tag(name, true, &p)
+                                            .text_size(px(10.))
+                                    }))
                                     .child(
                                         div()
                                             .text_size(px(10.))

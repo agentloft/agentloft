@@ -142,8 +142,33 @@ pub fn app_menus() -> Vec<gpui_kit::Menu> {
     ]
 }
 
+/// What the window looks like apart from the conversation, handed from one
+/// computer's view to the next as it comes to the front (`computers.rs`).
+pub(crate) struct Look {
+    sidebar_open: bool,
+    sidebar_slide: Slide,
+    sidebar_scroll: gpui_kit::ScrollHandle,
+    query: String,
+    search_hits: HashMap<ThreadId, loft_protocol::SearchHit>,
+    show_archived: bool,
+    show_older: std::collections::HashSet<Option<ProjectId>>,
+    project_filter: Option<ProjectId>,
+    anchor: Option<ThreadId>,
+    panel_open: bool,
+    panel_width: f32,
+    dock_open: bool,
+    dock_height: f32,
+    details_open: bool,
+}
+
 pub struct WorkspaceView {
     pub(crate) store: Entity<AppStore>,
+    window: gpui_kit::AnyWindowHandle,
+    /// Threads and projects in the sidebar that are on another of the
+    /// window's computers than `store`'s, as last drawn.
+    others_threads: HashMap<ThreadId, Entity<AppStore>>,
+    others_projects: HashMap<ProjectId, Entity<AppStore>>,
+    sidebar_scroll: gpui_kit::ScrollHandle,
     /// Holds the keyboard when nothing in the window does (a click in the
     /// conversation lets go of the composer), so the window's own
     /// shortcuts (Ctrl+`, ⌘B, …) still reach it.
@@ -418,11 +443,20 @@ impl WorkspaceView {
                 this.actions_bar.stale();
                 cx.notify()
             }),
-            cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
+            cx.on_focus_lost(window, |this, window, cx| {
+                if this.store.read(cx).is_in_front() {
+                    this.focus.focus(window, cx)
+                }
+            }),
         ];
         Self {
             focus: cx.focus_handle(),
             plan_limits: cx.new(|_| crate::plan_limits::PlanLimits::new(store.clone())),
+            window: window.window_handle(),
+            others_threads: HashMap::new(),
+            others_projects: HashMap::new(),
+            sidebar_scroll: Default::default(),
+            dev_tab: store.read(cx).is_in_front().then(take_dev_tab).flatten(),
             store,
             automations_page: None,
             inbox_page: None,
@@ -499,13 +533,89 @@ impl WorkspaceView {
             details_card: None,
             details_room: Default::default(),
             window_title: String::new(),
-            dev_tab: take_dev_tab(),
             _subs: subs,
         }
     }
 
+    /// The stores of every computer in this window's sidebar.
+    fn stores(&self, cx: &gpui_kit::App) -> Vec<Entity<AppStore>> {
+        crate::windows::stores_in(self.window, cx)
+    }
+
+    /// The store of the computer `thread`, listed in the sidebar, is on.
+    fn store_of(&self, thread: &ThreadId) -> &Entity<AppStore> {
+        self.others_threads.get(thread).unwrap_or(&self.store)
+    }
+
+    /// Another computer comes to the front: hand over how things look here.
+    pub(crate) fn leave_front(&mut self, cx: &mut Context<Self>) -> Look {
+        // Its controls go out of sight, and a microphone left on with them.
+        self.cancel_dictation(cx);
+        self.finish_rename(true, cx);
+        self.multi.clear();
+        self.row_menu = None;
+        Look {
+            sidebar_open: self.sidebar_open,
+            sidebar_slide: std::mem::take(&mut self.sidebar_slide),
+            sidebar_scroll: self.sidebar_scroll.clone(),
+            query: self.query.clone(),
+            search_hits: self.search_hits.clone(),
+            show_archived: self.show_archived,
+            show_older: self.show_older.clone(),
+            project_filter: self.project_filter.clone(),
+            anchor: self.anchor.clone(),
+            panel_open: self.panel_open,
+            panel_width: self.panel_width.get(),
+            dock_open: self.dock_open,
+            dock_height: self.dock_height.get(),
+            details_open: self.details_open,
+        }
+    }
+
+    /// This computer is the one shown now, looking as the last one did.
+    pub(crate) fn come_to_front(
+        &mut self,
+        look: Look,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_open = look.sidebar_open;
+        self.sidebar_slide = look.sidebar_slide;
+        self.sidebar_scroll = look.sidebar_scroll;
+        self.show_archived = look.show_archived;
+        self.show_older = look.show_older;
+        self.project_filter = look.project_filter;
+        self.anchor = look.anchor;
+        self.panel_open = look.panel_open;
+        self.panel_width.set(look.panel_width);
+        self.dock_open = look.dock_open;
+        self.dock_height.set(look.dock_height);
+        self.details_open = look.details_open;
+        // Already as wide as they are, not sliding there.
+        self.panel_slide = Slide::default();
+        self.dock_slide = Slide::default();
+        self.details_slide = Slide::default();
+        if self.query != look.query {
+            self.search.update(cx, |search, cx| {
+                search.set_value(look.query.clone(), window, cx)
+            });
+        }
+        self.query = look.query;
+        self.search_hits = look.search_hits;
+        self.actions_bar.stale();
+        self.focus.focus(window, cx);
+        self.window_title.clear();
+        self.update_window_title(window, cx);
+        self.look_for_handoff(window, cx);
+        cx.notify();
+    }
+
     fn update_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
+        // Another computer's thread is the one shown.
+        if !store.is_in_front() {
+            return;
+        }
         let title = store
             .selected
             .as_ref()
@@ -562,6 +672,8 @@ impl WorkspaceView {
                 self.panel
                     .update(cx, |panel, cx| panel.open_agent(&t, i, window, cx));
             }
+            // The window's: `computers.rs`.
+            StoreEvent::Front => {}
             StoreEvent::Notify { message, error } => {
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
@@ -1242,6 +1354,12 @@ impl WorkspaceView {
                     dev_click(spec, window, cx);
                 }
             }
+            // `connect:<ssh host>`, `disconnect:<ssh host>`: as Settings ▸
+            // Other computers does.
+            Some(("connect", host)) if loft_client::valid_destination(host) => {
+                crate::windows::connect(host.to_owned(), cx)
+            }
+            Some(("disconnect", host)) => crate::windows::disconnect(host.to_owned(), cx),
             Some(("settings", section)) => {
                 // `settings:<section>@end`: scrolled to its end.
                 let section = match section.strip_suffix("@end") {
@@ -3988,8 +4106,16 @@ impl WorkspaceView {
                 .child(label)
                 .on_drop(cx.listener(move |this, d: &DraggedThread, _, cx| {
                     let id = d.id.clone();
-                    this.store
-                        .update(cx, |s, cx| s.place_pane(id, at, zone, MAX_PANES, cx));
+                    let store = this.store_of(&id).clone();
+                    store.update(cx, |s, cx| {
+                        if store == this.store {
+                            s.place_pane(id, at, zone, MAX_PANES, cx)
+                        } else {
+                            // Panes are one computer's: it opens beside that
+                            // computer's own.
+                            s.open_pane(id, cx)
+                        }
+                    });
                 }))
         };
         // Edges for placing, the middle for swapping.
@@ -4061,8 +4187,8 @@ impl WorkspaceView {
         if self.renaming.as_ref().is_some_and(|(r, _, _)| *r == id) {
             return;
         }
-        let title = self
-            .store
+        let store = self.store_of(&id).clone();
+        let title = store
             .read(cx)
             .workspace
             .threads
@@ -4071,8 +4197,7 @@ impl WorkspaceView {
             .map(|t| t.title.clone())
             .unwrap_or_default();
         // A folded project opens so the row shows.
-        if let Some(project) = self
-            .store
+        if let Some(project) = store
             .read(cx)
             .workspace
             .threads
@@ -4133,8 +4258,8 @@ impl WorkspaceView {
             return;
         };
         let title = input.read(cx).value().trim().to_owned();
-        let old = self
-            .store
+        let store = self.store_of(&id).clone();
+        let old = store
             .read(cx)
             .workspace
             .threads
@@ -4142,8 +4267,7 @@ impl WorkspaceView {
             .find(|t| t.id == id)
             .map(|t| t.title.clone());
         if save && !title.is_empty() && old.as_deref() != Some(title.as_str()) {
-            self.store
-                .update(cx, |s, cx| s.rename_thread(id, title, cx));
+            store.update(cx, |s, cx| s.rename_thread(id, title, cx));
         }
         cx.notify();
     }
@@ -4176,9 +4300,11 @@ impl WorkspaceView {
             self.search_hits.clear();
             return;
         }
-        let Some(client) = self.store.read(cx).client() else {
-            return;
-        };
+        let clients: Vec<_> = self
+            .stores(cx)
+            .iter()
+            .filter_map(|s| s.read(cx).client())
+            .collect();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(140))
@@ -4189,21 +4315,37 @@ impl WorkspaceView {
             {
                 return;
             }
-            let result = client
-                .request(loft_protocol::Request::SearchThreads { query, limit: 200 })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.search_seq != seq {
+            // Every computer at once, each one's matches as they come: a far
+            // one doesn't hold up the others'.
+            let mut answers: futures::stream::FuturesUnordered<_> = clients
+                .iter()
+                .map(|client| {
+                    client.request(loft_protocol::Request::SearchThreads {
+                        query: query.clone(),
+                        limit: 200,
+                    })
+                })
+                .collect();
+            let mut first = true;
+            while let Some(answer) = futures::StreamExt::next(&mut answers).await {
+                let current = this.update(cx, |this, cx| {
+                    if this.search_seq != seq {
+                        return false;
+                    }
+                    if std::mem::take(&mut first) {
+                        this.search_hits.clear();
+                    }
+                    if let Ok(loft_protocol::Response::SearchHits { hits }) = answer {
+                        this.search_hits
+                            .extend(hits.into_iter().map(|h| (h.thread_id.clone(), h)));
+                    }
+                    cx.notify();
+                    true
+                });
+                if !current.unwrap_or(false) {
                     return;
                 }
-                this.search_hits = match result {
-                    Ok(loft_protocol::Response::SearchHits { hits }) => {
-                        hits.into_iter().map(|h| (h.thread_id.clone(), h)).collect()
-                    }
-                    _ => HashMap::new(),
-                };
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
@@ -4226,24 +4368,21 @@ impl WorkspaceView {
     fn project_filter_button(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-        let (projects, chats): (Vec<loft_protocol::Project>, Option<ProjectId>) = {
-            let store = self.store.read(cx);
-            let mut list: Vec<_> = store
-                .workspace
-                .projects
-                .iter()
-                .filter(|p| !store.is_chats(p))
-                .cloned()
-                .collect();
-            list.sort_by_key(|p| p.name.to_lowercase());
-            let chats = store
-                .workspace
-                .projects
-                .iter()
-                .find(|p| store.is_chats(p))
-                .map(|p| p.id.clone());
-            (list, chats)
-        };
+        // Each with the computer it is on, if not this one.
+        let mut projects: Vec<(loft_protocol::Project, Option<String>)> = Vec::new();
+        let mut chats: Option<ProjectId> = None;
+        for store in self.stores(cx) {
+            let store = store.read(cx);
+            for project in &store.workspace.projects {
+                if !store.is_chats(project) {
+                    projects.push((project.clone(), store.computer()));
+                } else if chats.is_none() {
+                    // Stands for every computer's (`filter_matches`).
+                    chats = Some(project.id.clone());
+                }
+            }
+        }
+        projects.sort_by_key(|(p, computer)| (p.name.to_lowercase(), computer.clone()));
         let current = self.project_filter.clone();
         let view = cx.entity().downgrade();
         let _ = p;
@@ -4299,8 +4438,8 @@ impl WorkspaceView {
                 }
                 menu = menu.separator();
                 // Each with its icon (favicon, chosen image or initials).
-                for project in &projects {
-                    let row = project.clone();
+                for (project, computer) in &projects {
+                    let (row, computer) = (project.clone(), computer.clone());
                     menu = menu.item(
                         PopupMenuItem::element(move |_, cx| {
                             let p = Palette::of(cx);
@@ -4309,6 +4448,11 @@ impl WorkspaceView {
                                 .items_center()
                                 .child(crate::project_icon::badge(&row, 16., &p))
                                 .child(row.name.clone())
+                                .children(
+                                    computer
+                                        .clone()
+                                        .map(|name| computer_tag(name, true, &p).text_xs()),
+                                )
                         })
                         .checked(current.as_ref() == Some(&project.id))
                         .on_click(set(Some(project.id.clone()))),
@@ -4322,17 +4466,19 @@ impl WorkspaceView {
     /// A run of sidebar rows. With `older` (the group's key), threads idle
     /// for over 12 hours fold under an "Older" row, returned apart so the
     /// caller can place it (the flat list keeps it at the bottom).
+    #[allow(clippy::too_many_arguments)]
     fn render_rows(
         &mut self,
         rows: Vec<Nested<'_>>,
         older: Option<Option<ProjectId>>,
+        unread: &std::collections::HashSet<ThreadId>,
         subtitle: &dyn Fn(&loft_protocol::Thread) -> Option<Subtitle>,
         drawn: &mut Vec<ThreadId>,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> (gpui_kit::Div, Option<gpui_kit::Div>) {
         let (recent, old) = match &older {
-            Some(_) => split_older(rows, &self.store.read(cx).unread, now_ms()),
+            Some(_) => split_older(rows, unread, now_ms()),
             None => (rows, Vec::new()),
         };
         let mut list = v_flex().gap_px();
@@ -4399,18 +4545,15 @@ impl WorkspaceView {
         let thread = row.thread;
         let id = &thread.id;
         drawn.push(id.clone());
-        let (selected, unread) = {
-            let store = self.store.read(cx);
-            (
-                store.selected.as_ref() == Some(id),
-                store.unread.contains(id),
-            )
-        };
+        // Only the computer in front has a thread open.
+        let selected = self.store.read(cx).selected.as_ref() == Some(id);
+        let store = self.store_of(id).clone();
+        let unread = store.read(cx).unread.contains(id);
         let multi = &self.multi;
         let phone = self.sidebar_width != SIDEBAR_WIDTH;
         let renaming = self.renaming.as_ref().is_some_and(|(r, _, _)| r == id);
         let row_view = thread_row(
-            &self.store,
+            &store,
             thread,
             row.depth,
             row.under,
@@ -4426,7 +4569,12 @@ impl WorkspaceView {
                 .get(id)
                 .filter(|_| !thread.title.to_lowercase().contains(&self.query)),
             (row.depth == 0).then(|| subtitle(thread)).flatten(),
-            (multi.len() > 1 && multi.contains(id)).then(|| multi.clone()),
+            (multi.len() > 1 && multi.contains(id)).then(|| {
+                multi
+                    .iter()
+                    .map(|id| (self.store_of(id).clone(), id.clone()))
+                    .collect()
+            }),
             p,
             cx,
         );
@@ -4447,29 +4595,74 @@ impl WorkspaceView {
     }
 
     fn render_sidebar(&mut self, phone: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (projects, all_threads, conn, unread, collapsed) = {
-            let store = self.store.read(cx);
-            (
-                store.workspace.projects.clone(),
-                // Without each agent's commands: nothing here reads them,
-                // and with them this copy, made for every frame, was half
-                // a megabyte for a couple of dozen threads.
+        // Every computer's projects and threads, in one list.
+        let stores = self.stores(cx);
+        let collapsed = self.store.read(cx).collapsed.clone();
+        let mut projects = Vec::new();
+        let mut all_threads = Vec::new();
+        let mut unread = std::collections::HashSet::new();
+        // Chats (threads without a project) come first.
+        let mut chats: Vec<ProjectId> = Vec::new();
+        self.others_threads.clear();
+        self.others_projects.clear();
+        for entity in &stores {
+            let store = entity.read(cx);
+            projects.extend(store.workspace.projects.iter().cloned());
+            chats.extend(
+                store
+                    .workspace
+                    .projects
+                    .iter()
+                    .filter(|p| store.is_chats(p))
+                    .map(|p| p.id.clone()),
+            );
+            // Without each agent's commands: nothing here reads them, and
+            // with them this copy, made for every frame, was half a megabyte
+            // for a couple of dozen threads.
+            all_threads.extend(
                 store
                     .workspace
                     .threads
                     .iter()
-                    .map(loft_protocol::Thread::without_commands)
-                    .collect::<Vec<_>>(),
-                store.conn.clone(),
-                store.unread.clone(),
-                store.collapsed.clone(),
-            )
-        };
+                    .map(loft_protocol::Thread::without_commands),
+            );
+            unread.extend(store.unread.iter().cloned());
+            if *entity != self.store {
+                for t in &store.workspace.threads {
+                    self.others_threads.insert(t.id.clone(), entity.clone());
+                }
+                for p in &store.workspace.projects {
+                    self.others_projects.insert(p.id.clone(), entity.clone());
+                }
+            }
+        }
+        // Each store's are most recent first already.
+        if stores.len() > 1 {
+            all_threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at_ms));
+        }
+        // The other computers' names, by project.
+        let computers: HashMap<ProjectId, Elsewhere> = stores
+            .iter()
+            .filter_map(|store| {
+                let store = store.read(cx);
+                let name = store.computer()?;
+                let connected = matches!(store.conn, ConnState::Connected);
+                Some(store.workspace.projects.iter().map(move |p| {
+                    (
+                        p.id.clone(),
+                        Elsewhere {
+                            name: name.clone(),
+                            connected,
+                        },
+                    )
+                }))
+            })
+            .flatten()
+            .collect();
         // Drafts (new threads not sent yet) go first; everything else stays
         // most recent first. A draft keeps its creation time so typing
         // doesn't re-sort, which would otherwise sink it under any thread
         // that did something since.
-        let mut all_threads = all_threads;
         all_threads.sort_by_key(|t| t.is_started() || t.parent.is_some());
         let all_projects: Vec<ProjectId> = projects.iter().map(|p| p.id.clone()).collect();
         let query = self.query.clone();
@@ -4481,16 +4674,6 @@ impl WorkspaceView {
         // Kept at the foot of the list, however short it is: the flat
         // list's "Older" row and the archived threads.
         let mut foot = v_flex().gap_px().px_2().pb_2();
-        // Chats (threads without a project) come first.
-        let chats: Vec<ProjectId> = {
-            let store = self.store.read(cx);
-            projects
-                .iter()
-                .filter(|p| store.is_chats(p))
-                .map(|p| p.id.clone())
-                .collect()
-        };
-        let mut projects = projects;
         // Then pinned projects, in pin order; then the rest as they were.
         let pinned = self.store.read(cx).pinned_projects.clone();
         projects.sort_by_key(|p| {
@@ -4502,9 +4685,12 @@ impl WorkspaceView {
 
         // Under a top-level row's title (when projects are mixed): its project.
         let subtitle = |t: &loft_protocol::Thread| {
-            Some(match projects.iter().find(|p| p.id == t.project_id) {
-                Some(pr) if !chats.contains(&pr.id) => Subtitle::Project(pr.clone()),
-                _ => Subtitle::NoProject,
+            Some(Subtitle {
+                project: projects
+                    .iter()
+                    .find(|p| p.id == t.project_id && !chats.contains(&p.id))
+                    .cloned(),
+                computer: computers.get(&t.project_id).cloned(),
             })
         };
         let folded_threads = if query.is_empty() {
@@ -4552,7 +4738,7 @@ impl WorkspaceView {
             .collect();
         if !pinned.is_empty() {
             let rows = nest_forks(pinned, &folded_threads);
-            let (rows, _) = self.render_rows(rows, None, &subtitle, &mut drawn, p, cx);
+            let (rows, _) = self.render_rows(rows, None, &unread, &subtitle, &mut drawn, p, cx);
             list = list.child(
                 v_flex()
                     .gap_1()
@@ -4581,7 +4767,12 @@ impl WorkspaceView {
                 .iter()
                 .filter(|t| t.status != ThreadStatus::Archived)
                 .filter(|t| !pinned_rows.contains(&t.id))
-                .filter(|t| filter.as_ref().is_none_or(|f| &t.project_id == f))
+                // "No project" is every computer's threads without one.
+                .filter(|t| {
+                    filter.as_ref().is_none_or(|f| {
+                        &t.project_id == f || chats.contains(f) && chats.contains(&t.project_id)
+                    })
+                })
                 .filter(|t| self.lists_thread(t))
                 .filter(|t| {
                     let name = projects
@@ -4595,6 +4786,7 @@ impl WorkspaceView {
             let (rows, older) = self.render_rows(
                 rows,
                 query.is_empty().then_some(None),
+                &unread,
                 &subtitle,
                 &mut drawn,
                 p,
@@ -4619,28 +4811,40 @@ impl WorkspaceView {
             }
             // Searching shows every match, folded or not.
             let folded = query.is_empty() && collapsed.contains(&project.id);
+            let store = self
+                .others_projects
+                .get(&project.id)
+                .unwrap_or(&self.store)
+                .clone();
             let header = project_header(
-                &self.store,
+                &store,
                 project,
+                computers.get(&project.id),
                 &threads,
                 folded,
                 &unread,
                 &all_projects,
                 is_chats,
                 p,
-                cx.listener(move |this, _, _, cx| {
-                    if is_chats {
-                        this.store.update(cx, |s, cx| s.new_chat(cx));
-                    } else {
-                        this.new_thread(Some(project_id.clone()), cx)
+                {
+                    let store = store.clone();
+                    move |_, _, cx| {
+                        store.update(cx, |s, cx| {
+                            if is_chats {
+                                s.new_chat(cx)
+                            } else {
+                                s.new_thread(project_id.clone(), cx)
+                            }
+                        })
                     }
-                }),
+                },
             );
             let mut rows = v_flex().gap_px();
             if !folded {
                 let (recent, older) = self.render_rows(
                     nest_forks(threads, &folded_threads),
                     query.is_empty().then(|| Some(project.id.clone())),
+                    &unread,
                     &|_| None,
                     &mut drawn,
                     p,
@@ -4701,50 +4905,42 @@ impl WorkspaceView {
             if open {
                 for t in archived {
                     let id = t.id.clone();
-                    section = section.child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .pl(px(26.))
-                            .pr_2()
-                            .py(px(5.))
-                            .text_sm()
-                            .text_color(p.muted_foreground)
-                            .child(div().flex_1().min_w_0().truncate().child(t.title.clone()))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("unarchive-{}", t.id)))
-                                    .px_1p5()
-                                    .rounded(px(5.))
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .child("Restore")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let id = id.clone();
-                                        this.store.update(cx, |s, cx| s.unarchive_thread(id, cx));
-                                    })),
-                            ),
-                    );
+                    section =
+                        section.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .pl(px(26.))
+                                .pr_2()
+                                .py(px(5.))
+                                .text_sm()
+                                .text_color(p.muted_foreground)
+                                .child(div().flex_1().min_w_0().truncate().child(t.title.clone()))
+                                .children(computers.get(&t.project_id).map(|c| {
+                                    computer_tag(c.name.clone(), c.connected, p).text_xs()
+                                }))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("unarchive-{}", t.id)))
+                                        .px_1p5()
+                                        .rounded(px(5.))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                                        .child("Restore")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let id = id.clone();
+                                            let store = this.store_of(&id).clone();
+                                            store.update(cx, |s, cx| s.unarchive_thread(id, cx));
+                                        })),
+                                ),
+                        );
                 }
             }
             foot = foot.child(section);
         }
 
-        // A window on another computer names it.
-        let remote = self.store.read(cx).remote().map(str::to_owned);
-        let (dot, status): (_, SharedString) = match (&conn, remote) {
-            (ConnState::Connecting, None) => (p.warning, "Connecting…".into()),
-            (ConnState::Connected, None) => (p.success, "Connected".into()),
-            (ConnState::Disconnected(_), None) => (p.danger, "Reconnecting…".into()),
-            (ConnState::Connecting, Some(host)) => {
-                (p.warning, format!("Connecting to {host}…").into())
-            }
-            (ConnState::Connected, Some(host)) => (p.success, format!("On {host}").into()),
-            (ConnState::Disconnected(_), Some(host)) => {
-                (p.danger, format!("Can't reach {host}").into())
-            }
-        };
+        let (dot, status, doing) = self.connections(&stores, p, cx);
         let dark = p.dark;
 
         let search = Input::new(&self.search)
@@ -4822,15 +5018,11 @@ impl WorkspaceView {
                     .child(if flat {
                         // Filtered to a project: say which.
                         match &self.project_filter {
-                            Some(f) => self
-                                .store
-                                .read(cx)
-                                .workspace
-                                .projects
+                            Some(f) => projects
                                 .iter()
                                 .find(|p| &p.id == f)
                                 .map(|p| {
-                                    if self.store.read(cx).is_chats(p) {
+                                    if chats.contains(&p.id) {
                                         "NO PROJECT".to_owned()
                                     } else {
                                         p.name.to_uppercase()
@@ -4868,6 +5060,7 @@ impl WorkspaceView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
                     .child(list.flex_shrink_0())
                     // Pushes the foot down when the list is short.
                     .child(div().flex_1())
@@ -4884,8 +5077,33 @@ impl WorkspaceView {
                     .text_xs()
                     .text_color(p.muted_foreground)
                     .child(crate::brand::app_icon(px(18.)))
-                    .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
-                    .child(div().flex_1().min_w_0().truncate().child(status))
+                    .child(
+                        h_flex()
+                            .id("sidebar-connections")
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
+                            .child(div().min_w_0().truncate().child(status))
+                            // With other computers: how each is doing, and
+                            // the way to their settings.
+                            .when_some(doing, |d, doing| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.text_color(p.foreground))
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(doing.clone())
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        crate::settings::open(
+                                            this.store.clone(),
+                                            Some(crate::settings::Section::Computers),
+                                            cx,
+                                        );
+                                    }))
+                            }),
+                    )
                     .child(self.usage_button(phone, p, cx))
                     .child(icon_button(
                         "toggle-theme",
@@ -4924,6 +5142,58 @@ impl WorkspaceView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// The sidebar's foot: how the connection is doing (a dot and a few
+    /// words) and, with other computers listed, how each one's is.
+    fn connections(
+        &self,
+        stores: &[Entity<AppStore>],
+        p: &Palette,
+        cx: &gpui_kit::App,
+    ) -> (gpui_kit::Hsla, SharedString, Option<SharedString>) {
+        let say = |store: &AppStore| match store.conn {
+            ConnState::Connecting => (p.warning, "Connecting…"),
+            ConnState::Connected => (p.success, "Connected"),
+            ConnState::Disconnected(_) => (p.danger, "Reconnecting…"),
+        };
+        let Some(here) = stores.iter().find(|s| s.read(cx).remote().is_none()) else {
+            let (dot, status) = say(self.store.read(cx));
+            return (dot, status.into(), None);
+        };
+        let (dot, status) = say(here.read(cx));
+        let others: Vec<(String, &ConnState)> = stores
+            .iter()
+            .filter_map(|s| Some((s.read(cx).computer()?, &s.read(cx).conn)))
+            .collect();
+        if others.is_empty() {
+            return (dot, status.into(), None);
+        }
+        let doing = std::iter::once(format!("This computer: {status}"))
+            .chain(others.iter().map(|(name, conn)| match conn {
+                ConnState::Connecting => format!("{name}: Connecting…"),
+                ConnState::Connected => format!("{name}: Connected"),
+                ConnState::Disconnected(why) => format!("{name}: {why}"),
+            }))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // This one first, then whichever other needs saying something about.
+        let foot = if !matches!(here.read(cx).conn, ConnState::Connected) {
+            (dot, status.into())
+        } else if let Some((name, _)) = others
+            .iter()
+            .find(|(_, conn)| matches!(conn, ConnState::Disconnected(_)))
+        {
+            (p.danger, format!("Can't reach {name}").into())
+        } else if let Some((name, _)) = others
+            .iter()
+            .find(|(_, conn)| matches!(conn, ConnState::Connecting))
+        {
+            (p.warning, format!("Connecting to {name}…").into())
+        } else {
+            (dot, format!("{} computers", stores.len()).into())
+        };
+        (foot.0, foot.1, Some(doing.into()))
     }
 
     /// The footer's usage button: plan limits in a card on hover (and the
@@ -4975,7 +5245,11 @@ impl WorkspaceView {
     fn inbox_entry(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let open = store.inbox_open;
-        let count = crate::inbox::attention_count(store);
+        let count: usize = self
+            .stores(cx)
+            .iter()
+            .map(|s| crate::inbox::attention_count(s.read(cx)))
+            .sum();
         div()
             .px_2()
             .pb_1()
@@ -5275,6 +5549,53 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// Automations run on a computer: with several, which one's the page
+    /// shows, and the way to the others'.
+    fn automations_on(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let stores = self.stores(cx);
+        if stores.len() < 2 {
+            return None;
+        }
+        let mut tabs = h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.muted);
+        for (ix, store) in stores.into_iter().enumerate() {
+            let shown = store == self.store;
+            let name = store.read(cx).computer();
+            tabs = tabs.child(
+                div()
+                    .id(("automations-on", ix))
+                    .px_2p5()
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(shown, |d| {
+                        d.bg(p.background)
+                            .text_color(p.foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!shown, |d| d.text_color(p.muted_foreground))
+                    .child(name.unwrap_or_else(|| "This computer".into()))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        store.update(cx, |s, cx| {
+                            s.automations_open = true;
+                            s.inbox_open = false;
+                            s.board_open = false;
+                            cx.emit(StoreEvent::Front);
+                            cx.notify();
+                        })
+                    })),
+            );
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .justify_center()
+                .pt_3()
+                .child(tabs)
+                .into_any_element(),
+        )
+    }
+
     // -- main pane ----------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -5323,6 +5644,12 @@ impl WorkspaceView {
             .when_some(title, |d, (project, thread)| {
                 let chip = harness_name(&thread.harness).to_owned();
                 let title = thread.title.clone();
+                let computer = self
+                    .store
+                    .read(cx)
+                    .computer()
+                    .filter(|_| !narrow)
+                    .map(|name| chip_label(IconName::Server, name, p));
                 let branch_chip = (!narrow)
                     .then(|| match &thread.workspace {
                         ThreadWorkspace::Worktree { branch, .. } => {
@@ -5389,6 +5716,7 @@ impl WorkspaceView {
                             .child(chip),
                     )
                 })
+                .children(computer)
                 .children(branch_chip)
                 .children(pr_badge)
             })
@@ -7160,8 +7488,8 @@ impl Render for WorkspaceView {
             self.apply_dev_tab(&dev, thread, window, cx);
         }
         let disconnected = matches!(self.store.read(cx).conn, ConnState::Disconnected(_));
-        // A window on another computer says which, and why it can't reach
-        // it (SSH's reason, put in words).
+        // Another computer's thread is shown: say while it can't be reached,
+        // and why (SSH's reason, put in words).
         let remote_banner =
             self.store
                 .read(cx)
@@ -7198,27 +7526,28 @@ impl Render for WorkspaceView {
         self.details_inset = 0.;
         self.details_float = false;
         let body = match selected {
-            _ if inbox_open => {
-                let store = self.store.clone();
-                self.inbox_page
-                    .get_or_insert_with(|| cx.new(|_| crate::inbox::InboxPage::new(store)))
-                    .clone()
-                    .into_any_element()
-            }
-            _ if board_open => {
-                let store = self.store.clone();
-                self.board_page
-                    .get_or_insert_with(|| cx.new(|_| crate::board::BoardPage::new(store)))
-                    .clone()
-                    .into_any_element()
-            }
+            _ if inbox_open => self
+                .inbox_page
+                .get_or_insert_with(|| cx.new(|_| crate::inbox::InboxPage::new()))
+                .clone()
+                .into_any_element(),
+            _ if board_open => self
+                .board_page
+                .get_or_insert_with(|| cx.new(|_| crate::board::BoardPage::new()))
+                .clone()
+                .into_any_element(),
             _ if automations_open => {
                 let store = self.store.clone();
-                self.automations_page
+                let page = self
+                    .automations_page
                     .get_or_insert_with(|| {
                         cx.new(|_| crate::automations::AutomationsPage::new(store))
                     })
-                    .clone()
+                    .clone();
+                v_flex()
+                    .size_full()
+                    .children(self.automations_on(&p, cx))
+                    .child(div().flex_1().min_h_0().child(page))
                     .into_any_element()
             }
             Some(thread) => self.render_panes(thread, &p, window, cx),
@@ -7471,6 +7800,22 @@ impl Render for WorkspaceView {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.store
                                                             .update(cx, |s, cx| s.retry_now(cx))
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("remote-disconnect")
+                                                    .flex_none()
+                                                    .px_2()
+                                                    .rounded(px(5.))
+                                                    .cursor_pointer()
+                                                    .child("Disconnect")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let host = this.store.read(cx).remote();
+                                                        if let Some(host) = host.map(str::to_owned)
+                                                        {
+                                                            crate::windows::disconnect(host, cx)
+                                                        }
                                                     })),
                                             )
                                         }),
@@ -7971,6 +8316,7 @@ fn split_older<'a>(
 fn project_header(
     store: &Entity<AppStore>,
     project: &loft_protocol::Project,
+    computer: Option<&Elsewhere>,
     threads: &[&loft_protocol::Thread],
     folded: bool,
     unread: &std::collections::HashSet<ThreadId>,
@@ -8150,6 +8496,7 @@ fn project_header(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(project.name.clone()),
         )
+        .children(computer.map(|c| computer_tag(c.name.clone(), c.connected, p).text_xs()))
         .children(summary)
         .child(
             div()
@@ -8171,19 +8518,49 @@ fn project_header(
         .into_any_element()
 }
 
-/// The line under a thread's title in the Threads sidebar: its project.
-enum Subtitle {
-    Project(loft_protocol::Project),
-    NoProject,
+/// The line under a thread's title in the Threads sidebar: its project
+/// (none: a chat), and the computer it is on if that isn't this one.
+struct Subtitle {
+    project: Option<loft_protocol::Project>,
+    computer: Option<Elsewhere>,
+}
+
+/// Another computer, as its threads' rows say it.
+#[derive(Clone)]
+struct Elsewhere {
+    name: String,
+    connected: bool,
+}
+
+/// "On another computer": its icon and name.
+pub(crate) fn computer_tag(name: String, connected: bool, p: &Palette) -> gpui_kit::Div {
+    h_flex()
+        .flex_none()
+        .gap_1()
+        .items_center()
+        .text_color(if connected {
+            p.muted_foreground
+        } else {
+            p.warning
+        })
+        .child(
+            Icon::new(if connected {
+                IconName::Server
+            } else {
+                IconName::ServerOff
+            })
+            .xsmall(),
+        )
+        .child(div().max_w(px(110.)).truncate().child(name))
 }
 
 fn subtitle_line(sub: &Subtitle, branch: Option<&str>, p: &Palette) -> AnyElement {
-    let (badge, name): (AnyElement, String) = match sub {
-        Subtitle::Project(project) => (
+    let (badge, name): (AnyElement, String) = match &sub.project {
+        Some(project) => (
             crate::project_icon::badge(project, 15., p),
             project.name.clone(),
         ),
-        Subtitle::NoProject => (
+        None => (
             Icon::new(IconName::MessageSquareDashed)
                 .xsmall()
                 .text_color(p.faint_foreground)
@@ -8198,7 +8575,18 @@ fn subtitle_line(sub: &Subtitle, branch: Option<&str>, p: &Palette) -> AnyElemen
         .text_xs()
         .text_color(p.muted_foreground)
         .child(badge)
-        .child(div().flex_none().max_w(px(140.)).truncate().child(name))
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(if sub.computer.is_some() { 90. } else { 140. }))
+                .truncate()
+                .child(name),
+        )
+        .children(
+            sub.computer
+                .as_ref()
+                .map(|c| computer_tag(c.name.clone(), c.connected, p)),
+        )
         .when_some(branch, |d, b| {
             d.child(
                 h_flex()
@@ -8286,7 +8674,7 @@ fn thread_row(
     renaming: Option<Entity<InputState>>,
     hit: Option<&loft_protocol::SearchHit>,
     subtitle: Option<Subtitle>,
-    bulk: Option<Vec<ThreadId>>,
+    bulk: Option<Vec<(Entity<AppStore>, ThreadId)>>,
     p: &Palette,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
@@ -8596,6 +8984,7 @@ fn thread_row(
         )
         .on_click({
             let reveal = hit.map(|h| h.item_id.clone());
+            let store = store.clone();
             cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                 let id = id.clone();
                 // Shift-click: every thread from the last one clicked to here.
@@ -8613,14 +9002,13 @@ fn thread_row(
                 // ⌘-click (Ctrl elsewhere): beside the current one, in a
                 // pane of its own.
                 if event.modifiers().secondary(cx) {
-                    this.store.update(cx, |s, cx| s.open_pane(id.clone(), cx));
+                    store.update(cx, |s, cx| s.open_pane(id.clone(), cx));
                 } else {
-                    this.store
-                        .update(cx, |s, cx| s.select_thread(id.clone(), cx));
+                    store.update(cx, |s, cx| s.select_thread(id.clone(), cx));
                 }
                 // From a search: show the message that matched.
                 if let Some(item) = reveal.clone() {
-                    let thread = this.store.update(cx, |s, cx| s.ensure_thread(&id, cx));
+                    let thread = store.update(cx, |s, cx| s.ensure_thread(&id, cx));
                     thread.update(cx, |t, cx| t.reveal(item, cx));
                 }
             })
@@ -8637,7 +9025,7 @@ fn thread_row(
         .map(|d| match bulk {
             // Part of a multi-selection: one menu for all of them.
             Some(ids) => d
-                .context_menu(bulk_menu_items(ids, store, cx.entity().downgrade()))
+                .context_menu(bulk_menu_items(ids, cx.entity().downgrade()))
                 .into_any_element(),
             None => d
                 .context_menu(thread_menu_items(thread, store, cx.entity().downgrade()))
@@ -9313,13 +9701,16 @@ fn thread_menu_items(
                             s2.update(cx, |s, cx| s.create_pull_request(t, cx));
                         }),
                 )
-                .item(
-                    PopupMenuItem::new("Reveal worktree in Finder")
-                        .icon(IconName::FolderOpen)
-                        .on_click(move |_, _, cx| {
-                            cx.reveal_path(std::path::Path::new(&path));
-                        }),
-                )
+                // Another computer's folders aren't in this one's Finder.
+                .when(!store.read(cx).is_elsewhere(), |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Reveal worktree in Finder")
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, _, cx| {
+                                cx.reveal_path(std::path::Path::new(&path));
+                            }),
+                    )
+                })
                 .item(
                     PopupMenuItem::new("Copy branch name")
                         .icon(IconName::Copy)
@@ -9411,9 +9802,9 @@ fn fork_submenu(
 
 /// Confirm, then delete a thread for good.
 /// The menu for several sidebar threads picked together.
+/// The menu for threads picked together, each with its computer's store.
 fn bulk_menu_items(
-    ids: Vec<ThreadId>,
-    store: &Entity<AppStore>,
+    ids: Vec<(Entity<AppStore>, ThreadId)>,
     view: gpui_kit::WeakEntity<WorkspaceView>,
 ) -> impl Fn(
     gpui_kit::component::menu::PopupMenu,
@@ -9422,7 +9813,6 @@ fn bulk_menu_items(
 ) -> gpui_kit::component::menu::PopupMenu
 + 'static {
     use gpui_kit::component::menu::PopupMenuItem;
-    let store = store.clone();
     move |menu, _, cx| {
         let n = ids.len();
         let clear = {
@@ -9434,16 +9824,15 @@ fn bulk_menu_items(
                 });
             }
         };
-        let (s1, i1) = (store.clone(), ids.clone());
-        let (s2, i2, c2) = (store.clone(), ids.clone(), clear.clone());
+        let i1 = ids.clone();
+        let (i2, c2) = (ids.clone(), clear.clone());
         let c3 = clear.clone();
-        let (s4, i4) = (store.clone(), ids.clone());
+        let i4 = ids.clone();
         // Pin them all, unless all are pinned already.
-        let pin = {
-            let pinned = &store.read(cx).pinned_threads;
-            !ids.iter().all(|t| pinned.contains(t))
-        };
-        let (s5, i5, c5) = (store.clone(), ids.clone(), clear.clone());
+        let pin = !ids
+            .iter()
+            .all(|(store, t)| store.read(cx).pinned_threads.contains(t));
+        let (i5, c5) = (ids.clone(), clear.clone());
         menu.item(
             PopupMenuItem::new(if pin {
                 format!("Pin ({n})")
@@ -9452,7 +9841,11 @@ fn bulk_menu_items(
             })
             .icon(if pin { IconName::Pin } else { IconName::PinOff })
             .on_click(move |_, _, cx| {
-                s5.update(cx, |s, cx| s.set_threads_pinned(&i5, pin, cx));
+                // Any computer's store keeps the pins of them all.
+                if let Some((store, _)) = i5.first() {
+                    let ids: Vec<ThreadId> = i5.iter().map(|(_, id)| id.clone()).collect();
+                    store.update(cx, |s, cx| s.set_threads_pinned(&ids, pin, cx));
+                }
                 c5(cx);
             }),
         )
@@ -9460,9 +9853,9 @@ fn bulk_menu_items(
             PopupMenuItem::new(format!("Open in Panes ({n})"))
                 .icon(IconName::Columns2)
                 .on_click(move |_, _, cx| {
-                    for id in &i1 {
+                    for (store, id) in &i1 {
                         let id = id.clone();
-                        s1.update(cx, |s, cx| s.open_pane(id, cx));
+                        store.update(cx, |s, cx| s.open_pane(id, cx));
                     }
                 }),
         )
@@ -9470,9 +9863,9 @@ fn bulk_menu_items(
             PopupMenuItem::new(format!("Archive ({n})"))
                 .icon(IconName::Archive)
                 .on_click(move |_, _, cx| {
-                    for id in &i2 {
+                    for (store, id) in &i2 {
                         let id = id.clone();
-                        s2.update(cx, |s, cx| s.archive_thread(id, false, cx));
+                        store.update(cx, |s, cx| s.archive_thread(id, false, cx));
                     }
                     c2(cx);
                 }),
@@ -9487,7 +9880,7 @@ fn bulk_menu_items(
             PopupMenuItem::new(format!("Delete ({n})…"))
                 .icon(IconName::Trash)
                 .on_click(move |_, window, cx| {
-                    confirm_delete_many(s4.clone(), i4.clone(), clear.clone(), window, cx)
+                    confirm_delete_many(i4.clone(), clear.clone(), window, cx)
                 }),
         )
     }
@@ -9495,8 +9888,7 @@ fn bulk_menu_items(
 
 /// "Delete 4 threads?" for a multi-selection.
 fn confirm_delete_many(
-    store: Entity<AppStore>,
-    ids: Vec<ThreadId>,
+    ids: Vec<(Entity<AppStore>, ThreadId)>,
     done: impl Fn(&mut gpui_kit::App) + 'static,
     window: &mut Window,
     cx: &mut gpui_kit::App,
@@ -9507,7 +9899,7 @@ fn confirm_delete_many(
     let done = std::rc::Rc::new(done);
     window.open_dialog(cx, move |dialog, _, _| {
         let dialog = dialog.centered();
-        let (store, ids, done) = (store.clone(), ids.clone(), done.clone());
+        let (ids, done) = (ids.clone(), done.clone());
         dialog
             .title(format!("Delete {} threads?", ids.len()))
             .child(
@@ -9527,7 +9919,7 @@ fn confirm_delete_many(
                     ),
             )
             .on_ok(move |_, _, cx| {
-                for id in &ids {
+                for (store, id) in &ids {
                     let id = id.clone();
                     store.update(cx, |s, cx| s.delete_thread(id, cx));
                 }

@@ -58,10 +58,10 @@ Run the full suite once, in the background if your tool allows it, saving the ou
 
 ## Agentloft on another computer (SSH)
 
-- A window can show another computer's Agentloft: File ▸ Connect to Another Computer… runs `ssh <host> … agentloftd bridge` (`crates/loft-client/src/ssh.rs`, `crates/loftd/src/bridge.rs`). The bridge joins the SSH session to that daemon's Unix socket, so the connection is the same local one as on that machine. Each window has its own store, so a window is either this computer's or one host's (`AppStore::remote`).
+- Every window lists the threads of other computers connected to with this one's (ADR-0012, "Computers in one window"): File ▸ Connect to Another Computer… runs `ssh <host> … agentloftd bridge` (`crates/loft-client/src/ssh.rs`, `crates/loftd/src/bridge.rs`). The bridge joins the SSH session to that daemon's Unix socket, so the connection is the same local one as on that machine. A window has a store and a `WorkspaceView` per computer and draws one (`crates/loft-ui/src/computers.rs`), so `AppStore::remote` says whose a view is. What lists threads uses every store (`windows::stores_in`) and acts on a row through that row's store. `select_thread` is the person's pick and brings its computer to the front; anything else uses `show_thread`.
 - The other computer may be Windows: its SSH server hands commands to `cmd` (or PowerShell), which have no `sh`. When the first command fails there, `connect_ssh` runs `WINDOWS_COMMAND` instead (`crates/loftd/tests/ssh_windows.rs` runs it as sshd does, in both shells).
 - In views, ask `store.is_elsewhere()` (a browser session or an SSH host), not `host::IS_WEB`, before reading the daemon's files from this disk or offering Finder, editors or the video player.
-- Try it without a second Mac: the Docker host in `packaging/ssh-test/README.md`, with `AGENTLOFT_SSH` (a stand-in `ssh`) and `AGENTLOFT_DEV_REMOTE=<host>` (open only a window on that host; `AGENTLOFT_DEV_TAB` hooks then drive it).
+- Try it without a second Mac: the Docker host in `packaging/ssh-test/README.md`, with `AGENTLOFT_SSH` (a stand-in `ssh`) and `AGENTLOFT_DEV_REMOTE=<host>` (connect to that host and show it first; `AGENTLOFT_DEV_TAB` hooks then drive it; `connect:<host>` and `disconnect:<host>` are hooks too). Without Docker, `AGENTLOFT_SSH` can be a script that runs its last argument under another `HOME` and `AGENTLOFT_HOME` (`fake_ssh` in `crates/loftd/tests/ssh.rs`): a second scratch daemon is then the other computer.
 
 ## The website and the public address (ADR-0019)
 

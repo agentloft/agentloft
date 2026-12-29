@@ -1,8 +1,9 @@
 //! Agentloft on another computer, over SSH: "Connect to Another
 //! Computer…" picks a host (one connected to before, one from
-//! `~/.ssh/config`, or one typed in) and opens a window on its Agentloft.
+//! `~/.ssh/config`, or one typed in) and lists its Agentloft's threads with
+//! this computer's (`computers.rs`).
 //!
-//! The window's store reaches that computer's daemon through `ssh <host>
+//! Its store reaches that computer's daemon through `ssh <host>
 //! agentloftd bridge` (`loft_client::ssh`), so SSH does the encrypting and
 //! signing in, with the user's own keys and config.
 
@@ -49,6 +50,34 @@ pub fn forget(host: &str, cx: &App) {
     let mut hosts = recent(cx);
     hosts.retain(|h| h != host);
     save(&hosts, cx);
+}
+
+fn connected_file(cx: &App) -> Option<std::path::PathBuf> {
+    cx.try_global::<crate::windows::AppEnv>()
+        .map(|env| env.paths.home.join("ui-computers.json"))
+}
+
+/// Whether the hosts connected to were ever saved (by a version whose
+/// windows list several computers).
+pub fn has_connected(cx: &App) -> bool {
+    !crate::host::IS_WEB && connected_file(cx).is_some_and(|f| crate::host::read(&f).is_ok())
+}
+
+/// The hosts connected to when the app last ran, to connect to again.
+pub fn connected(cx: &App) -> Vec<String> {
+    if crate::host::IS_WEB {
+        return Vec::new();
+    }
+    connected_file(cx)
+        .and_then(|file| crate::host::read(&file).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_connected(hosts: &[String], cx: &App) {
+    if let (Some(file), Ok(json)) = (connected_file(cx), serde_json::to_vec_pretty(hosts)) {
+        let _ = crate::host::write(&file, &json);
+    }
 }
 
 fn save(hosts: &[String], cx: &App) {
@@ -223,14 +252,14 @@ pub fn open(window: &mut Window, cx: &mut App) {
                 window.close_dialog(cx);
                 let host = row.host.clone();
                 window.defer(cx, move |_, cx| {
-                    crate::windows::open_remote(host, cx);
+                    crate::windows::connect(host, cx);
                 });
             }
         };
         let hint = if rows.is_empty() {
             "Type a host: an alias from ~/.ssh/config, host or user@host"
         } else {
-            "Agentloft must be installed there. SSH signs in with your keys."
+            "Its threads join the sidebar. Agentloft must be installed there; SSH signs in with your keys."
         };
         let command = Command::new(&state)
             .placeholder("Connect to another computer over SSH…")

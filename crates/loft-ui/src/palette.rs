@@ -47,7 +47,16 @@ fn entry(
 struct Found {
     seq: u64,
     query: String,
-    hits: Vec<(loft_protocol::SearchHit, String)>,
+    hits: Vec<Hit>,
+}
+
+/// A thread's message that matched, the thread's title, and its computer's
+/// store.
+#[derive(Clone)]
+struct Hit {
+    hit: loft_protocol::SearchHit,
+    title: String,
+    store: Entity<crate::store::AppStore>,
 }
 
 /// Called from the workspace's own handlers (while it's being updated), so
@@ -72,14 +81,15 @@ pub fn open_with(
     // What is selected in the conversation now (opening the palette moves
     // the focus): it can be quoted from here.
     let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
-    let groups = Rc::new(build(store, selected.trim(), cx));
+    let stores = crate::windows::stores_in(window.window_handle(), cx);
+    let groups = Rc::new(build(store, &stores, selected.trim(), cx));
     let state = cx.new(|cx| CommandState::new(window, cx));
     if !query.is_empty() {
         state.update(cx, |s, cx| s.set_query(query, window, cx));
     }
     let found = cx.new(|_| Found::default());
     let focus = state.clone();
-    let store = store.clone();
+    let stores = Rc::new(stores);
     window.open_dialog(cx, move |dialog, window, cx| {
         let view = view.clone();
         // What's typed also searches every thread's messages: those hits
@@ -109,7 +119,7 @@ pub fn open_with(
                     .items(entries.iter().map(|e| e.item.clone())),
             );
         }
-        let (found_q, store_q) = (found.clone(), store.clone());
+        let (found_q, stores_q) = (found.clone(), stores.clone());
         // Esc clears what's typed, then closes (the field would otherwise
         // keep the key to itself).
         let esc_state = state.clone();
@@ -137,7 +147,7 @@ pub fn open_with(
                 esc.child(
                     command
                         .on_query(move |query, window, cx| {
-                            search_messages(&found_q, &store_q, query, window, cx)
+                            search_messages(&found_q, &stores_q, query, window, cx)
                         })
                         .on_confirm(move |ix: IndexPath, window, cx| {
                             let Some(run) = all
@@ -218,7 +228,7 @@ pub(crate) fn key_hints_with_back(cx: &App, back: bool) -> gpui_kit::AnyElement 
 /// Ask the core which threads' messages mention `query` (after a pause).
 fn search_messages(
     found: &Entity<Found>,
-    store: &Entity<crate::store::AppStore>,
+    stores: &[Entity<crate::store::AppStore>],
     query: &str,
     window: &mut Window,
     cx: &mut App,
@@ -236,53 +246,70 @@ fn search_messages(
         window.refresh();
         return;
     }
-    let Some(client) = store.read(cx).client() else {
-        return;
-    };
-    let (found, store) = (found.clone(), store.clone());
-    window
-        .spawn(cx, async move |cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(140))
-                .await;
-            if cx.update(|_, cx| found.read(cx).seq != seq).unwrap_or(true) {
-                return;
-            }
-            let result = client
-                .request(loft_protocol::Request::SearchThreads {
-                    query: query.clone(),
-                    limit: 30,
-                })
-                .await;
-            let _ = cx.update(|window, cx| {
-                if found.read(cx).seq != seq {
+    for (ix, store) in stores.iter().enumerate() {
+        let Some(client) = store.read(cx).client() else {
+            continue;
+        };
+        let (found, store, query) = (found.clone(), store.clone(), query.clone());
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(140))
+                    .await;
+                if cx.update(|_, cx| found.read(cx).seq != seq).unwrap_or(true) {
                     return;
                 }
-                let titles: std::collections::HashMap<_, _> = store
-                    .read(cx)
-                    .workspace
-                    .threads
-                    .iter()
-                    .map(|t| (t.id.clone(), t.title.clone()))
-                    .collect();
-                let hits = match result {
-                    Ok(loft_protocol::Response::SearchHits { hits }) => hits
+                let result = client
+                    .request(loft_protocol::Request::SearchThreads {
+                        query: query.clone(),
+                        limit: 30,
+                    })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    if found.read(cx).seq != seq {
+                        return;
+                    }
+                    let titles: std::collections::HashMap<_, _> = store
+                        .read(cx)
+                        .workspace
+                        .threads
+                        .iter()
+                        .map(|t| (t.id.clone(), t.title.clone()))
+                        .collect();
+                    let hits = match result {
+                        Ok(loft_protocol::Response::SearchHits { hits }) => hits,
+                        _ => Vec::new(),
+                    };
+                    let hits: Vec<Hit> = hits
                         .into_iter()
-                        .filter_map(|h| Some((titles.get(&h.thread_id)?.clone(), h)))
-                        // Those already show under Threads.
-                        .filter(|(title, _)| !title.to_lowercase().contains(&query.to_lowercase()))
-                        .map(|(title, h)| (h, title))
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                found.update(cx, |f, _| {
-                    f.hits = hits;
-                    f.query = query;
+                        .filter_map(|hit| {
+                            let title = titles.get(&hit.thread_id)?.clone();
+                            // Those already show under Threads.
+                            (!title.to_lowercase().contains(&query.to_lowercase())).then(|| Hit {
+                                hit,
+                                title,
+                                store: store.clone(),
+                            })
+                        })
+                        .collect();
+                    found.update(cx, |f, _| {
+                        // The first computer to answer clears what the last
+                        // query found; the others add theirs.
+                        if f.query != query {
+                            f.hits.clear();
+                        }
+                        // One asked twice (the same query again) answers anew.
+                        f.hits.retain(|h| h.store != store);
+                        // This computer's first, however late it is.
+                        let at = if ix == 0 { 0 } else { f.hits.len() };
+                        f.hits.splice(at..at, hits);
+                        f.query = query;
+                    });
+                    window.refresh();
                 });
-                window.refresh();
-            });
-        })
-        .detach();
+            })
+            .detach();
+    }
 }
 
 /// A thread in the palette: its agent's logo, title and project.
@@ -292,6 +319,7 @@ fn thread_row(
     harness: &HarnessId,
     fork: bool,
     branch: bool,
+    computer: Option<String>,
     cx: &App,
 ) -> gpui_kit::AnyElement {
     use gpui_kit::component::Sizable as _;
@@ -317,6 +345,7 @@ fn thread_row(
                 .text_color(p.muted_foreground)
                 .child(project.to_owned()),
         )
+        .children(computer.map(|name| crate::workspace::computer_tag(name, true, &p).text_xs()))
         .into_any_element()
 }
 
@@ -326,8 +355,8 @@ fn message_entries(found: &Entity<Found>, cx: &App) -> Vec<Entry> {
     found
         .hits
         .iter()
-        .map(|(hit, title)| {
-            let (hit2, title2) = (hit.clone(), title.clone());
+        .map(|Hit { hit, title, store }| {
+            let (hit2, title2, store) = (hit.clone(), title.clone(), store.clone());
             let (id, item) = (hit.thread_id.clone(), hit.item_id.clone());
             Entry {
                 item: CommandItem::new()
@@ -335,10 +364,10 @@ fn message_entries(found: &Entity<Found>, cx: &App) -> Vec<Entry> {
                     // It matched the query that found it.
                     .keywords([found.query.clone()])
                     .child(move |_, cx| message_row(&hit2, &title2, cx)),
-                run: Rc::new(move |v, _, cx| {
+                run: Rc::new(move |_, _, cx| {
                     let (id, item) = (id.clone(), item.clone());
-                    v.store.update(cx, |s, cx| s.select_thread(id.clone(), cx));
-                    let thread = v.store.update(cx, |s, cx| s.ensure_thread(&id, cx));
+                    store.update(cx, |s, cx| s.select_thread(id.clone(), cx));
+                    let thread = store.update(cx, |s, cx| s.ensure_thread(&id, cx));
                     thread.update(cx, |t, cx| t.reveal(item, cx));
                 }),
             }
@@ -395,6 +424,7 @@ fn message_row(hit: &loft_protocol::SearchHit, title: &str, cx: &App) -> gpui_ki
 
 fn build(
     store: &Entity<crate::store::AppStore>,
+    stores: &[Entity<crate::store::AppStore>],
     selected_text: &str,
     cx: &App,
 ) -> Vec<(String, Rc<Vec<Entry>>)> {
@@ -407,14 +437,18 @@ fn build(
         .cloned();
     let mut groups = Vec::new();
 
-    // Threads, most recent first (the workspace keeps that order).
-    let threads: Vec<Entry> = store
-        .workspace
-        .threads
-        .iter()
-        .filter(|t| t.status != ThreadStatus::Archived)
-        .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
-        .map(|t| {
+    // Threads, most recent first, every computer's together.
+    let mut threads: Vec<(i64, Entry)> = Vec::new();
+    for entity in stores {
+        let store = entity.read(cx);
+        let computer = store.computer();
+        let listed = store
+            .workspace
+            .threads
+            .iter()
+            .filter(|t| t.status != ThreadStatus::Archived)
+            .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some());
+        threads.extend(listed.map(|t| {
             let project = store
                 .workspace
                 .projects
@@ -424,21 +458,28 @@ fn build(
                 .unwrap_or_default();
             let mut keywords = vec![project.clone(), harness_name(&t.harness).to_owned()];
             keywords.extend(t.workspace.branch().map(str::to_owned));
-            let id = t.id.clone();
+            keywords.extend(computer.clone());
+            let (on, id, computer) = (entity.clone(), t.id.clone(), computer.clone());
             let (title, harness) = (t.title.clone(), t.harness.clone());
             let (fork, branch) = (t.parent.is_some(), t.workspace.branch().is_some());
-            Entry {
+            let entry = Entry {
                 item: CommandItem::new()
                     .label(format!("{} — {project}", t.title))
                     .keywords(keywords)
-                    .child(move |_, cx| thread_row(&title, &project, &harness, fork, branch, cx)),
-                run: Rc::new(move |v, _, cx| {
+                    .child(move |_, cx| {
+                        let computer = computer.clone();
+                        thread_row(&title, &project, &harness, fork, branch, computer, cx)
+                    }),
+                run: Rc::new(move |_, _, cx| {
                     let id = id.clone();
-                    v.store.update(cx, |s, cx| s.select_thread(id, cx));
+                    on.update(cx, |s, cx| s.select_thread(id, cx));
                 }),
-            }
-        })
-        .collect();
+            };
+            (t.updated_at_ms, entry)
+        }));
+    }
+    threads.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let threads: Vec<Entry> = threads.into_iter().map(|(_, entry)| entry).collect();
     if !threads.is_empty() {
         groups.push(("Threads".to_owned(), Rc::new(threads)));
     }
@@ -574,7 +615,10 @@ fn build(
         groups.push(("This thread".to_owned(), Rc::new(items)));
     }
 
-    let inbox_count = crate::inbox::attention_count(store);
+    let inbox_count: usize = stores
+        .iter()
+        .map(|s| crate::inbox::attention_count(s.read(cx)))
+        .sum();
     let inbox_label = if inbox_count > 0 {
         format!("Needs-attention inbox ({inbox_count})")
     } else {
@@ -748,19 +792,27 @@ fn build(
     groups.push(("Agentloft".to_owned(), Rc::new(app)));
 
     // Projects: start a thread in one.
-    let projects: Vec<Entry> = store
-        .workspace
-        .projects
+    let projects: Vec<Entry> = stores
         .iter()
-        .filter(|p| !store.is_chats(p))
-        .map(|p| {
-            let id = p.id.clone();
-            let mut e = entry(
-                format!("New thread in {}", p.name),
-                IconName::FolderOpen,
-                None,
-                move |v, _, cx| v.new_thread(Some(id.clone()), cx),
-            );
+        .flat_map(|on| {
+            let store = on.read(cx);
+            store
+                .workspace
+                .projects
+                .iter()
+                .filter(|p| !store.is_chats(p))
+                .map(move |p| (on, p))
+        })
+        .map(|(on, p)| {
+            let (store, id) = (on.clone(), p.id.clone());
+            let label = match on.read(cx).computer() {
+                Some(computer) => format!("New thread in {} on {computer}", p.name),
+                None => format!("New thread in {}", p.name),
+            };
+            let mut e = entry(label, IconName::FolderOpen, None, move |_, _, cx| {
+                let id = id.clone();
+                store.update(cx, |s, cx| s.new_thread(id, cx))
+            });
             e.item = e.item.keywords(["project".to_owned(), p.root_path.clone()]);
             e
         })

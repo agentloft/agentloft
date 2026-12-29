@@ -30,12 +30,12 @@ CFG
 printf '#!/bin/sh\nexec /usr/bin/ssh -F %s/ssh_config "$@"\n' "$PWD" > ssh && chmod +x ssh
 ```
 
-Open a window on it straight away, on a scratch home:
+Start connected to it, on a scratch home:
 
 ```sh
 AGENTLOFT_HOME=/private/tmp/loft-remote/home AGENTLOFT_SSH=/private/tmp/loft-remote/ssh \
   AGENTLOFT_DEV_REMOTE=loft-docker target/debug/agentloft
 ```
 
-Or open it without `AGENTLOFT_DEV_REMOTE`: File ▸ Connect to Another Computer…
+Or start without `AGENTLOFT_DEV_REMOTE`: File ▸ Connect to Another Computer…
 (or ⌘K "Connect"), then type `loft-docker`.

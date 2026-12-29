@@ -81,14 +81,14 @@ The product owner wants a secure tunnel and suggested the user's own Tailscale. 
 
 ## Implementation notes
 
-**`ssh` mode (2026-11-14).** A desktop window opens on another computer's Agentloft (File ▸ Connect to Another Computer…). Changes from the design above:
+**`ssh` mode (2026-11-14).** The desktop app reaches another computer's Agentloft (File ▸ Connect to Another Computer…); its threads are listed with this one's since 2026-12-29 ([ADR-0012](0012-multi-window-and-window-groups.md), "Computers in one window"). Changes from the design above:
 - The client runs `ssh -T -o BatchMode=yes <host> '<find agentloftd> bridge'` rather than forwarding the socket with `ssh -L`. `agentloftd bridge` starts the daemon there if it isn't running and joins its stdin and stdout to the daemon's socket. This needs no socket paths, no `AllowStreamLocalForwarding`, and nothing listening anywhere.
 - A Windows computer has no `sh` (its SSH server uses `cmd` or PowerShell): when the first command fails to run there, the client signs in once more with one for Windows, which looks in the installer's folder and on `PATH` (2026-12-26).
 - On Windows the daemon checks that whoever opens its pipe runs as its own user. SSH gives an administrator an elevated session, whose processes and tokens the daemon (started by the desktop app, not elevated) may not look at, so it couldn't check and refused. `local::connect` therefore first lets its own user ask whose process it is: `PROCESS_QUERY_LIMITED_INFORMATION` on the process, `TOKEN_QUERY` on its token, nothing more. The daemon still refuses whoever it can't verify (2026-12-29).
 - Not yet: a daemon the bridge starts from an administrator's SSH session is elevated, and so are its agents. The desktop app can't open its pipe until it is stopped. Opening that pipe to the user's other programs would let any of them run commands as administrator, so the fix is to start that daemon without the elevation.
 - The connection is the daemon's ordinary local one (`Peer::Local`): whoever can sign in over SSH can already run a shell there, so no pairing and no second factor.
 - SSH runs without a terminal: password prompts and unknown host keys fail with a message saying to run `ssh <host>` in Terminal first. Signing in uses the user's keys, agent and `~/.ssh/config`.
-- One window shows one computer. Its store learns that computer's homes from `UiFiles`. Images and project icons come over `ReadPath` / `ProjectIcon`. The side panel's browser is the daemon's streamed page. Finder, editors, the folder browser and in-place video are left out.
+- A store is one computer's. It learns that computer's homes from `UiFiles`. Images and project icons come over `ReadPath` / `ProjectIcon`. The side panel's browser is the daemon's streamed page. Finder, editors, the folder browser and in-place video are left out.
 - Not yet: copying Agentloft to a computer that lacks it, password prompts, and Settings for the other computer (the Settings window is always this computer's).
 
 **`tailscale-serve` mode (2026-11-15, [ADR-0019](0019-website-and-cloudflare-tunnel.md)).** `[web] tailscale = true` (Settings ▸ Web access ▸ Share on my tailnet). Changes from the design above:

@@ -1,8 +1,9 @@
 //! Settings → Other computers: Agentloft on another computer over SSH.
 //! Connect to one (typed, connected to before, or from `~/.ssh/config`),
-//! forget one, and see whether other computers can connect to this one.
+//! disconnect or forget one, and see whether other computers can connect to
+//! this one.
 //!
-//! Desktop only: a window on another computer is the desktop app's.
+//! Desktop only: other computers' threads are the desktop app's to list.
 
 use super::{SettingsView, row};
 use crate::theme::Palette;
@@ -102,9 +103,7 @@ impl SettingsView {
         }
         self.computers.error = None;
         cx.notify();
-        cx.defer(move |cx| {
-            crate::windows::open_remote(host, cx);
-        });
+        crate::windows::connect(host, cx);
     }
 
     pub(super) fn computers_page(
@@ -148,8 +147,9 @@ impl SettingsView {
 
         let mut page = v_flex().child(super::web::heading(
             "Connect to another computer",
-            "Opens a window on the Agentloft of another computer, over SSH. It signs in with your \
-             SSH keys and ~/.ssh/config, and opens nothing to the network on either computer.",
+            "Lists the threads of another computer's Agentloft in your sidebar, over SSH. It signs \
+             in with your SSH keys and ~/.ssh/config, and opens nothing to the network on either \
+             computer.",
             p,
         ));
         let typed = input.clone();
@@ -180,11 +180,22 @@ impl SettingsView {
             );
         }
 
-        // Connected to before, then the rest of ~/.ssh/config.
-        let recent = crate::remote::recent(cx);
+        // Connected now, then connected to before, then the rest of
+        // ~/.ssh/config.
+        let connected = crate::remote::connected(cx);
+        if !connected.is_empty() {
+            page = page.child(super::web::heading("In your sidebar", "", p));
+            for host in &connected {
+                page = page.child(self.computer_row(host, false, p, cx));
+            }
+        }
+        let recent: Vec<String> = crate::remote::recent(cx)
+            .into_iter()
+            .filter(|h| !connected.contains(h))
+            .collect();
         let configured: Vec<String> = crate::remote::ssh_config_hosts()
             .into_iter()
-            .filter(|h| !recent.contains(h))
+            .filter(|h| !recent.contains(h) && !connected.contains(h))
             .collect();
         if !recent.is_empty() {
             page = page.child(super::web::heading("Connected before", "", p));
@@ -265,8 +276,23 @@ impl SettingsView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = crate::windows::is_open_on(host, cx);
-        let (connect, forget) = (host.to_owned(), host.to_owned());
+        use crate::store::ConnState;
+        let conn = crate::windows::connection(host, cx);
+        let name = crate::windows::computer_name(host, cx).filter(|name| !host.ends_with(name));
+        let (color, doing) = match &conn {
+            None => (p.muted_foreground, None),
+            Some(ConnState::Connecting) => (p.warning, Some("Connecting…".to_owned())),
+            Some(ConnState::Connected) => (p.success, Some("Connected".to_owned())),
+            Some(ConnState::Disconnected(why)) => (p.danger, Some(why.clone())),
+        };
+        // Its own name first, once known, then what was typed for it.
+        let title = name.clone().unwrap_or_else(|| host.to_owned());
+        let detail = match (&name, doing) {
+            (Some(_), Some(doing)) => Some(format!("{host} · {doing}")),
+            (_, doing) => doing,
+        };
+        let open = conn.is_some();
+        let (connect, forget, disconnect) = (host.to_owned(), host.to_owned(), host.to_owned());
         h_flex()
             .py_2p5()
             .gap_3()
@@ -276,22 +302,29 @@ impl SettingsView {
             .child(
                 gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Server)
                     .small()
-                    .text_color(if open { p.success } else { p.muted_foreground }),
+                    .text_color(color),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_sm().truncate().child(host.to_owned()))
-                    .when(open, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child("A window is open on it"),
-                        )
-                    }),
+                    .child(div().text_sm().truncate().child(title))
+                    .children(detail.map(|detail| {
+                        div().text_xs().text_color(p.muted_foreground).child(detail)
+                    })),
             )
+            .when(open, |d| {
+                d.child(
+                    Button::new(SharedString::from(format!("computers-disconnect-{host}")))
+                        .small()
+                        .ghost()
+                        .label("Disconnect")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::windows::disconnect(disconnect.clone(), cx);
+                        })),
+                )
+            })
             .when(recent, |d| {
                 d.child(
                     Button::new(SharedString::from(format!("computers-forget-{host}")))

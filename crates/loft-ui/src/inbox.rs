@@ -48,8 +48,11 @@ impl Filter {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct InboxEntry {
+    /// Its computer's store, and that computer's name if it isn't this one.
+    store: Entity<AppStore>,
+    computer: Option<String>,
     pub thread: Thread,
     pub project_name: String,
     pub kind: Kind,
@@ -146,10 +149,16 @@ pub fn attention_count(store: &AppStore) -> usize {
         .count()
 }
 
-/// Collect and sort all inbox entries (unread first, then most urgent, then most recent).
-pub fn collect_entries(store: &AppStore) -> Vec<InboxEntry> {
+/// Collect and sort every computer's inbox entries (unread first, then most
+/// urgent, then most recent).
+pub fn collect_entries(stores: &[Entity<AppStore>], cx: &App) -> Vec<InboxEntry> {
     let mut entries = Vec::new();
-    for thread in &store.workspace.threads {
+    let threads = stores.iter().flat_map(|entity| {
+        let threads = entity.read(cx).workspace.threads.iter();
+        threads.map(move |thread| (entity, thread))
+    });
+    for (entity, thread) in threads {
+        let store = entity.read(cx);
         let Some((kind, summary)) = classify(thread, &store.unread) else {
             continue;
         };
@@ -163,6 +172,8 @@ pub fn collect_entries(store: &AppStore) -> Vec<InboxEntry> {
         let stamp = attention_stamp(thread);
         let read = is_marked_read(thread, &store.inbox_read);
         entries.push(InboxEntry {
+            store: entity.clone(),
+            computer: store.computer(),
             thread: thread.without_commands(),
             project_name,
             kind,
@@ -181,15 +192,13 @@ pub fn collect_entries(store: &AppStore) -> Vec<InboxEntry> {
 }
 
 pub struct InboxPage {
-    store: Entity<AppStore>,
     filter: Filter,
     show_read: bool,
 }
 
 impl InboxPage {
-    pub fn new(store: Entity<AppStore>) -> Self {
+    pub fn new() -> Self {
         Self {
-            store,
             filter: Filter::All,
             show_read: false,
         }
@@ -198,11 +207,11 @@ impl InboxPage {
     /// Pending simple approval request on a loaded thread, if any (questions
     /// open the thread instead so the user can pick options).
     fn pending_approval(
-        &self,
+        store: &Entity<AppStore>,
         thread_id: &ThreadId,
         cx: &App,
     ) -> Option<(loft_protocol::RequestId, String)> {
-        let state = self.store.read(cx).threads.get(thread_id)?;
+        let state = store.read(cx).threads.get(thread_id)?;
         let model = state.read(cx).model.as_ref()?;
         let req = model
             .requests
@@ -223,15 +232,19 @@ impl Render for InboxPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let narrow = crate::theme::is_narrow(window);
-        let store = self.store.read(cx);
-        let all = collect_entries(store);
+        let all = collect_entries(&crate::windows::stores_in(window.window_handle(), cx), cx);
         let read_count = all.iter().filter(|e| e.read).count();
         let unread_entries: Vec<InboxEntry> = all.iter().filter(|e| !e.read).cloned().collect();
         let unread_total = unread_entries.len();
-        let mark_all_payload: Vec<(ThreadId, i64)> = unread_entries
-            .iter()
-            .map(|e| (e.thread.id.clone(), e.stamp))
-            .collect();
+        // By computer: each store clears its own unread dots.
+        let mut mark_all_payload: Vec<(Entity<AppStore>, crate::store::InboxItems)> = Vec::new();
+        for e in &unread_entries {
+            let item = (e.thread.id.clone(), e.stamp);
+            match mark_all_payload.iter_mut().find(|(s, _)| *s == e.store) {
+                Some((_, items)) => items.push(item),
+                None => mark_all_payload.push((e.store.clone(), vec![item])),
+            }
+        }
 
         let visible_pool: Vec<InboxEntry> = if self.show_read { all } else { unread_entries };
         let total = visible_pool.len();
@@ -358,12 +371,9 @@ impl Render for InboxPage {
                                 .hover(|d| d.bg(p.hover).text_color(p.foreground))
                                 .child(Icon::new(IconName::Check).xsmall())
                                 .child("Mark all read")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let items = payload.clone();
-                                    this.store.update(cx, |s, cx| {
-                                        s.mark_all_inbox_read(items, cx);
-                                    });
-                                })),
+                                .on_click(move |_, _, cx| {
+                                    crate::store::mark_all_inbox_read(payload.clone(), cx)
+                                }),
                         )
                     }),
             )
@@ -403,6 +413,14 @@ impl Render for InboxPage {
             for entry in shown {
                 let tid = entry.thread.id.clone();
                 let tid_open = tid.clone();
+                let store = entry.store.clone();
+                let (store_a, store_d, store_un, store_read, store_open) = (
+                    store.clone(),
+                    store.clone(),
+                    store.clone(),
+                    store.clone(),
+                    store.clone(),
+                );
                 let (badge_icon, badge_col, badge_text) = match entry.kind {
                     Kind::Approval => (IconName::ShieldAlert, p.warning, "Approval"),
                     Kind::PullRequest => (IconName::GitPullRequest, p.danger, "Pull request"),
@@ -411,7 +429,7 @@ impl Render for InboxPage {
                     Kind::Completed => (IconName::Check, p.success, "Completed"),
                 };
                 let approval = if entry.kind == Kind::Approval {
-                    self.pending_approval(&tid, cx)
+                    Self::pending_approval(&store, &tid, cx)
                 } else {
                     None
                 };
@@ -449,9 +467,9 @@ impl Render for InboxPage {
                                 .hover(|d| d.opacity(0.9))
                                 .child("Approve")
                                 .claims_press()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.store.update(cx, |s, cx| {
+                                    store_a.update(cx, |s, cx| {
                                         s.respond(
                                             tid_a.clone(),
                                             rid_a.clone(),
@@ -475,9 +493,9 @@ impl Render for InboxPage {
                                 .hover(|d| d.bg(p.hover).text_color(p.danger))
                                 .child("Deny")
                                 .claims_press()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.store.update(cx, |s, cx| {
+                                    store_d.update(cx, |s, cx| {
                                         s.respond(
                                             tid_d.clone(),
                                             rid_d.clone(),
@@ -489,7 +507,7 @@ impl Render for InboxPage {
                         );
                 }
                 if let Some(pr) = pr_opt {
-                    let store_pr = self.store.clone();
+                    let store_pr = store.clone();
                     let tid_pr = tid.clone();
                     actions = actions.child(
                         div()
@@ -535,9 +553,9 @@ impl Render for InboxPage {
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                             .child("Mark unread")
                             .claims_press()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.stop_propagation();
-                                this.store.update(cx, |s, cx| {
+                                store_un.update(cx, |s, cx| {
                                     s.mark_inbox_unread(&tid_un, cx);
                                 });
                             })),
@@ -562,9 +580,9 @@ impl Render for InboxPage {
                             .child(Icon::new(IconName::Check).xsmall())
                             .child("Mark read")
                             .claims_press()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.stop_propagation();
-                                this.store.update(cx, |s, cx| {
+                                store_read.update(cx, |s, cx| {
                                     s.mark_inbox_read(tid_read.clone(), stamp, cx);
                                 });
                             })),
@@ -611,6 +629,9 @@ impl Render for InboxPage {
                                         .child(entry.project_name.clone()),
                                 )
                             })
+                            .children(entry.computer.clone().map(|name| {
+                                crate::workspace::computer_tag(name, true, &p).text_size(px(11.))
+                            }))
                             .child(
                                 div()
                                     .flex_none()
@@ -640,8 +661,8 @@ impl Render for InboxPage {
                             .when(entry.read, |d| d.opacity(0.6))
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                store_open
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
                             }))
                             .child(
@@ -667,8 +688,8 @@ impl Render for InboxPage {
                             .when(entry.read, |d| d.opacity(0.6))
                             .cursor_pointer()
                             .hover(|d| d.bg(p.hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                store_open
                                     .update(cx, |s, cx| s.select_thread(tid_open.clone(), cx));
                             }))
                             .child(icon_box)

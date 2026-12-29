@@ -166,6 +166,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         use crate::voice::keys::{KeyEvent, SideKey};
+        // The window shows another computer: its view has the key.
+        if !self.store.read(cx).is_in_front() {
+            self.side_press = None;
+            return;
+        }
         let voice = self.store.read(cx).voice.clone();
         let Some(key) = SideKey::parse(&voice.key) else {
             self.side_press = None;
@@ -369,7 +374,7 @@ impl WorkspaceView {
             return;
         };
         let voice = self.store.read(cx).voice.clone();
-        // A window on another computer dictates with that computer's
+        // Another computer's thread is dictated to with that computer's
         // models, which this one's settings don't show.
         let here = self.store.read(cx).remote().is_none();
         if here && voice.model.trim().is_empty() {
