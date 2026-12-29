@@ -1938,13 +1938,24 @@ fn render_worktree(
     }
 }
 
+/// What the thread is waiting on, in one line. A command without a
+/// description is named by its text, which can be a whole script.
+fn waiting_label(tasks: &[String]) -> String {
+    let [task] = tasks else {
+        return format!("{} background tasks", tasks.len());
+    };
+    let mut lines = task.lines().map(str::trim).filter(|l| !l.is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(line), Some(_)) => format!("{line} …"),
+        (Some(line), None) => line.to_owned(),
+        (None, _) => "a background task".to_owned(),
+    }
+}
+
 /// The turn is over, but work the agent started in the background isn't:
 /// say what it's waiting on.
 fn render_waiting(tasks: &[String], p: &Palette) -> AnyElement {
-    let what = match tasks {
-        [one] => one.clone(),
-        many => format!("{} background tasks", many.len()),
-    };
+    let what = waiting_label(tasks);
     let row = h_flex()
         .gap_1p5()
         .items_center()
@@ -3753,6 +3764,20 @@ fn compact_count(n: u64) -> String {
 mod tests {
     use super::*;
     use loft_protocol::*;
+
+    #[test]
+    fn a_script_waited_on_is_one_line() {
+        let label = |tasks: &[&str]| {
+            waiting_label(&tasks.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(label(&["sleep 30"]), "sleep 30");
+        assert_eq!(
+            label(&["\ncat > a.py <<'E'\r\nx = 1\r\nE"]),
+            "cat > a.py <<'E' …"
+        );
+        assert_eq!(label(&[" \n"]), "a background task");
+        assert_eq!(label(&["a", "b"]), "2 background tasks");
+    }
 
     #[test]
     fn reply_images_get_a_line_and_a_width() {
