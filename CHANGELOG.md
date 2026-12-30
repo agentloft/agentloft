@@ -5,7 +5,7 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
-## Unreleased
+## 0.0.19
 
 - **On a Mac:** updates keep the permissions you gave Agentloft (folders, screen recording, notifications). macOS asks once more after updating to this version, and then remembers.
 
