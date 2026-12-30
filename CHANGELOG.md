@@ -5,6 +5,10 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
+## Unreleased
+
+- **On a Mac:** updates keep the permissions you gave Agentloft (folders, screen recording, notifications). macOS asks once more after updating to this version, and then remembers.
+
 ## 0.0.18
 
 - **Other computers in the same window:** connecting to another computer over SSH no longer opens a second window. Its threads are listed in the sidebar with this computer's, each with an icon and the computer's name, and picking one shows it right there. Search, ⌘K, the Inbox and the Board cover every connected computer. Agentloft connects again at launch, until you disconnect in Settings ▸ Other computers.

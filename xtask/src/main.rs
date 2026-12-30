@@ -445,11 +445,19 @@ fn bundle(stable: bool) -> Result<PathBuf> {
     Ok(app)
 }
 
-/// The name of the self-signed certificate local builds are signed with.
+/// The certificate releases are signed with. Its key is a secret of the GitHub
+/// repository, and in the maintainer's keychain.
+const RELEASE_IDENTITY: &str = "Agentloft Releases";
+
+/// The name of the self-signed certificate local builds are signed with where
+/// there is no [`RELEASE_IDENTITY`].
 const DEV_IDENTITY: &str = "Agentloft Dev";
 
 /// Whose signature the bundle gets: `AGENTLOFT_SIGN_IDENTITY` if set, else
-/// the local [`DEV_IDENTITY`] if the keychain has it, else ad-hoc (`-`).
+/// [`RELEASE_IDENTITY`] or the local [`DEV_IDENTITY`] if the keychain has it,
+/// else ad-hoc (`-`). The release one first, because every build has the same
+/// bundle id: with two signers, going from a release to a local build and back
+/// would ask for the same permissions each time.
 fn signing_identity() -> String {
     if let Some(identity) = std::env::var("AGENTLOFT_SIGN_IDENTITY")
         .ok()
@@ -457,29 +465,29 @@ fn signing_identity() -> String {
     {
         return identity;
     }
-    if has_dev_identity() {
-        DEV_IDENTITY.to_owned()
-    } else {
-        "-".to_owned()
-    }
+    [RELEASE_IDENTITY, DEV_IDENTITY]
+        .into_iter()
+        .find(|name| has_identity(name))
+        .unwrap_or("-")
+        .to_owned()
 }
 
-fn has_dev_identity() -> bool {
+fn has_identity(name: &str) -> bool {
     Command::new("security")
         .args(["find-identity", "-p", "codesigning"])
         .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout).contains(&format!("\"{DEV_IDENTITY}\""))
-        })
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&format!("\"{name}\"")))
 }
 
 /// `cargo xtask signing-identity`: make the certificate local builds are
 /// signed with (once per machine). It is self-signed and lives in the
 /// login keychain; only `codesign` may use its key without asking.
 fn make_signing_identity() -> Result<()> {
-    if has_dev_identity() {
-        println!("\"{DEV_IDENTITY}\" is already in the keychain");
-        return Ok(());
+    for name in [RELEASE_IDENTITY, DEV_IDENTITY] {
+        if has_identity(name) {
+            println!("\"{name}\" is already in the keychain");
+            return Ok(());
+        }
     }
     let dir = std::env::temp_dir().join(format!("agentloft-signing-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;

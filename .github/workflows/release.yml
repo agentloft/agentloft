@@ -152,13 +152,20 @@ jobs:
           done
           echo "::error::no web client after 20 minutes"
           exit 1
+      # After everything is built, so no build script runs with the key around.
+      - name: Signing key
+        env:
+          MAC_SIGNING_KEY: ${{ secrets.MAC_SIGNING_KEY }}
+          MAC_SIGNING_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
+        run: packaging/macos/ci-signing-key.sh
       - name: Disk image
         run: |
           mkdir -p dmg
           ditto target/bundle/stable/Agentloft.app dmg/Agentloft.app
           ditto web dmg/Agentloft.app/Contents/Resources/web
-          # Signed again (ad-hoc) now that the web client is inside.
-          codesign --force --deep --sign - dmg/Agentloft.app
+          # Signed again now that the web client is inside.
+          codesign --force --deep --timestamp=none --sign "${AGENTLOFT_SIGN_IDENTITY:--}" dmg/Agentloft.app
+          codesign --verify --deep --strict dmg/Agentloft.app
           ln -s /Applications dmg/Applications
           mkdir -p dist
           # Its own guess at the size is sometimes too small ("No space left on
@@ -166,6 +173,15 @@ jobs:
           df -h .
           size=$(( $(du -sm dmg | cut -f1) * 5 / 4 + 100 ))
           hdiutil create -volname Agentloft -srcfolder dmg -size "${size}m" -ov -format UDZO dist/Agentloft-macos-arm64.dmg
+      # macOS keeps what people allowed Agentloft per certificate: a release
+      # signed by any other would make every one of them allow it all again.
+      - name: Signed like the last release?
+        if: github.repository == 'agentloft/agentloft'
+        run: |
+          for file in dmg/Agentloft.app dmg/Agentloft.app/Contents/MacOS/agentloftd; do
+            codesign -d -r- "$file" 2>&1 | tee /dev/stderr \
+              | grep -q 'certificate leaf = H"3fe1d19602d67dda9ed27c0c93d2c8f25107d408"'
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos

@@ -32,6 +32,16 @@ If a command you expect to be quick recompiles dependencies, something has split
 - Agents are driven through structured protocols only — no TUI scraping (ADR-0002).
 - New harness behaviour needs fixture coverage (recorded CLI transcripts under `crates/loft-harness-*/fixtures/`).
 
+## Signing on macOS
+
+macOS keeps what a person allowed an app (folders, screen recording, …) per certificate, and an ad-hoc signature is a new app to it after every build.
+
+- **Releases** are signed with "Agentloft Releases", a self-signed certificate made for this alone (until 2036). Its key is in the repository secrets `MAC_SIGNING_KEY` (a `.p12`, base64) and `MAC_SIGNING_PASSWORD`, and in the maintainer's login keychain. The release workflow fails if the app isn't signed with it.
+- **Local builds** use that certificate if the keychain has it, else "Agentloft Dev", which `cargo xtask signing-identity` makes once per computer, else an ad-hoc signature.
+- **If the key is lost or gets out,** make a new certificate, replace both secrets and the hash in `.github/workflows/release.yml`, and say in the changelog that macOS will ask again.
+
+This is not Apple's notarization: a downloaded copy still needs to be allowed the first time it is opened.
+
 ## Licensing and sign-off
 
 Agentloft is licensed under [Apache-2.0](LICENSE). Contributions are accepted under the same license (inbound = outbound).
