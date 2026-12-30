@@ -5,7 +5,7 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
-## Unreleased
+## 0.0.18
 
 - **Other computers in the same window:** connecting to another computer over SSH no longer opens a second window. Its threads are listed in the sidebar with this computer's, each with an icon and the computer's name, and picking one shows it right there. Search, ⌘K, the Inbox and the Board cover every connected computer. Agentloft connects again at launch, until you disconnect in Settings ▸ Other computers.
 - **Start a thread on any of them:** the new-thread picker has your computers at the top. Pick one (or press Tab) and it lists only that computer's projects; the thread runs there.
