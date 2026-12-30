@@ -755,11 +755,15 @@ impl WorkspaceView {
                 }
             }
             StoreEvent::FocusComposer { thread_id } => {
-                let thread = self
-                    .store
-                    .read(cx)
+                use gpui_kit::component::WindowExt as _;
+                // Not from under what the person went on to: another
+                // computer's thread, or a dialog.
+                let busy = window.has_active_dialog(cx);
+                let store = self.store.read(cx);
+                let thread = store
                     .selected_thread()
-                    .filter(|t| &t.read(cx).id == thread_id);
+                    .filter(|t| &t.read(cx).id == thread_id)
+                    .filter(|_| store.is_in_front() && !busy);
                 if let Some(thread) = thread {
                     let composer = self.composer_for(&thread, window, cx);
                     composer.update(cx, |c, cx| c.focus(window, cx));

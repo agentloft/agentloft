@@ -2619,7 +2619,8 @@ impl AppStore {
             })
             .map(|t| t.id.clone());
         if let Some(id) = blank {
-            self.select_thread(id, cx);
+            self.select_thread(id.clone(), cx);
+            cx.emit(StoreEvent::FocusComposer { thread_id: id });
             return;
         }
         // Its computer comes forward now, not once the thread is made.
@@ -2636,9 +2637,11 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
+                    let thread_id = thread.id.clone();
                     // (Not `select_thread`: gone on to another computer
                     // meanwhile, it waits there.)
                     store.show_thread(thread.id, cx);
+                    cx.emit(StoreEvent::FocusComposer { thread_id });
                 }
             },
         );
@@ -2661,7 +2664,8 @@ impl AppStore {
             })
             .map(|t| t.id.clone());
         if let Some(id) = blank {
-            self.select_thread(id, cx);
+            self.select_thread(id.clone(), cx);
+            cx.emit(StoreEvent::FocusComposer { thread_id: id });
             return;
         }
         cx.emit(StoreEvent::Front);
@@ -2679,7 +2683,9 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
+                    let thread_id = thread.id.clone();
                     store.show_thread(thread.id, cx);
+                    cx.emit(StoreEvent::FocusComposer { thread_id });
                 }
             },
         );
