@@ -172,7 +172,12 @@ jobs:
           # device" on /Volumes/Agentloft). Room left over compresses away.
           df -h .
           size=$(( $(du -sm dmg | cut -f1) * 5 / 4 + 100 ))
-          hdiutil create -volname Agentloft -srcfolder dmg -size "${size}m" -ov -format UDZO dist/Agentloft-macos-arm64.dmg
+          # Now and then "Resource busy" on GitHub's machines, for a moment.
+          for try in 1 2 3 4 5; do
+            hdiutil create -volname Agentloft -srcfolder dmg -size "${size}m" -ov -format UDZO dist/Agentloft-macos-arm64.dmg && exit 0
+            sleep 15
+          done
+          exit 1
       # macOS keeps what people allowed Agentloft per certificate: a release
       # signed by any other would make every one of them allow it all again.
       - name: Signed like the last release?
