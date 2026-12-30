@@ -543,7 +543,10 @@ impl Tunnel {
         {
             let mut state = self.lock();
             if let Some(running) = state.running.as_mut() {
-                let alive = matches!(running.child.try_wait(), Ok(None));
+                // Its output ends a moment before the process is gone, and
+                // that is what brings us here: it still looks alive then.
+                let exited = self.heard.lock().is_ok_and(|h| h.exited);
+                let alive = !exited && matches!(running.child.try_wait(), Ok(None));
                 if alive && running.target == want.target && running.tunnel_id == tunnel_id {
                     let heard = self.heard.lock().ok();
                     let connected = heard.as_ref().is_some_and(|h| h.connected && !h.exited);
