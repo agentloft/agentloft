@@ -1,11 +1,12 @@
 //! Dictation into the composer: the microphone button (and ⇧⌘D) records,
-//! the daemon turns the recording into text (as it comes with a model that
-//! transcribes live, `Request::VoiceLive*`, shown above the toolbar while
-//! recording; else all at once at the end, `Request::VoiceTranscribe`),
-//! optionally tidies it (`Request::VoiceCleanup`), and the text goes where
-//! the cursor was when recording began. Finishing puts the text in the
-//! draft like typed text; pressing Send (or ↩ / ⌘↩) while dictating stops
-//! recording and sends the completed message once transcription finishes.
+//! this computer's daemon turns the recording into text (as it comes with a
+//! model that transcribes live, `Request::VoiceLive*`, shown above the
+//! toolbar while recording; else all at once at the end,
+//! `Request::VoiceTranscribe`), optionally tidies it
+//! (`Request::VoiceCleanup`), and the text goes where the cursor was when
+//! recording began. Finishing puts the text in the draft like typed text;
+//! pressing Send (or ↩ / ⌘↩) while dictating stops recording and sends the
+//! completed message once transcription finishes.
 
 use super::WorkspaceView;
 use crate::press::ClaimsPress as _;
@@ -366,6 +367,18 @@ impl WorkspaceView {
         }
     }
 
+    /// The daemon that transcribes: this computer's, also for a thread on
+    /// another one (SSH). The microphone, the speech models and Settings ▸
+    /// Voice are here; the other computer only gets the text.
+    fn voice_client(&self, cx: &mut Context<Self>) -> Option<loft_client::Client> {
+        let store = if self.store.read(cx).remote().is_some() {
+            crate::windows::local_store(cx)?
+        } else {
+            self.store.clone()
+        };
+        store.read(cx).client()
+    }
+
     fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread_id) = self.store.read(cx).selected.clone() else {
             return;
@@ -373,11 +386,7 @@ impl WorkspaceView {
         let Some(composer) = self.composers.get(&thread_id).cloned() else {
             return;
         };
-        let voice = self.store.read(cx).voice.clone();
-        // Another computer's thread is dictated to with that computer's
-        // models, which this one's settings don't show.
-        let here = self.store.read(cx).remote().is_none();
-        if here && voice.model.trim().is_empty() {
+        if self.store.read(cx).voice.model.trim().is_empty() {
             self.store.update(cx, |s, cx| {
                 s.toast_error("Choose a speech model to dictate with.".into(), cx)
             });
@@ -483,7 +492,7 @@ impl WorkspaceView {
             return false;
         };
         if let Live::On { id, .. } = d.live
-            && let Some(client) = self.store.read(cx).client()
+            && let Some(client) = self.voice_client(cx)
         {
             let cancel = client.request(Request::VoiceLiveCancel { id });
             cx.background_executor()
@@ -499,7 +508,7 @@ impl WorkspaceView {
     /// Ask the daemon to transcribe as the recording comes, if its model
     /// can.
     fn ask_live(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.store.read(cx).client() else {
+        let Some(client) = self.voice_client(cx) else {
             if let Some(d) = self.dictation.as_mut() {
                 d.live = Live::Off;
             }
@@ -523,7 +532,7 @@ impl WorkspaceView {
                 if !recording {
                     // Finished (or cancelled) meanwhile: it went all at once.
                     if let Some(id) = id
-                        && let Some(client) = this.store.read(cx).client()
+                        && let Some(client) = this.voice_client(cx)
                     {
                         let cancel = client.request(Request::VoiceLiveCancel { id });
                         cx.background_executor()
@@ -553,7 +562,7 @@ impl WorkspaceView {
     /// Send what was recorded since the last piece, when nothing is on its
     /// way and there is enough of it.
     fn send_live_piece(&mut self, cx: &mut Context<Self>) {
-        let Some(d) = self.dictation.as_mut() else {
+        let Some(d) = self.dictation.as_ref() else {
             return;
         };
         let (Live::On { id, sent, sending }, Phase::Recording(recorder)) = (d.live, &d.phase)
@@ -567,14 +576,16 @@ impl WorkspaceView {
         if piece.len() < LIVE_PIECE {
             return;
         }
-        let Some(client) = self.store.read(cx).client() else {
+        let Some(client) = self.voice_client(cx) else {
             return;
         };
-        d.live = Live::On {
-            id,
-            sent: sent + piece.len(),
-            sending: true,
-        };
+        if let Some(d) = self.dictation.as_mut() {
+            d.live = Live::On {
+                id,
+                sent: sent + piece.len(),
+                sending: true,
+            };
+        }
         let audio: Vec<u8> = piece.iter().flat_map(|s| s.to_le_bytes()).collect();
         let answer = client.request(Request::VoiceLiveFeed {
             id,
@@ -636,7 +647,7 @@ impl WorkspaceView {
             self.cancel_dictation(cx);
             return Finish::TooShort;
         }
-        let Some(client) = self.store.read(cx).client() else {
+        let Some(client) = self.voice_client(cx) else {
             self.cancel_dictation(cx);
             self.store.update(cx, |s, cx| {
                 s.toast_error("Not connected to Agentloft.".into(), cx)
@@ -644,12 +655,7 @@ impl WorkspaceView {
             return Finish::Failed;
         };
         let audio: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let cleanup = {
-            let voice = &self.store.read(cx).voice;
-            // On another computer its own settings decide; the daemon
-            // answers the transcript as heard when cleanup is off there.
-            self.store.read(cx).remote().is_some() || !matches!(voice.cleanup.trim(), "" | "off")
-        };
+        let cleanup = !matches!(self.store.read(cx).voice.cleanup.trim(), "" | "off");
         let Some(d) = self.dictation.as_mut() else {
             return Finish::Failed;
         };

@@ -7,6 +7,7 @@ with the change itself, and rename that heading to the version when releasing
 
 ## 0.0.19
 
+- **Dictating to a thread on another computer** (SSH) uses the speech model and voice settings of the computer you are at. It used the other computer's before, and ended with "Choose a speech model first" if it had none.
 - **On a Mac:** updates keep the permissions you gave Agentloft (folders, screen recording, notifications). macOS asks once more after updating to this version, and then remembers.
 
 ## 0.0.18
