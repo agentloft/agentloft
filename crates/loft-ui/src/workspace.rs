@@ -5556,36 +5556,23 @@ impl WorkspaceView {
         if stores.len() < 2 {
             return None;
         }
-        let mut tabs = h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.muted);
-        for (ix, store) in stores.into_iter().enumerate() {
-            let shown = store == self.store;
-            let name = store.read(cx).computer();
-            tabs = tabs.child(
-                div()
-                    .id(("automations-on", ix))
-                    .px_2p5()
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(shown, |d| {
-                        d.bg(p.background)
-                            .text_color(p.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!shown, |d| d.text_color(p.muted_foreground))
-                    .child(name.unwrap_or_else(|| "This computer".into()))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        store.update(cx, |s, cx| {
-                            s.automations_open = true;
-                            s.inbox_open = false;
-                            s.board_open = false;
-                            cx.emit(StoreEvent::Front);
-                            cx.notify();
-                        })
-                    })),
-            );
-        }
+        let all = stores.clone();
+        let tabs = crate::computers::tabs(
+            "automations-on",
+            &stores,
+            &self.store,
+            p,
+            cx,
+            move |ix, _, cx| {
+                all[ix].update(cx, |s, cx| {
+                    s.automations_open = true;
+                    s.inbox_open = false;
+                    s.board_open = false;
+                    cx.emit(StoreEvent::Front);
+                    cx.notify();
+                })
+            },
+        );
         Some(
             h_flex()
                 .flex_none()
@@ -7493,11 +7480,11 @@ impl Render for WorkspaceView {
         let remote_banner =
             self.store
                 .read(cx)
-                .remote()
+                .computer()
                 .and_then(|host| match &self.store.read(cx).conn {
                     ConnState::Connected => None,
                     ConnState::Connecting => Some((format!("Connecting to {host}…"), None)),
-                    ConnState::Disconnected(why) => Some((why.clone(), Some(host.to_owned()))),
+                    ConnState::Disconnected(why) => Some((why.clone(), Some(host))),
                 });
 
         let header_title = selected.as_ref().and_then(|t| {

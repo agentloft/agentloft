@@ -427,7 +427,12 @@ pub fn local_store(cx: &mut App) -> Option<Entity<AppStore>> {
 fn new_store(remote: Option<String>, cx: &mut App) -> Option<Entity<AppStore>> {
     let env = cx.try_global::<AppEnv>()?;
     let (runtime, paths) = (env.runtime.clone(), env.paths.clone());
-    Some(cx.new(|cx| AppStore::new(runtime, paths, remote, cx)))
+    let called = remote.as_deref().and_then(|h| crate::remote::called(h, cx));
+    Some(cx.new(|cx| {
+        let mut store = AppStore::new(runtime, paths, remote, cx);
+        store.set_called(called, cx);
+        store
+    }))
 }
 
 /// How the connection to SSH host `host` is doing, if there is one.
@@ -438,12 +443,30 @@ pub fn connection(host: &str, cx: &App) -> Option<ConnState> {
     Some(store.read(cx).conn.clone())
 }
 
-/// What `host` is called, once connected to.
+/// What `host` is called: the name given to it, or once connected its own.
 pub fn computer_name(host: &str, cx: &App) -> Option<String> {
-    stores(cx)
-        .iter()
-        .find(|s| s.read(cx).remote() == Some(host))
-        .and_then(|s| s.read(cx).computer())
+    crate::remote::called(host, cx).or_else(|| {
+        stores(cx)
+            .iter()
+            .find(|s| s.read(cx).remote() == Some(host))
+            .and_then(|s| s.read(cx).computer())
+            // Its address isn't a name.
+            .filter(|name| !host.ends_with(name.as_str()))
+    })
+}
+
+/// Call `host` `name` from now on, everywhere it is shown (empty: by its own
+/// name again).
+pub fn rename_computer(host: &str, name: &str, cx: &mut App) {
+    crate::remote::call(host, name, cx);
+    let called = crate::remote::called(host, cx);
+    for store in stores(cx) {
+        if store.read(cx).remote() == Some(host) {
+            store.update(cx, |s, cx| s.set_called(called.clone(), cx));
+        }
+    }
+    refresh_all(cx);
+    cx.defer(crate::settings::refresh);
 }
 
 /// Do `f` with every window's computers.

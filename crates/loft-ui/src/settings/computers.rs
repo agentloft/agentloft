@@ -278,14 +278,14 @@ impl SettingsView {
     ) -> AnyElement {
         use crate::store::ConnState;
         let conn = crate::windows::connection(host, cx);
-        let name = crate::windows::computer_name(host, cx).filter(|name| !host.ends_with(name));
+        let name = crate::windows::computer_name(host, cx);
         let (color, doing) = match &conn {
             None => (p.muted_foreground, None),
             Some(ConnState::Connecting) => (p.warning, Some("Connecting…".to_owned())),
             Some(ConnState::Connected) => (p.success, Some("Connected".to_owned())),
             Some(ConnState::Disconnected(why)) => (p.danger, Some(why.clone())),
         };
-        // Its own name first, once known, then what was typed for it.
+        // Its name first, given or its own, then what was typed for it.
         let title = name.clone().unwrap_or_else(|| host.to_owned());
         let detail = match (&name, doing) {
             (Some(_), Some(doing)) => Some(format!("{host} · {doing}")),
@@ -293,6 +293,7 @@ impl SettingsView {
         };
         let open = conn.is_some();
         let (connect, forget, disconnect) = (host.to_owned(), host.to_owned(), host.to_owned());
+        let rename = host.to_owned();
         h_flex()
             .py_2p5()
             .gap_3()
@@ -313,6 +314,18 @@ impl SettingsView {
                         div().text_xs().text_color(p.muted_foreground).child(detail)
                     })),
             )
+            .when(open || recent, |d| {
+                d.child(
+                    Button::new(SharedString::from(format!("computers-rename-{host}")))
+                        .small()
+                        .ghost()
+                        .label("Rename")
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            crate::remote::rename(rename.clone(), window, cx)
+                        }),
+                )
+            })
             .when(open, |d| {
                 d.child(
                     Button::new(SharedString::from(format!("computers-disconnect-{host}")))

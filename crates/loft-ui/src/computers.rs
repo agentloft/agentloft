@@ -8,11 +8,16 @@
 //! the front (`StoreEvent::Front`); what the sidebar looked like goes along,
 //! so only the conversation seems to change.
 
+use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, ConnState, StoreEvent};
+use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Window, div,
+    App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 
 /// What a workspace window holds.
@@ -168,6 +173,67 @@ impl Computers {
             .update(cx, |view, cx| view.come_to_front(look, window, cx));
         cx.notify();
     }
+}
+
+/// A row of the computers in `stores`, `shown` picked; a click on another
+/// calls `pick` with its place among them.
+pub(crate) fn tabs(
+    id: &'static str,
+    stores: &[Entity<AppStore>],
+    shown: &Entity<AppStore>,
+    p: &Palette,
+    cx: &App,
+    pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let pick = std::rc::Rc::new(pick);
+    let mut tabs = h_flex()
+        .min_w_0()
+        .flex_wrap()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(p.muted);
+    for (ix, store) in stores.iter().enumerate() {
+        let active = store == shown;
+        let store = store.read(cx);
+        let (icon, name) = match store.computer() {
+            None => (IconName::Laptop, "This computer".to_owned()),
+            Some(name) if matches!(store.conn, ConnState::Disconnected(_)) => {
+                (IconName::ServerOff, name)
+            }
+            Some(name) => (IconName::Server, name),
+        };
+        let pick = pick.clone();
+        tabs = tabs.child(
+            h_flex()
+                .id((id, ix))
+                .gap_1p5()
+                .items_center()
+                .px_2p5()
+                .py(px(4.))
+                .rounded(px(6.))
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(p.background)
+                        .text_color(p.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |d| {
+                    d.text_color(p.muted_foreground)
+                        .hover(|d| d.text_color(p.foreground))
+                })
+                .child(Icon::new(icon).xsmall())
+                .child(div().max_w(px(200.)).truncate().child(name))
+                .claims_press()
+                .on_click(move |_, window, cx| {
+                    if !active {
+                        pick(ix, window, cx)
+                    }
+                }),
+        );
+    }
+    tabs
 }
 
 impl Render for Computers {

@@ -624,6 +624,8 @@ pub struct AppStore {
     paths: Paths,
     /// The SSH host whose Agentloft this is; `None` for this computer's own.
     remote: Option<String>,
+    /// The name the person gave that computer (`remote::called`).
+    called: Option<String>,
     /// Its window shows this computer now, rather than another of the
     /// window's computers (`computers.rs`).
     in_front: bool,
@@ -799,6 +801,7 @@ impl AppStore {
             failures: 0,
             attempt: 0,
             there: None,
+            called: None,
             client: None,
             conn: ConnState::Connecting,
             workspace: WorkspaceModel::default(),
@@ -2258,12 +2261,22 @@ impl AppStore {
         self.remote.as_deref()
     }
 
-    /// What to call the computer this is, if it isn't this one: its own
-    /// name, or until that is known (and from an older Agentloft) its host.
+    /// What to call the computer this is, if it isn't this one: the name the
+    /// person gave it, else its own, or until that is known (and from an
+    /// older Agentloft) its host.
     pub fn computer(&self) -> Option<String> {
         let host = self.remote.as_deref()?;
+        if let Some(called) = &self.called {
+            return Some(called.clone());
+        }
         let name = self.there.as_ref().and_then(|there| there.name.clone());
         Some(name.unwrap_or_else(|| host.rsplit('@').next().unwrap_or(host).to_owned()))
+    }
+
+    /// Call this computer `name` (`None`: by its own name).
+    pub(crate) fn set_called(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.called = name;
+        cx.notify();
     }
 
     pub fn is_in_front(&self) -> bool {

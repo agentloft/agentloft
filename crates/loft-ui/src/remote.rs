@@ -9,17 +9,24 @@
 
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{IndexPath, WindowExt as _};
 use gpui_kit::{
     App, AppContext as _, InteractiveElement as _, IntoElement as _, ParentElement as _,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
 /// Hosts connected to before, most recent first.
 const MOST_RECENT: usize = 12;
+
+/// Characters in a computer's name.
+const LONGEST_NAME: usize = 40;
 
 fn recent_file(cx: &App) -> Option<std::path::PathBuf> {
     cx.try_global::<crate::windows::AppEnv>()
@@ -50,6 +57,102 @@ pub fn forget(host: &str, cx: &App) {
     let mut hosts = recent(cx);
     hosts.retain(|h| h != host);
     save(&hosts, cx);
+}
+
+fn names_file(cx: &App) -> Option<std::path::PathBuf> {
+    cx.try_global::<crate::windows::AppEnv>()
+        .map(|env| env.paths.home.join("ui-computer-names.json"))
+}
+
+/// The names the person gave computers, by host.
+fn names(cx: &App) -> BTreeMap<String, String> {
+    if crate::host::IS_WEB {
+        return BTreeMap::new();
+    }
+    names_file(cx)
+        .and_then(|file| crate::host::read(&file).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// The name the person gave `host`.
+pub fn called(host: &str, cx: &App) -> Option<String> {
+    names(cx).remove(host)
+}
+
+/// Keep `name` for `host`; an empty one takes its name away. The rest of the
+/// app hears of it through `windows::rename_computer`.
+pub(crate) fn call(host: &str, name: &str, cx: &App) {
+    let mut names = names(cx);
+    match tidy_name(name) {
+        Some(name) => names.insert(host.to_owned(), name),
+        None => names.remove(host),
+    };
+    if let (Some(file), Ok(json)) = (names_file(cx), serde_json::to_vec_pretty(&names)) {
+        let _ = crate::host::write(&file, &json);
+    }
+}
+
+/// A typed name on one line and of a length that fits a sidebar row.
+fn tidy_name(name: &str) -> Option<String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(LONGEST_NAME).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Ask what to call `host`.
+pub fn rename(host: String, window: &mut Window, cx: &mut App) {
+    let now = crate::windows::computer_name(&host, cx).unwrap_or_default();
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Name")
+            .default_value(now)
+    });
+    let focus = input.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let p = Palette::of(cx);
+        let (host, typed) = (host.clone(), input.clone());
+        dialog
+            .centered()
+            .w(crate::theme::dialog_width(window, 400.))
+            .title("Name this computer")
+            .child(
+                gpui_kit::component::v_flex()
+                    .gap_2()
+                    // Room for the field's focus ring.
+                    .pt_1()
+                    .child(Input::new(&input))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(format!(
+                                "What Agentloft calls {host} here. Leave it empty for its own name."
+                            )),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new()
+                            .child(Button::new("cancel").cursor_pointer().label("Cancel")),
+                    )
+                    .child(
+                        DialogAction::new()
+                            .child(Button::new("ok").cursor_pointer().primary().label("Save")),
+                    ),
+            )
+            // Enter in the field saves too.
+            .on_ok(move |_, _, cx| {
+                let name = typed.read(cx).value().to_string();
+                let host = host.clone();
+                // Not from within this window's update: it redraws them all.
+                cx.defer(move |cx| crate::windows::rename_computer(&host, &name, cx));
+                true
+            })
+    });
+    focus.update(cx, |s, cx| s.focus(window, cx));
 }
 
 fn connected_file(cx: &App) -> Option<std::path::PathBuf> {
@@ -191,15 +294,41 @@ fn expand_glob(path: &Path) -> Vec<std::path::PathBuf> {
 #[derive(Clone)]
 struct Row {
     host: String,
+    /// The name given to it.
+    name: Option<String>,
     detail: String,
     icon: IconName,
     recent: bool,
 }
 
-fn rows(query: &str, recent: &[String], configured: &[String]) -> Vec<Row> {
+fn rows(
+    query: &str,
+    recent: &[String],
+    configured: &[String],
+    names: &BTreeMap<String, String>,
+) -> Vec<Row> {
     let typed = query.trim();
     let needle = typed.to_lowercase();
-    let matches = |h: &str| needle.is_empty() || h.to_lowercase().contains(&needle);
+    let matches = |h: &str| {
+        needle.is_empty()
+            || h.to_lowercase().contains(&needle)
+            || names
+                .get(h)
+                .is_some_and(|name| name.to_lowercase().contains(&needle))
+    };
+    let row = |host: &String, how: &str, icon: IconName, recent: bool| {
+        let name = names.get(host).cloned();
+        Row {
+            host: host.clone(),
+            detail: match &name {
+                Some(_) => format!("{host} · {how}"),
+                None => how.to_owned(),
+            },
+            name,
+            icon,
+            recent,
+        }
+    };
     let mut rows = Vec::new();
     if !typed.is_empty()
         && loft_client::valid_destination(typed)
@@ -207,29 +336,20 @@ fn rows(query: &str, recent: &[String], configured: &[String]) -> Vec<Row> {
     {
         rows.push(Row {
             host: typed.to_owned(),
+            name: None,
             detail: "Connect over SSH".into(),
             icon: IconName::ArrowRight,
             recent: false,
         });
     }
     for host in recent.iter().filter(|h| matches(h)) {
-        rows.push(Row {
-            host: host.clone(),
-            detail: "Connected before".into(),
-            icon: IconName::Clock,
-            recent: true,
-        });
+        rows.push(row(host, "Connected before", IconName::Clock, true));
     }
     for host in configured
         .iter()
         .filter(|h| matches(h) && !recent.contains(h))
     {
-        rows.push(Row {
-            host: host.clone(),
-            detail: "From ~/.ssh/config".into(),
-            icon: IconName::Server,
-            recent: false,
-        });
+        rows.push(row(host, "From ~/.ssh/config", IconName::Server, false));
     }
     rows
 }
@@ -241,7 +361,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let focus = state.clone();
     window.open_dialog(cx, move |dialog, window, cx| {
         let query = state.read(cx).query(cx).to_string();
-        let rows = Rc::new(rows(&query, &recent(cx), &configured));
+        let rows = Rc::new(rows(&query, &recent(cx), &configured, &names(cx)));
         let p = Palette::of(cx);
         let pick = {
             let rows = rows.clone();
@@ -340,7 +460,11 @@ fn render_row(row: &Row, p: &Palette) -> gpui_kit::AnyElement {
             gpui_kit::component::v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().child(row.host.clone()))
+                .child(
+                    div()
+                        .truncate()
+                        .child(row.name.clone().unwrap_or_else(|| row.host.clone())),
+                )
                 .child(
                     div()
                         .truncate()
@@ -381,22 +505,34 @@ mod tests {
     fn typed_hosts_come_first_then_recent_then_configured() {
         let recent = vec!["mini".to_owned()];
         let configured = vec!["mini".to_owned(), "box".to_owned()];
-        let all: Vec<_> = rows("", &recent, &configured)
+        let names = BTreeMap::from([("box".to_owned(), "Gaming PC".to_owned())]);
+        let all: Vec<_> = rows("", &recent, &configured, &names)
             .into_iter()
             .map(|r| r.host)
             .collect();
         assert_eq!(all, ["mini", "box"]);
-        let typed: Vec<_> = rows("me@new", &recent, &configured)
+        let typed: Vec<_> = rows("me@new", &recent, &configured, &names)
             .into_iter()
             .map(|r| r.host)
             .collect();
         assert_eq!(typed, ["me@new"]);
         // Something that isn't a host is never offered.
-        assert!(rows("-oProxyCommand=x", &recent, &configured).is_empty());
-        let filtered: Vec<_> = rows("bo", &recent, &configured)
+        assert!(rows("-oProxyCommand=x", &recent, &configured, &names).is_empty());
+        let filtered: Vec<_> = rows("bo", &recent, &configured, &names)
             .into_iter()
             .map(|r| r.host)
             .collect();
         assert_eq!(filtered, ["bo", "box"]);
+        // By the name given to it too.
+        let named = rows("gaming", &recent, &configured, &names);
+        assert_eq!(named[1].host, "box");
+        assert_eq!(named[1].detail, "box · From ~/.ssh/config");
+    }
+
+    #[test]
+    fn a_name_is_one_short_line() {
+        assert_eq!(tidy_name("  Gaming \n PC "), Some("Gaming PC".to_owned()));
+        assert_eq!(tidy_name(" \t"), None);
+        assert_eq!(tidy_name(&"x".repeat(99)).unwrap().len(), LONGEST_NAME);
     }
 }
