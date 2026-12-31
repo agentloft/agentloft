@@ -8,12 +8,11 @@
 use gpui_kit::base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 use gpui_kit::{
     AnyElement, App, Bounds, BoxShadow, CursorStyle, Div, Element, ElementId, Font, FontStyle,
-    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, Image, ImageSource,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, ObjectFit,
-    ParentElement as _, PathBuilder, Pixels, Point, Rgba, SharedString,
-    StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledImage as _, StyledText,
-    TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, img, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder as _, px,
+    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, Image, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, ObjectFit, ParentElement as _, PathBuilder,
+    Pixels, Point, Rgba, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
+    Styled as _, StyledImage as _, StyledText, TextAlign, TextRun, UnderlineStyle, Window, canvas,
+    div, fill, img, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px,
 };
 use loft_docs::scene::{
     Align, Anchor, Color, Dash, Fill, Geometry, LineSpacing, Paragraph, PathCmd, Picture, Run,
@@ -390,7 +389,7 @@ fn draw(scene: &Scene, (sw, sh): (f32, f32), scale: f32, images: &Images, fonts:
         },
         Fill::Image(name) => match images.get(name) {
             Some(image) => root.child(
-                img(ImageSource::Image(image.clone()))
+                img(crate::pictures::image(image.clone(), None))
                     .absolute()
                     .top_0()
                     .left_0()
@@ -888,7 +887,7 @@ fn shape_el(shape: &Shape, scale: f32, images: &Images, fonts: &Fonts) -> AnyEle
                     }
                     Fill::Image(name) => match images.get(name) {
                         Some(image) => el.child(
-                            img(ImageSource::Image(image.clone()))
+                            img(crate::pictures::image(image.clone(), None))
                                 .absolute()
                                 .top_0()
                                 .left_0()
@@ -947,7 +946,7 @@ fn picture_el(picture: &Picture, image: Arc<Image>, (w, h): (f32, f32), radius: 
     let cropped = l > 0. || t > 0. || r > 0. || b > 0.;
     if !cropped {
         return div().size_full().child(
-            img(ImageSource::Image(image))
+            img(crate::pictures::image(image, None))
                 .size_full()
                 .rounded(px(radius))
                 .object_fit(ObjectFit::Fill),
@@ -956,7 +955,7 @@ fn picture_el(picture: &Picture, image: Arc<Image>, (w, h): (f32, f32), radius: 
     // Show the kept part: the whole image is that much larger than the frame.
     let (iw, ih) = (w / (1. - l - r).max(0.05), h / (1. - t - b).max(0.05));
     div().size_full().overflow_hidden().child(
-        img(ImageSource::Image(image))
+        img(crate::pictures::image(image, None))
             .absolute()
             .left(px(-l * iw))
             .top(px(-t * ih))
@@ -1690,7 +1689,7 @@ fn turned_text(
         -lh / 2. + top,
     );
     Some(
-        img(ImageSource::Image(turned_picture(svg)))
+        img(crate::pictures::image(turned_picture(svg), None))
             .absolute()
             .left(px((w - bw) / 2. * scale))
             .top(px((h - bh) / 2. * scale))

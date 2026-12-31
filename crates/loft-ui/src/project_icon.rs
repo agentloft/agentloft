@@ -106,7 +106,7 @@ pub fn color(name: &str) -> Hsla {
 
 /// The project's icon, `size` points square.
 pub fn badge(project: &loft_protocol::Project, size: f32, p: &Palette) -> AnyElement {
-    match crate::host::project_icon(project) {
+    match crate::host::project_icon(project, gpui_kit::size(px(size), px(size))) {
         Some(source) => div()
             .size(px(size))
             .flex_none()

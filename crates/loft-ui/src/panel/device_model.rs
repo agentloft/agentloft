@@ -198,8 +198,9 @@ impl Model3d {
 
     /// Free the model's picture (its texture).
     pub(super) fn release(&mut self, cx: &mut gpui_kit::App) {
+        // Once no window is being drawn: the one that is would keep it.
         if let Some(old) = self.image.take() {
-            cx.drop_image(old, None);
+            cx.defer(move |cx| cx.drop_image(old, None));
         }
         self.drawn = None;
         self.scene = None;

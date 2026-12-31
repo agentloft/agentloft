@@ -1065,7 +1065,7 @@ impl Render for FileViewer {
                     .justify_center()
                     .bg(p.muted)
                     .child(
-                        img(image.clone())
+                        img(crate::pictures::image(image.clone(), None))
                             .max_w_full()
                             .max_h_full()
                             .object_fit(ObjectFit::Contain),

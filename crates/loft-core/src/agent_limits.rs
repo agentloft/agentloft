@@ -120,7 +120,7 @@ impl Core {
         }
         // Only the person's own messages grant: an agent's text naming a
         // thread grants nothing.
-        let items = self.with_store(|s| s.items(from))?;
+        let items = self.with_store(|s| s.messages(from))?;
         let named = items
             .iter()
             .filter_map(|i| match &i.body {

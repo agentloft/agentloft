@@ -1757,8 +1757,8 @@ fn resolver(
     move |uri: &SharedUri| {
         let key = uri.as_ref().trim_start_matches("./");
         match images.get(key) {
-            Some(img) => ImageSource::Image(img.clone()),
-            None => ImageSource::from(uri.clone()),
+            Some(img) => crate::pictures::image(img.clone(), None),
+            None => crate::pictures::web(uri, None),
         }
     }
 }

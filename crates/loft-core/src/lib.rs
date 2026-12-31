@@ -680,7 +680,7 @@ impl Core {
         thread_id: &ThreadId,
         turn_id: &loft_protocol::TurnId,
     ) -> CoreResult<(String, Vec<loft_protocol::AttachmentRef>)> {
-        let items = self.with_store(|s| s.items(thread_id))?;
+        let items = self.with_store(|s| s.messages(thread_id))?;
         let mut texts = Vec::new();
         let mut images = Vec::new();
         for item in items {
@@ -3588,17 +3588,33 @@ pub(crate) fn session_env(
     env
 }
 
-/// Load a thread's item page without deserializing off-page subagent items.
+/// A page of a thread (see [`item_pages`]), reading only what is in it.
 fn load_item_page(
     s: &Store,
     id: &ThreadId,
     before: Option<u64>,
 ) -> anyhow::Result<item_pages::Page> {
     if before.is_none() && s.items_count(id)? <= item_pages::WHOLE_UP_TO {
-        return Ok(item_pages::page(s.items(id)?, None));
+        return Ok(item_pages::Page {
+            items: s.items(id)?,
+            ..Default::default()
+        });
     }
-    let top = s.top_level_items(id)?;
-    let mut page = item_pages::page_trimmed(top, before);
+    let (items, older) =
+        s.latest_top_level_items(id, before.unwrap_or(u64::MAX), item_pages::takes)?;
+    let outline = match items.first() {
+        Some(first) if older && before.is_none() => {
+            let mut earlier = s.messages(id)?;
+            earlier.retain(|i| i.parent_id.is_none() && i.ordinal < first.ordinal);
+            item_pages::outline(&earlier.iter().collect::<Vec<_>>())
+        }
+        _ => Vec::new(),
+    };
+    let mut page = item_pages::Page {
+        items,
+        older,
+        outline,
+    };
     let shown: std::collections::HashSet<ItemId> =
         page.items.iter().map(|i| i.id.clone()).collect();
     if !shown.is_empty() {

@@ -18,6 +18,7 @@
 //! Views call these functions and never ask which of the two they are on,
 //! except to hide what the browser can't do ([`IS_WEB`]).
 
+use gpui_kit::{Pixels, Size};
 use loft_config::{Config, Paths, SettingValue};
 use loft_protocol::ThreadId;
 use std::path::{Path, PathBuf};
@@ -40,8 +41,13 @@ pub fn load_config(paths: &Paths) -> anyhow::Result<Config> {
 }
 
 /// Something to draw the image at `path` with, right now: the image, or
-/// (in the browser, until it has been fetched) nothing visible.
-pub fn image_or_blank(path: &Path, thread: Option<&ThreadId>) -> gpui_kit::ImageSource {
+/// (in the browser, until it has been fetched) nothing visible. `fit`: the
+/// box it fills, for a thumbnail (see [`crate::pictures`]).
+pub fn image_or_blank(
+    path: &Path,
+    thread: Option<&ThreadId>,
+    fit: Option<Size<Pixels>>,
+) -> gpui_kit::ImageSource {
     /// A 1×1 transparent GIF.
     const BLANK: &[u8] = &[
         0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
@@ -53,7 +59,7 @@ pub fn image_or_blank(path: &Path, thread: Option<&ThreadId>) -> gpui_kit::Image
             gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Gif, BLANK.to_vec()),
         );
     }
-    image(path, thread).unwrap_or_else(|| BLANK_IMAGE.with(|blank| blank.clone().into()))
+    image(path, thread, fit).unwrap_or_else(|| BLANK_IMAGE.with(|blank| blank.clone().into()))
 }
 
 /// Decode a JPEG into what GPUI paints (BGRA), off the main thread where
@@ -243,7 +249,11 @@ mod imp {
     /// window on an SSH host) is fetched from its daemon, and isn't ready
     /// until it has come. (`thread`: whose image it is, and whose folder a
     /// relative path is in.)
-    pub fn image(path: &Path, thread: Option<&ThreadId>) -> Option<gpui_kit::ImageSource> {
+    pub fn image(
+        path: &Path,
+        thread: Option<&ThreadId>,
+        fit: Option<Size<Pixels>>,
+    ) -> Option<gpui_kit::ImageSource> {
         if let Some(thread) = thread
             && let Some(client) = elsewhere::client_of_thread(thread)
         {
@@ -255,9 +265,10 @@ mod imp {
                     thread_id: Some(thread.clone()),
                     offset,
                 }
-            });
+            })
+            .map(|image| crate::pictures::image(image, fit));
         }
-        Some(path.to_path_buf().into())
+        Some(crate::pictures::file(path, fit))
     }
 
     /// Width ÷ height of the image at `path`: read from disk for a local
@@ -273,7 +284,10 @@ mod imp {
     }
 
     /// Something to draw a project's icon with, if it has one.
-    pub fn project_icon(project: &loft_protocol::Project) -> Option<gpui_kit::ImageSource> {
+    pub fn project_icon(
+        project: &loft_protocol::Project,
+        fit: Size<Pixels>,
+    ) -> Option<gpui_kit::ImageSource> {
         if let Some(client) = elsewhere::client_of_project(&project.id) {
             let key = format!(
                 "project-icon\u{0}{}\u{0}{}",
@@ -285,9 +299,10 @@ mod imp {
                 loft_protocol::Request::ProjectIcon {
                     project_id: id.clone(),
                 }
-            });
+            })
+            .map(|image| crate::pictures::image(image, Some(fit)));
         }
-        crate::project_icon::image(project).map(Into::into)
+        crate::project_icon::image(project).map(|path| crate::pictures::file(&path, Some(fit)))
     }
 
     /// Icons may have changed: look again.
@@ -443,14 +458,14 @@ mod imp {
             name: PathBuf,
             client: Option<Client>,
             request: impl Fn(u64) -> Request + 'static,
-        ) -> Option<gpui_kit::ImageSource> {
+        ) -> Option<Arc<gpui_kit::Image>> {
             let cached = with(|e| match e.images.get(&key) {
                 Some(Picture::Ready(image, _, _)) => Some(Some(image.clone())),
                 Some(Picture::Loading | Picture::Missing) => Some(None),
                 None => None,
             });
             if let Some(found) = cached {
-                return found.map(Into::into);
+                return found;
             }
             let (Some(client), Some(app)) = (client, with(|e| e.app.clone())) else {
                 return None;
@@ -868,14 +883,14 @@ mod imp {
         key: String,
         name: PathBuf,
         request: impl Fn(u64) -> Request + 'static,
-    ) -> Option<gpui_kit::ImageSource> {
+    ) -> Option<Arc<gpui_kit::Image>> {
         let cached = with(|h| match h.images.get(&key) {
             Some(Picture::Ready(image, _, _)) => Some(Some(image.clone())),
             Some(Picture::Loading | Picture::Missing) => Some(None),
             None => None,
         });
         if let Some(found) = cached {
-            return found.map(Into::into);
+            return found;
         }
         let (Some(client), Some(app)) = with(|h| (h.client.clone(), h.app.clone())) else {
             return None;
@@ -951,7 +966,11 @@ mod imp {
         None
     }
 
-    pub fn image(path: &Path, thread: Option<&ThreadId>) -> Option<gpui_kit::ImageSource> {
+    pub fn image(
+        path: &Path,
+        thread: Option<&ThreadId>,
+        fit: Option<Size<Pixels>>,
+    ) -> Option<gpui_kit::ImageSource> {
         let key = image_key(path, thread);
         let path_str = path.to_string_lossy().into_owned();
         let thread = thread.cloned();
@@ -960,6 +979,7 @@ mod imp {
             thread_id: thread.clone(),
             offset,
         })
+        .map(|image| crate::pictures::image(image, fit))
     }
 
     /// Width ÷ height of a cached image fetched from the daemon.
@@ -974,7 +994,10 @@ mod imp {
     const PROJECT_ICON: &str = "project-icon\u{0}";
 
     /// A project's icon, found and read by the daemon.
-    pub fn project_icon(project: &loft_protocol::Project) -> Option<gpui_kit::ImageSource> {
+    pub fn project_icon(
+        project: &loft_protocol::Project,
+        fit: Size<Pixels>,
+    ) -> Option<gpui_kit::ImageSource> {
         let key = format!(
             "{PROJECT_ICON}{}\u{0}{}",
             project.id.as_str(),
@@ -984,6 +1007,7 @@ mod imp {
         picture(key, PathBuf::new(), move |_| Request::ProjectIcon {
             project_id: id.clone(),
         })
+        .map(|image| crate::pictures::image(image, Some(fit)))
     }
 
     pub fn forget_project_icons() {

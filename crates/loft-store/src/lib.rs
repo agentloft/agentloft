@@ -126,6 +126,15 @@ const MIGRATIONS: &[&str] = &[
             substr(json_extract(data, '$.workspace.path'), 5))
         WHERE json_extract(data, '$.workspace.path') LIKE '\\?\_:%';
     "#,
+    // 7: a thread's messages without its tool calls (which hold nearly all
+    // of the bytes), and when it last did something without reading it.
+    r#"
+    CREATE INDEX IF NOT EXISTS items_messages
+        ON items(thread_id, ordinal)
+        WHERE json_extract(data, '$.body.kind') IN ('user_message', 'assistant_message');
+    CREATE INDEX IF NOT EXISTS items_updated
+        ON items(thread_id, json_extract(data, '$.updated_at_ms'));
+    "#,
 ];
 
 pub struct Store {
@@ -371,10 +380,41 @@ impl Store {
         Ok(n.max(0) as usize)
     }
 
-    pub fn top_level_items(&self, thread: &ThreadId) -> Result<Vec<Item>> {
-        self.query_data(
+    /// The thread's own items (no subagent's) before `before`, from the
+    /// newest back for as long as `take` wants them. In timeline order, and
+    /// whether any were left.
+    pub fn latest_top_level_items(
+        &self,
+        thread: &ThreadId,
+        before: u64,
+        mut take: impl FnMut(&[Item], &Item) -> bool,
+    ) -> Result<(Vec<Item>, bool)> {
+        let mut stmt = self.conn.prepare_cached(
             "SELECT data FROM items
-             WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') IS NULL
+             WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') IS NULL AND ordinal < ?2
+             ORDER BY ordinal DESC",
+        )?;
+        let before = i64::try_from(before).unwrap_or(i64::MAX);
+        let mut rows = stmt.query(params![thread.as_str(), before])?;
+        let (mut items, mut left) = (Vec::new(), false);
+        while let Some(row) = rows.next()? {
+            let item: Item = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+            if !take(&items, &item) {
+                left = true;
+                break;
+            }
+            items.push(item);
+        }
+        items.reverse();
+        Ok((items, left))
+    }
+
+    /// A thread's messages (yours, its agent's and its subagents'), without
+    /// reading its tool calls.
+    pub fn messages(&self, thread: &ThreadId) -> Result<Vec<Item>> {
+        self.query_data(
+            "SELECT data FROM items WHERE thread_id = ?1
+               AND json_extract(data, '$.body.kind') IN ('user_message', 'assistant_message')
              ORDER BY ordinal",
             [thread.as_str()],
         )
@@ -429,16 +469,18 @@ impl Store {
             .transpose()
     }
 
-    /// A thread's items from the newest back, one at a time, until `pick`
+    /// A thread's messages from the newest back, one at a time, until `pick`
     /// takes one: "the last …" without reading the whole thread.
-    pub fn find_item_newest_first<T>(
+    pub fn find_message_newest_first<T>(
         &self,
         thread: &ThreadId,
         mut pick: impl FnMut(Item) -> Option<T>,
     ) -> Result<Option<T>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal DESC")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT data FROM items WHERE thread_id = ?1
+               AND json_extract(data, '$.body.kind') IN ('user_message', 'assistant_message')
+             ORDER BY ordinal DESC",
+        )?;
         let mut rows = stmt.query([thread.as_str()])?;
         while let Some(row) = rows.next()? {
             let item: Item = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
@@ -874,6 +916,46 @@ mod tests {
         assert_eq!(store.project_by_path(&p.root_path).unwrap(), Some(p));
         assert_eq!(store.project(&share.id).unwrap(), Some(share));
         assert_eq!(store.threads().unwrap(), [t]);
+    }
+
+    /// What a thread's tool calls hold isn't read to find its messages or
+    /// when it last did something, nor the rest of it for its last page.
+    #[test]
+    fn long_threads_are_read_by_index() {
+        let store = Store::open_in_memory().unwrap();
+        let kind = "json_extract(data, '$.body.kind') IN ('user_message', 'assistant_message')";
+        for (index, sql) in [
+            (
+                "items_messages",
+                format!("SELECT data FROM items WHERE thread_id = 'a' AND {kind} ORDER BY ordinal DESC"),
+            ),
+            (
+                "items_messages",
+                format!("SELECT data FROM items WHERE data LIKE '%a%' AND {kind} ORDER BY thread_id, ordinal"),
+            ),
+            (
+                "items_updated",
+                "SELECT MAX(json_extract(data, '$.updated_at_ms')) FROM items WHERE thread_id = 'a'".into(),
+            ),
+            (
+                "items_parent",
+                "SELECT data FROM items WHERE thread_id = 'a' AND json_extract(data, '$.parent_id') IS NULL
+                 AND ordinal < 5 ORDER BY ordinal DESC".into(),
+            ),
+        ] {
+            let plan: Vec<String> = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                plan.len() == 1 && plan[0].contains(index),
+                "{index}: {plan:?}"
+            );
+        }
     }
 
     fn thread(project: &Project) -> Thread {

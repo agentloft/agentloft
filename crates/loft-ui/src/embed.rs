@@ -194,6 +194,13 @@ impl EmbedView {
                 this.write(cx);
             },
         );
+        // Its last picture's texture goes with it.
+        cx.on_release(|this, cx| {
+            if let Some(still) = this.still.take() {
+                cx.defer(move |cx| cx.drop_image(still, None));
+            }
+        })
+        .detach();
         Self {
             store,
             thread,

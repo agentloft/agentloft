@@ -352,7 +352,14 @@ pub fn strip(
                 .on_click(move |_, window, cx| {
                     crate::image_preview::open(open_pic.clone(), window, cx)
                 })
-                .child(img(preview).size_full().object_fit(ObjectFit::Cover))
+                .child(
+                    img(crate::pictures::image(
+                        preview,
+                        Some(gpui_kit::size(px(56.), px(56.))),
+                    ))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+                )
                 .child(remove)
                 .context_menu(crate::image_preview::menu(pic)),
         );

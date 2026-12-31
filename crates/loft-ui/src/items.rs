@@ -42,12 +42,13 @@ pub(crate) fn local_image_path(raw: &str, cwd: &str) -> Option<std::path::PathBu
 pub(crate) fn local_images(
     cwd: String,
     thread: Option<loft_protocol::ThreadId>,
+    fit: Option<gpui_kit::Size<gpui_kit::Pixels>>,
 ) -> impl Fn(&gpui_kit::SharedUri) -> gpui_kit::ImageSource + Send + Sync + 'static {
     move |uri: &gpui_kit::SharedUri| match local_image_path(uri.as_ref(), &cwd) {
         // From this computer's disk, or through the daemon in a browser or
         // for another computer's thread.
-        Some(path) => crate::host::image_or_blank(&path, thread.as_ref()),
-        None => gpui_kit::ImageSource::from(uri.clone()),
+        Some(path) => crate::host::image_or_blank(&path, thread.as_ref(), fit),
+        None => crate::pictures::web(uri, fit),
     }
 }
 
@@ -166,7 +167,7 @@ pub(crate) fn reply_text_view(
                 _ => crate::file_links::open_outside(url, cx),
             }
         })
-        .image_source(local_images(cwd, source_thread))
+        .image_source(local_images(cwd, source_thread, None))
         .markdown_block_parser(|node, _| {
             let image = reply_image_block(node)?;
             let markdown = format!("![{}]({})", image.alt, image.src);
@@ -212,13 +213,16 @@ pub(crate) fn reply_text_view(
                     let ratio = local_image_path(&image.src, &render_cwd)
                         .and_then(|path| crate::host::image_ratio(&path, image_thread.as_ref()))
                         .unwrap_or(1.);
-                    gpui_kit::img(local_images(render_cwd.clone(), image_thread.clone())(
-                        &gpui_kit::SharedUri::from(image.src.clone()),
-                    ))
-                    .w(px(w))
-                    .max_w_full()
-                    .h(px(w / ratio))
-                    .object_fit(gpui_kit::ObjectFit::Contain)
+                    // (The width it has in a wide enough window: a narrower
+                    // one doesn't make another thumbnail at every step.)
+                    let widest = px(REPLY_IMAGE_WIDTH as f32);
+                    let fit = gpui_kit::size(widest, widest / ratio);
+                    let source = local_images(render_cwd.clone(), image_thread.clone(), Some(fit));
+                    gpui_kit::img(source(&gpui_kit::SharedUri::from(image.src.clone())))
+                        .w(px(w))
+                        .max_w_full()
+                        .h(px(w / ratio))
+                        .object_fit(gpui_kit::ObjectFit::Contain)
                 });
             match local_image_path(&image.src, &render_cwd) {
                 Some(path) => {
@@ -900,6 +904,7 @@ fn render_item_spaced(
                             gpui_kit::img(crate::host::image_or_blank(
                                 &path,
                                 Some(&item.thread_id),
+                                Some(gpui_kit::size(px(120.), px(120.))),
                             ))
                             .size_full()
                             .object_fit(gpui_kit::ObjectFit::Cover),
@@ -1629,6 +1634,7 @@ fn render_queued(
                     gpui_kit::img(crate::host::image_or_blank(
                         std::path::Path::new(&image.path),
                         Some(thread_id),
+                        Some(gpui_kit::size(px(44.), px(44.))),
                     ))
                     .size_full()
                     .object_fit(gpui_kit::ObjectFit::Cover),

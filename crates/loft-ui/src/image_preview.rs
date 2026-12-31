@@ -78,11 +78,12 @@ impl Pic {
         }
     }
 
-    fn element(&self) -> gpui_kit::Img {
+    /// `fit`: the box it fills, for a thumbnail.
+    fn element(&self, fit: Option<gpui_kit::Size<gpui_kit::Pixels>>) -> gpui_kit::Img {
         match self {
-            Pic::Loaded { image, .. } => img(image.clone()),
+            Pic::Loaded { image, .. } => img(crate::pictures::image(image.clone(), fit)),
             Pic::File { path, thread, .. } => {
-                img(crate::host::image_or_blank(path, thread.as_ref()))
+                img(crate::host::image_or_blank(path, thread.as_ref(), fit))
             }
         }
     }
@@ -416,7 +417,7 @@ impl Gallery {
                 .h(px(h)),
             None => div().absolute().inset_0(),
         }
-        .child(pic.element().size_full().object_fit(ObjectFit::Contain));
+        .child(pic.element(None).size_full().object_fit(ObjectFit::Contain));
         let zoomed = self.zoom > 1.;
         let grabbing = self.drag.is_some();
         let many = self.pics.len() > 1;
@@ -507,7 +508,11 @@ impl Gallery {
                     .when(!current, |d| d.opacity(0.7).hover(|d| d.opacity(1.)))
                     .cursor_pointer()
                     .claims_press()
-                    .child(pic.element().size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        pic.element(Some(gpui_kit::size(px(w), px(STRIP_HEIGHT))))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.show(ix, cx))),
             );
         }
@@ -705,7 +710,11 @@ pub fn strip(id: impl Into<SharedString>, pics: Vec<Pic>, p: &Palette) -> AnyEle
                 .bg(p.muted)
                 .cursor_pointer()
                 .hover(|d| d.border_color(p.muted_foreground))
-                .child(pic.element().size_full().object_fit(ObjectFit::Cover))
+                .child(
+                    pic.element(Some(gpui_kit::size(px(w), px(HEIGHT))))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
                 .when(last, |d| {
                     d.child(
                         div()

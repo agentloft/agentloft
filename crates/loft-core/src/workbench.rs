@@ -647,7 +647,7 @@ impl Core {
         // the items are not read whole: only back to the latest answer.
         let (thread, turns, reply, last_activity) = self.with_store(|s| {
             // The latest answer: the last top-level agent message.
-            let reply = s.find_item_newest_first(id, |i| match i.body {
+            let reply = s.find_message_newest_first(id, |i| match i.body {
                 ItemBody::AssistantMessage { text }
                     if i.parent_id.is_none() && !text.trim().is_empty() =>
                 {

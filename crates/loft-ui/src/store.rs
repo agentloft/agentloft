@@ -624,6 +624,8 @@ pub struct AppStore {
     paths: Paths,
     /// The SSH host whose Agentloft this is; `None` for this computer's own.
     remote: Option<String>,
+    /// The chats folder, and where it really is (see [`Self::is_chats`]).
+    chats_canonical: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>>,
     /// The name the person gave that computer (`remote::called`).
     called: Option<String>,
     /// Its window shows this computer now, rather than another of the
@@ -798,6 +800,7 @@ impl AppStore {
             paths,
             remote,
             in_front: true,
+            chats_canonical: Default::default(),
             failures: 0,
             attempt: 0,
             there: None,
@@ -2589,13 +2592,20 @@ impl AppStore {
     /// is Agentloft's chats folder.
     pub fn is_chats(&self, project: &loft_protocol::Project) -> bool {
         let dir = self.daemon_paths().chats_dir();
-        let canonical = if self.remote.is_some() {
-            dir.clone()
-        } else {
-            loft_config::canonicalize(&dir).unwrap_or(dir.clone())
-        };
-        std::path::Path::new(&project.root_path) == dir
-            || std::path::Path::new(&project.root_path) == canonical
+        let root = std::path::Path::new(&project.root_path);
+        if root == dir {
+            return true;
+        }
+        if self.remote.is_some() {
+            return false;
+        }
+        // Asked for every project in every frame: the disk is asked once
+        // (and again while the folder isn't there yet).
+        let mut known = self.chats_canonical.borrow_mut();
+        if known.as_ref().is_none_or(|(of, _)| *of != dir) {
+            *known = loft_config::canonicalize(&dir).ok().map(|real| (dir, real));
+        }
+        known.as_ref().is_some_and(|(_, real)| root == real)
     }
 
     /// A chat: a thread without a project (an unsent one is reused).
@@ -3387,6 +3397,9 @@ impl AppStore {
     }
 }
 
+/// How often a reply being written is drawn again (its fade-in's pace).
+const STREAM_EVERY: Duration = Duration::from_millis(33);
+
 /// Drain client events into the store until the connection ends.
 async fn pump(
     this: WeakEntity<AppStore>,
@@ -3774,6 +3787,10 @@ pub struct ThreadState {
     pub cards: Vec<InfoCard>,
     /// Repaints while a turn runs (its elapsed time).
     ticker: Option<gpui_kit::Task<()>>,
+    /// Items streamed into since they were last drawn, and whether to ask
+    /// what paths they name; and the clock that draws them.
+    streamed: HashMap<ItemId, bool>,
+    streaming: Option<gpui_kit::Task<()>>,
     /// When an item last changed: "Thinking…" waits for a quiet moment so
     /// it doesn't blink between back-to-back tool calls.
     last_activity: Option<web_time::Instant>,
@@ -3832,6 +3849,8 @@ impl ThreadState {
             views: HashMap::new(),
             expanded: HashMap::new(),
             ticker: None,
+            streamed: HashMap::new(),
+            streaming: None,
             last_activity: None,
             cards: Vec::new(),
             reveal: None,
@@ -4721,26 +4740,63 @@ impl ThreadState {
         if !model.apply_delta(delta) {
             return;
         }
-        let Some(item) = model.items.iter().find(|i| i.id == delta.item_id) else {
+        // The model has it at once; what is drawn follows a few chunks at a
+        // time. A fast reply comes in hundreds of them a second, and each
+        // one shown is the whole window laid out again.
+        let paths = self.elsewhere && delta.text.contains('`');
+        *self.streamed.entry(delta.item_id.clone()).or_default() |= paths;
+        if self.streaming.is_some() {
             return;
-        };
-        // Borrowed where it lies: a copy of the body for every chunk is the
-        // whole of a reply (or of a command's output, megabytes of it) over
-        // and over as it grows.
-        if let ItemBody::AssistantMessage { text } = &item.body {
-            // `set_text` appends incrementally when the new text extends the old.
-            Self::sync_markdown_text(&mut self.markdown, &item.id, text, cx);
-            // A chunk that may close an inline code span, on a daemon
-            // elsewhere: what is in it might be a file there.
-            if self.elsewhere && delta.text.contains('`') {
-                let (id, text) = (item.id.clone(), text.clone());
-                self.ask_which_are_files(&id, &text, cx);
-            }
         }
-        if let Some(row) = self.row_of_item(&delta.item_id) {
-            self.scroller.update(cx, |s, cx| {
-                s.remeasure_items(row..row + 1, cx);
-            });
+        self.show_streamed(cx);
+        self.streaming = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STREAM_EVERY).await;
+                let more = this.update(cx, |this, cx| {
+                    let more = !this.streamed.is_empty();
+                    if more {
+                        this.show_streamed(cx);
+                    } else {
+                        this.streaming = None;
+                    }
+                    more
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Bring what is drawn up to what has been streamed.
+    fn show_streamed(&mut self, cx: &mut Context<Self>) {
+        for (id, paths) in std::mem::take(&mut self.streamed) {
+            let Some(item) = self
+                .model
+                .as_ref()
+                .and_then(|m| m.items.iter().find(|i| i.id == id))
+            else {
+                continue;
+            };
+            // Borrowed where it lies: a copy of the body for every chunk is
+            // the whole of a reply (or of a command's output, megabytes of
+            // it) over and over as it grows.
+            if let ItemBody::AssistantMessage { text } = &item.body {
+                // `set_text` appends incrementally when the new text extends
+                // the old.
+                Self::sync_markdown_text(&mut self.markdown, &id, text, cx);
+                // A chunk that may close an inline code span, on a daemon
+                // elsewhere: what is in it might be a file there.
+                if paths {
+                    let text = text.clone();
+                    self.ask_which_are_files(&id, &text, cx);
+                }
+            }
+            if let Some(row) = self.row_of_item(&id) {
+                self.scroller.update(cx, |s, cx| {
+                    s.remeasure_items(row..row + 1, cx);
+                });
+            }
         }
         cx.notify();
     }

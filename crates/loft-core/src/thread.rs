@@ -976,12 +976,23 @@ impl ThreadActor {
         if is_slash_command(text) {
             return Ok(None);
         }
-        let (turns, items) = self
-            .core
-            .with_store(|s| Ok((s.turns(&self.thread.id)?, s.items(&self.thread.id)?)))?;
-        if turns.is_empty() {
+        let turns = self.core.with_store(|s| s.turns(&self.thread.id))?;
+        let target = &self.thread.harness;
+        let saved = self.thread.harness_sessions.get(target.as_str());
+        let saved_native = saved
+            .and_then(|s| s.native_session_id.as_ref())
+            .or(self.thread.native_session_id.as_ref());
+        let saved_seen = saved.map(|s| s.last_seen_ordinal).unwrap_or(0);
+        // Nearly always every turn was this harness's, or it has seen what
+        // another did: known without reading the whole conversation, which
+        // can be tens of megabytes.
+        let known = saved_native.map_or(0, |_| saved_seen);
+        if !turns.iter().any(|t| {
+            t.ordinal > known && t.status.is_terminal() && t.harness.as_ref() != Some(target)
+        }) {
             return Ok(None);
         }
+        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
 
         // Latest completed `/clear` turn resets the conversation boundary.
         let clear_turn_ids: HashSet<&TurnId> = items
@@ -1001,13 +1012,6 @@ impl ThreadActor {
             .map(|t| t.ordinal)
             .max()
             .unwrap_or(0);
-
-        let target = &self.thread.harness;
-        let saved = self.thread.harness_sessions.get(target.as_str());
-        let saved_native = saved
-            .and_then(|s| s.native_session_id.as_ref())
-            .or(self.thread.native_session_id.as_ref());
-        let saved_seen = saved.map(|s| s.last_seen_ordinal).unwrap_or(0);
 
         // If `/clear` ran after the target harness last saw this thread, its
         // saved native session still holds pre-clear history: start fresh.
@@ -2920,7 +2924,7 @@ impl ThreadActor {
         }
         let exchange = self.core.with_store(|s| {
             let thread = &self.thread.id;
-            let reply = s.find_item_newest_first(thread, |i| match i.body {
+            let reply = s.find_message_newest_first(thread, |i| match i.body {
                 ItemBody::AssistantMessage { text }
                     if i.parent_id.is_none() && i.turn_id.as_ref() == Some(&turn_id) =>
                 {
@@ -2928,7 +2932,7 @@ impl ThreadActor {
                 }
                 _ => None,
             })?;
-            let prompt = s.find_item_newest_first(thread, |i| match i.body {
+            let prompt = s.find_message_newest_first(thread, |i| match i.body {
                 ItemBody::UserMessage { text, .. } if i.turn_id.as_ref() == Some(&turn_id) => {
                     Some(text)
                 }

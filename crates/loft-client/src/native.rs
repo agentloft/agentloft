@@ -232,13 +232,15 @@ pub async fn connect_or_spawn(
         }
     }
     spawn_daemon(paths, daemon_bin)?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // Its first start after an update may have a large database to bring up to
+    // date first.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut wait_ms = 5u64;
     loop {
         match Client::connect_with(&socket, kind, build, capabilities).await {
             Ok(conn) => return Ok(conn),
             Err(err) if tokio::time::Instant::now() >= deadline => {
-                return Err(err).context("agentloftd did not come up within 10s");
+                return Err(err).context("agentloftd did not come up within 30s");
             }
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;

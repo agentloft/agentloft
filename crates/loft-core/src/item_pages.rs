@@ -23,12 +23,20 @@ pub(crate) struct Page {
     pub outline: Vec<TurnOutline>,
 }
 
+/// Whether a page that has `have` (from the newest back) takes `next` too:
+/// it is filled with whole turns, runs of items of one turn (or of none).
+pub(crate) fn takes(have: &[Item], next: &Item) -> bool {
+    have.len() < PAGE_ITEMS || have.last().is_some_and(|last| last.turn_id == next.turn_id)
+}
+
 /// What a client gets of `items` (in timeline order): the top-level items
 /// of whole turns before `before` (an ordinal; the newest when `None`), a
 /// page's worth, and of each subagent among them its latest steps (what
 /// its row shows: its current step, its last words, when it last moved).
 /// Also whether earlier turns are left, and (for the first page) their
-/// outline.
+/// outline. (`load_item_page` gives the same without reading everything;
+/// this is what it is checked against.)
+#[cfg(test)]
 pub(crate) fn page(items: Vec<Item>, before: Option<u64>) -> Page {
     if before.is_none() && items.len() <= WHOLE_UP_TO {
         return Page {
@@ -39,8 +47,7 @@ pub(crate) fn page(items: Vec<Item>, before: Option<u64>) -> Page {
     page_trimmed(items, before)
 }
 
-/// Trim `items` into a single page of whole turns (caller already confirmed
-/// total thread items exceed [`WHOLE_UP_TO`] or `before.is_some()`).
+#[cfg(test)]
 pub(crate) fn page_trimmed(items: Vec<Item>, before: Option<u64>) -> Page {
     let first_page = before.is_none();
     let before = before.unwrap_or(u64::MAX);
@@ -105,7 +112,7 @@ pub(crate) fn page_trimmed(items: Vec<Item>, before: Option<u64>) -> Page {
 
 /// Each message the user sent among `top` (top-level items, in order) and
 /// the start of the agent's last reply in its turn.
-fn outline(top: &[&Item]) -> Vec<TurnOutline> {
+pub(crate) fn outline(top: &[&Item]) -> Vec<TurnOutline> {
     let mut replies: HashMap<_, &str> = HashMap::new();
     for item in top {
         if let ItemBody::AssistantMessage { text } = &item.body {
@@ -323,6 +330,62 @@ mod tests {
         assert_eq!(asks.last().map(String::as_str), Some("ask 9"));
         assert!(page.outline[0].reply.starts_with("answer 0 xxx"));
         assert_eq!(page.outline[0].reply.chars().count(), OUTLINE_REPLY);
+    }
+
+    /// What is read page by page is what trimming the whole thread gives:
+    /// turns of every length, items of no turn, subagents among them.
+    #[test]
+    fn a_page_read_from_the_store_is_the_same() {
+        let thread = ThreadId::new();
+        let (mut items, mut ordinal, mut agent) = (Vec::new(), 0, None);
+        for n in 0..90u64 {
+            let turn = (n % 11 != 5).then(TurnId::new);
+            let ask = ItemBody::UserMessage {
+                text: format!("ask {n}"),
+                attachments: vec![],
+            };
+            for k in 0..=(n * 37 % 61) {
+                let body = match k {
+                    0 => ask.clone(),
+                    _ if (n + k) % 7 == 0 => said(&format!("{n} {k}")),
+                    _ => tool("step"),
+                };
+                let of = agent.clone().filter(|_| k % 3 == 1);
+                let mut item = item(ordinal, turn.as_ref().filter(|_| of.is_none()), None, body);
+                item.parent_id = of;
+                item.thread_id = thread.clone();
+                ordinal += 1;
+                if k == 5 && n % 4 == 0 {
+                    agent = Some(item.id.clone());
+                }
+                items.push(item);
+            }
+        }
+        assert!(items.len() > WHOLE_UP_TO);
+        let mut store = loft_store::Store::open_in_memory().unwrap();
+        let events = items.iter().cloned();
+        store
+            .commit(
+                events
+                    .map(|item| loft_protocol::Event::ItemUpserted { item })
+                    .collect(),
+            )
+            .unwrap();
+        let (mut before, mut pages) = (None, 0);
+        loop {
+            let read = crate::load_item_page(&store, &thread, before).unwrap();
+            assert_eq!(read, page(items.clone(), before), "before {before:?}");
+            pages += 1;
+            if !read.older {
+                break;
+            }
+            before = read
+                .items
+                .iter()
+                .find(|i| i.parent_id.is_none())
+                .map(|i| i.ordinal);
+        }
+        assert!(pages > 3);
     }
 
     #[test]

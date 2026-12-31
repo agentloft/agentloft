@@ -209,6 +209,8 @@ pub struct WorkspaceView {
     /// message, or the agent's invitation.
     composer_placeholder: HashMap<ThreadId, String>,
     observed: HashMap<ThreadId, Subscription>,
+    /// A redraw on its way for threads that aren't on screen.
+    behind: Option<gpui_kit::Task<()>>,
     search: Entity<InputState>,
     query: String,
     /// The sidebar lists archived threads too.
@@ -226,6 +228,7 @@ pub struct WorkspaceView {
     anchor: Option<ThreadId>,
     /// The sidebar's thread rows as last drawn, top to bottom.
     visible_rows: Vec<ThreadId>,
+    row_heights: crate::lazy::Heights<ThreadId, RowLook>,
     /// The sidebar thread being renamed in place, and its field.
     renaming: Option<(ThreadId, Entity<InputState>, Subscription)>,
     /// Threads whose messages match the sidebar search, and the search
@@ -474,6 +477,7 @@ impl WorkspaceView {
             diff_notes: HashMap::new(),
             composer_placeholder: HashMap::new(),
             observed: HashMap::new(),
+            behind: None,
             search,
             query: String::new(),
             show_archived: false,
@@ -483,6 +487,7 @@ impl WorkspaceView {
             multi: Vec::new(),
             anchor: None,
             visible_rows: Vec::new(),
+            row_heights: Default::default(),
             renaming: None,
             search_hits: HashMap::new(),
             search_seq: 0,
@@ -2554,7 +2559,25 @@ impl WorkspaceView {
     ) -> Entity<TextareaState> {
         let id = thread.read(cx).id.clone();
         if !self.observed.contains_key(&id) {
-            let sub = cx.observe(thread, |_, _, cx| cx.notify());
+            let shown = id.clone();
+            let sub = cx.observe(thread, move |this, _, cx| {
+                if this.store.read(cx).pane_at(&shown).is_some() {
+                    return cx.notify();
+                }
+                // Shown before, and not now: at most its sidebar row says
+                // anything of it, and not at the pace its reply is written.
+                if this.behind.is_none() {
+                    this.behind = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(500))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.behind = None;
+                            cx.notify();
+                        });
+                    }));
+                }
+            });
             self.observed.insert(id.clone(), sub);
         }
         let placeholder_now = thread
@@ -3912,46 +3935,47 @@ impl WorkspaceView {
             })
             .collect::<Vec<_>>()
             .join("|");
-        let mut columns = h_resizable(SharedString::from(format!("panes-{shape}")));
-        for (c, col) in layout.iter().enumerate() {
-            let mut stack = v_resizable(SharedString::from(format!("pane-col-{c}-{shape}")));
-            for (r, id) in col.iter().enumerate() {
-                let thread = self.store.update(cx, |s, cx| s.ensure_thread(id, cx));
-                let pane = self.render_pane(
-                    &thread,
-                    (c, r),
-                    id == &focused_id,
-                    multi,
-                    dragging,
-                    p,
-                    window,
-                    cx,
-                );
-                stack = stack.child(
+        let panes = if multi {
+            let mut columns = h_resizable(SharedString::from(format!("panes-{shape}")));
+            for (c, col) in layout.iter().enumerate() {
+                let mut stack = v_resizable(SharedString::from(format!("pane-col-{c}-{shape}")));
+                for (r, id) in col.iter().enumerate() {
+                    let thread = self.store.update(cx, |s, cx| s.ensure_thread(id, cx));
+                    let pane = self.render_pane(
+                        &thread,
+                        (c, r),
+                        id == &focused_id,
+                        multi,
+                        dragging,
+                        p,
+                        window,
+                        cx,
+                    );
+                    stack = stack.child(
+                        resizable_panel()
+                            .size_range(px(PANE_MIN_H * 0.6)..px(10_000.))
+                            .child(pane),
+                    );
+                }
+                columns = columns.child(
                     resizable_panel()
-                        .size_range(px(PANE_MIN_H * 0.6)..px(10_000.))
-                        .child(pane),
+                        .size_range(px(PANE_MIN_W * 0.7)..px(10_000.))
+                        .child(stack),
                 );
             }
-            columns = columns.child(
-                resizable_panel()
-                    .size_range(px(PANE_MIN_W * 0.7)..px(10_000.))
-                    .child(stack),
-            );
-        }
+            columns.into_any_element()
+        } else {
+            // One pane: no dividers.
+            let thread = self
+                .store
+                .update(cx, |s, cx| s.ensure_thread(&focused_id, cx));
+            self.render_pane(&thread, (0, 0), true, false, dragging, p, window, cx)
+        };
         let room = self.pane_room.clone();
         div()
             .size_full()
             .relative()
-            .child(if multi {
-                columns.into_any_element()
-            } else {
-                // One pane: no dividers.
-                let thread = self
-                    .store
-                    .update(cx, |s, cx| s.ensure_thread(&focused_id, cx));
-                self.render_pane(&thread, (0, 0), true, false, dragging, p, window, cx)
-            })
+            .child(panes)
             .child(
                 gpui_kit::canvas(
                     move |bounds, window, _| {
@@ -4479,9 +4503,9 @@ impl WorkspaceView {
         rows: Vec<Nested<'_>>,
         older: Option<Option<ProjectId>>,
         unread: &std::collections::HashSet<ThreadId>,
-        subtitle: &dyn Fn(&loft_protocol::Thread) -> Option<Subtitle>,
+        subtitle: &Subtitles,
         drawn: &mut Vec<ThreadId>,
-        p: &Palette,
+        p: &std::rc::Rc<Palette>,
         cx: &mut Context<Self>,
     ) -> (gpui_kit::Div, Option<gpui_kit::Div>) {
         let (recent, old) = match &older {
@@ -4540,18 +4564,58 @@ impl WorkspaceView {
         (list, Some(folded))
     }
 
-    /// One thread's sidebar row.
+    /// One thread's sidebar row, built once it is in view.
     fn sidebar_row(
         &self,
         row: &Nested<'_>,
-        subtitle: &dyn Fn(&loft_protocol::Thread) -> Option<Subtitle>,
+        subtitle: &Subtitles,
         drawn: &mut Vec<ThreadId>,
+        p: &std::rc::Rc<Palette>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = row.thread.id.clone();
+        drawn.push(id.clone());
+        let renaming = self.renaming.as_ref().is_some_and(|(r, _, _)| *r == id);
+        let look = RowLook {
+            subtitle: row.depth == 0 && subtitle.is_some(),
+            hit: self.search_hits.contains_key(&id)
+                && !row.thread.title.to_lowercase().contains(&self.query),
+            renaming,
+            text: gpui_kit::component::Theme::global(cx).font_size,
+        };
+        // A row with a field or an open menu in it stays, wherever it is.
+        let keep = renaming || self.row_menu.as_ref() == Some(&id);
+        let (view, p, subtitle) = (cx.entity(), p.clone(), subtitle.clone());
+        let (depth, under) = (row.depth, row.under);
+        crate::lazy::row(id.clone(), look, &self.row_heights, keep, move |_, cx| {
+            view.update(cx, |this, cx| {
+                let thread = this
+                    .store_of(&id)
+                    .read(cx)
+                    .workspace
+                    .threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(loft_protocol::Thread::without_commands);
+                match thread {
+                    Some(thread) => this.built_row(&thread, depth, under, &subtitle, &p, cx),
+                    None => div().into_any_element(),
+                }
+            })
+        })
+        .into_any_element()
+    }
+
+    fn built_row(
+        &self,
+        thread: &loft_protocol::Thread,
+        depth: usize,
+        under: Option<Under>,
+        subtitle: &Subtitles,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let thread = row.thread;
         let id = &thread.id;
-        drawn.push(id.clone());
         // Only the computer in front has a thread open.
         let selected = self.store.read(cx).selected.as_ref() == Some(id);
         let store = self.store_of(id).clone();
@@ -4562,8 +4626,8 @@ impl WorkspaceView {
         let row_view = thread_row(
             &store,
             thread,
-            row.depth,
-            row.under,
+            depth,
+            under,
             selected || multi.contains(id),
             unread,
             self.row_menu.as_ref() == Some(id),
@@ -4575,7 +4639,10 @@ impl WorkspaceView {
             self.search_hits
                 .get(id)
                 .filter(|_| !thread.title.to_lowercase().contains(&self.query)),
-            (row.depth == 0).then(|| subtitle(thread)).flatten(),
+            subtitle
+                .as_ref()
+                .filter(|_| depth == 0)
+                .map(|subtitle| subtitle(thread)),
             (multi.len() > 1 && multi.contains(id)).then(|| {
                 multi
                     .iter()
@@ -4602,6 +4669,7 @@ impl WorkspaceView {
     }
 
     fn render_sidebar(&mut self, phone: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let p = &std::rc::Rc::new(p.clone());
         // Every computer's projects and threads, in one list.
         let stores = self.stores(cx);
         let collapsed = self.store.read(cx).collapsed.clone();
@@ -4691,14 +4759,18 @@ impl WorkspaceView {
         });
 
         // Under a top-level row's title (when projects are mixed): its project.
-        let subtitle = |t: &loft_protocol::Thread| {
-            Some(Subtitle {
-                project: projects
-                    .iter()
-                    .find(|p| p.id == t.project_id && !chats.contains(&p.id))
-                    .cloned(),
-                computer: computers.get(&t.project_id).cloned(),
-            })
+        let subtitle: Subtitles = {
+            let (projects, chats) = (projects.clone(), chats.clone());
+            let computers = computers.clone();
+            Some(std::rc::Rc::new(move |t: &loft_protocol::Thread| {
+                Subtitle {
+                    project: projects
+                        .iter()
+                        .find(|p| p.id == t.project_id && !chats.contains(&p.id))
+                        .cloned(),
+                    computer: computers.get(&t.project_id).cloned(),
+                }
+            }))
         };
         let folded_threads = if query.is_empty() {
             self.store.read(cx).folded_threads.clone()
@@ -4852,7 +4924,7 @@ impl WorkspaceView {
                     nest_forks(threads, &folded_threads),
                     query.is_empty().then(|| Some(project.id.clone())),
                     &unread,
-                    &|_| None,
+                    &None,
                     &mut drawn,
                     p,
                     cx,
@@ -7460,6 +7532,7 @@ fn on_screen(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
+        crate::pictures::frame_drawn(window, cx);
         let p = Palette::of(cx);
         if std::mem::take(&mut self.pending_add_project) {
             cx.defer_in(window, |this, window, cx| {
@@ -8510,6 +8583,18 @@ fn project_header(
         .on_click(toggle)
         .context_menu(menu)
         .into_any_element()
+}
+
+/// What goes under rows' titles, if anything does.
+type Subtitles = Option<std::rc::Rc<dyn Fn(&loft_protocol::Thread) -> Subtitle>>;
+
+/// What a sidebar row's height depends on.
+#[derive(Clone, PartialEq)]
+struct RowLook {
+    subtitle: bool,
+    hit: bool,
+    renaming: bool,
+    text: gpui_kit::Pixels,
 }
 
 /// The line under a thread's title in the Threads sidebar: its project
