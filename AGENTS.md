@@ -12,6 +12,17 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first: commands, build speed, architectu
 
 Run the full suite once, in the background if your tool allows it, saving the output to a file you can grep. Don't run it twice.
 
+## Clean up when the work is done
+
+Build output took 147 GB in this checkout, and 24 GB in two worktrees, by 31 Dec 2026.
+
+- In a worktree: run `cargo clean` there once the work is merged or handed over. Agentloft removes merged worktrees by itself, not ones with work left in them.
+- In the main checkout: leave `target/` alone so builds stay fast, unless `du -sh target` says more than 60 GB and no `cargo` is running. Then `cargo clean`; the next build is slow once.
+- Quit the scratch apps, daemons, emulators and simulators you started, by pid, never by a name that also matches the user's app. Delete your scratch homes.
+- Delete only what this job made. Another thread may be working here: leave its files alone, and clean nothing while a render or build is running.
+- Stop the servers you started and delete your own scratch folders in `/private/tmp`.
+- If you can't tell whether something can be made again, keep it and ask. Say in your last message what you deleted and how much it freed.
+
 ## The web client is the same UI, built separately
 
 - The browser version is `loft-ui` compiled to wasm, served by the daemon from the app bundle's `Resources/web` (copied from `target/web`). `cargo xtask dev`, `bundle` and `install` build it too; only `--no-web` skips it. A web client that "doesn't have" a desktop fix is almost always a stale `target/web`: check its timestamp before debugging the code.
