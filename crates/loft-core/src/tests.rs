@@ -307,10 +307,22 @@ async fn second_turn_rejected_while_running_then_interrupt() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // Mid-stream, the snapshot overlays live text.
-    let (_, _, items, _) = thread_snapshot(&f.core, &thread.id);
-    assert!(matches!(&items[1].body, ItemBody::AssistantMessage { text } if !text.is_empty()));
+    // Mid-stream, the snapshot overlays live text. (How soon there is some
+    // depends on how busy the computer is.)
+    let streamed = || {
+        let (_, _, items, _) = thread_snapshot(&f.core, &thread.id);
+        matches!(
+            items.get(1).map(|i| &i.body),
+            Some(ItemBody::AssistantMessage { text }) if !text.is_empty()
+        )
+    };
+    for _ in 0..500 {
+        if streamed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(streamed());
 
     f.core
         .handle(Request::Interrupt {
@@ -1641,6 +1653,8 @@ async fn fork_gets_own_worktree_and_saved_context() {
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
+    // Git for Windows turns line endings into CRLF by default.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     git(&repo, &["config", "user.email", "t@t"]);
     std::fs::write(repo.join("a.txt"), "one\n").unwrap();
     git(&repo, &["add", "."]);
@@ -1949,6 +1963,8 @@ async fn revert_turn_restores_files_and_tells_the_agent() {
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
+    // Git for Windows turns line endings into CRLF by default.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     git(&repo, &["config", "user.email", "t@t"]);
     std::fs::write(repo.join("a.txt"), "one\n").unwrap();
     git(&repo, &["add", "."]);
@@ -2053,7 +2069,15 @@ async fn worktree_setup_runs_before_the_first_prompt() {
         repo
     };
     let ok_repo = make_repo("ok", "echo ready > setup.txt");
-    let bad_repo = make_repo("bad", "echo boom; exit 3");
+    // The setup runs in `cmd` on Windows, where `;` separates nothing.
+    let bad_repo = make_repo(
+        "bad",
+        if cfg!(windows) {
+            "echo boom& exit 3"
+        } else {
+            "echo boom; exit 3"
+        },
+    );
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
@@ -2089,8 +2113,11 @@ async fn worktree_setup_runs_before_the_first_prompt() {
     let (thread, turns, items, _) = &results[0];
     let wt = PathBuf::from(&thread.cwd);
     assert_eq!(
-        std::fs::read_to_string(wt.join("setup.txt")).unwrap(),
-        "ready\n"
+        // `cmd` writes the space before `>` and a CRLF.
+        std::fs::read_to_string(wt.join("setup.txt"))
+            .unwrap()
+            .trim_end(),
+        "ready"
     );
     assert!(wt.join(".env").exists() && wt.join("secrets/api.json").exists());
     assert!(items.iter().any(|i| matches!(&i.body,
@@ -5751,6 +5778,8 @@ async fn git_file_action_stages_unstages_and_discards() {
     run_git(&["init", "-q"]);
     run_git(&["config", "user.email", "t@e.com"]);
     run_git(&["config", "user.name", "Test"]);
+    // Git for Windows turns line endings into CRLF by default.
+    run_git(&["config", "core.autocrlf", "false"]);
     std::fs::write(p.join("a.txt"), "one\n").unwrap();
     run_git(&["add", "a.txt"]);
     run_git(&["commit", "-q", "-m", "init"]);
@@ -5805,9 +5834,17 @@ async fn verify_checks_and_hunk_patch() {
     let work = tempfile::tempdir().unwrap();
     let p = work.path();
     std::fs::create_dir_all(p.join(".agentloft")).unwrap();
+    // Checks run in `cmd` on Windows, where `;` separates nothing.
+    let fail = if cfg!(windows) {
+        "echo nope>&2& exit 2"
+    } else {
+        "echo nope >&2; exit 2"
+    };
     std::fs::write(
         p.join(".agentloft/config.toml"),
-        "[[verify]]\nname = \"Pass\"\ncommand = \"echo ok\"\n\n[[verify]]\nname = \"Fail\"\ncommand = \"echo nope >&2; exit 2\"\n",
+        format!(
+            "[[verify]]\nname = \"Pass\"\ncommand = \"echo ok\"\n\n[[verify]]\nname = \"Fail\"\ncommand = \"{fail}\"\n"
+        ),
     )
     .unwrap();
 
@@ -5822,6 +5859,8 @@ async fn verify_checks_and_hunk_patch() {
     run_git(&["init", "-q"]);
     run_git(&["config", "user.email", "t@e.com"]);
     run_git(&["config", "user.name", "Test"]);
+    // Git for Windows turns line endings into CRLF by default.
+    run_git(&["config", "core.autocrlf", "false"]);
     std::fs::write(p.join("h.txt"), "a\nb\n").unwrap();
     run_git(&["add", "h.txt"]);
     run_git(&["commit", "-q", "-m", "init"]);

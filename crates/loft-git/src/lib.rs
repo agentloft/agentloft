@@ -598,6 +598,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         run(git(d).args(["init", "-q"])).unwrap();
+        // Git for Windows turns line endings into CRLF by default.
+        run(git(d).args(["config", "core.autocrlf", "false"])).unwrap();
         std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
         run(git(d).args(["add", "."])).unwrap();
         run(git(d).args([
@@ -1299,6 +1301,8 @@ mod source_tests {
         super::run(super::git(p).args(["init", "-q"])).unwrap();
         super::run(super::git(p).args(["config", "user.email", "t@e.com"])).unwrap();
         super::run(super::git(p).args(["config", "user.name", "Test"])).unwrap();
+        // Git for Windows turns line endings into CRLF by default.
+        super::run(super::git(p).args(["config", "core.autocrlf", "false"])).unwrap();
 
         std::fs::write(p.join("tracked.txt"), "v1\n").unwrap();
         super::stage_file(p, "tracked.txt").unwrap();
@@ -1337,6 +1341,8 @@ mod source_tests {
         super::run(super::git(p).args(["init", "-q"])).unwrap();
         super::run(super::git(p).args(["config", "user.email", "t@e.com"])).unwrap();
         super::run(super::git(p).args(["config", "user.name", "Test"])).unwrap();
+        // Git for Windows turns line endings into CRLF by default.
+        super::run(super::git(p).args(["config", "core.autocrlf", "false"])).unwrap();
 
         let orig = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
         std::fs::write(p.join("f.txt"), orig).unwrap();

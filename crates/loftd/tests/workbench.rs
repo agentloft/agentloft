@@ -313,10 +313,27 @@ async fn terminals_stream_output_and_accept_input() {
         } => seen.extend(replay.0),
         other => panic!("{other:?}"),
     }
+    // Windows' console asks where the cursor is before it shows anything; the
+    // app's terminal answers that by itself.
+    if cfg!(windows) {
+        env.client
+            .request(Request::TerminalInput {
+                id: terminal.id.clone(),
+                data: b"\x1b[1;1R".to_vec().into(),
+            })
+            .await
+            .unwrap();
+    }
     env.client
         .request(Request::TerminalInput {
             id: terminal.id.clone(),
-            data: b"echo loft-$((40+2)) && pwd\r".to_vec().into(),
+            // PowerShell on Windows: its sums are written otherwise, and
+            // version 5 has no `&&`.
+            data: if cfg!(windows) {
+                b"echo \"loft-$(40+2)\"; pwd\r".to_vec().into()
+            } else {
+                b"echo loft-$((40+2)) && pwd\r".to_vec().into()
+            },
         })
         .await
         .unwrap();

@@ -8,7 +8,8 @@
 //! - Something that looks like a host (`example.com`, `github.com/a/b`,
 //!   `localhost:3000`, `10.0.0.2`, `[::1]:8080`) gets a scheme: `https://`,
 //!   or `http://` for loopback hosts, where dev servers rarely speak TLS.
-//! - An absolute filesystem path (`/tmp/page.html`) becomes a `file://` URL.
+//! - An absolute filesystem path (`/tmp/page.html`, `C:\work\page.html`)
+//!   becomes a `file://` URL.
 //! - Everything else is a search query.
 
 use crate::BrowserError;
@@ -54,6 +55,11 @@ pub fn normalize_address(input: &str, search_template: &str) -> Result<Url, Brow
         return Err(BrowserError::InvalidUrl("empty address".into()));
     }
 
+    // Before the schemes: `C:` would be one.
+    if is_drive_path(input) {
+        return file_url(&input.replace('\\', "/"));
+    }
+
     if let Some(scheme) = explicit_scheme(input) {
         let url =
             Url::parse(input).map_err(|e| BrowserError::InvalidUrl(format!("{input}: {e}")))?;
@@ -66,14 +72,14 @@ pub fn normalize_address(input: &str, search_template: &str) -> Result<Url, Brow
     }
 
     if input.starts_with('/') && !input.contains(char::is_whitespace) {
-        // `Url::from_file_path` doesn't exist on wasm32 (no file paths
-        // there); the embedded browser doesn't either.
-        #[cfg(not(target_arch = "wasm32"))]
+        // `Url::from_file_path` takes this system's own paths: there are none
+        // on wasm32, and on Windows this is one of another computer's, whose
+        // browser this window shows.
+        #[cfg(unix)]
         return Url::from_file_path(input)
             .map_err(|()| BrowserError::InvalidUrl(format!("not an absolute path: {input}")));
-        #[cfg(target_arch = "wasm32")]
-        return Url::parse(&format!("file://{input}"))
-            .map_err(|e| BrowserError::InvalidUrl(format!("{input}: {e}")));
+        #[cfg(not(unix))]
+        return file_url(input);
     }
 
     if looks_like_host(input) {
@@ -170,6 +176,22 @@ fn looks_like_host(input: &str) -> bool {
         && tld.chars().all(|c| c.is_ascii_alphabetic())
 }
 
+/// A Windows path from a drive's root: `C:\dir\page.html`, `C:/dir/page.html`.
+fn is_drive_path(input: &str) -> bool {
+    matches!(input.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// The `file:` URL of an absolute path written with `/`.
+fn file_url(path: &str) -> Result<Url, BrowserError> {
+    // What means something else in a URL is part of a name in a path.
+    let encoded = path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    Url::parse(&format!("file:///{}", encoded.trim_start_matches('/')))
+        .map_err(|e| BrowserError::InvalidUrl(format!("{path}: {e}")))
+}
+
 fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.ends_with(".localhost")
@@ -255,6 +277,14 @@ mod tests {
     #[test]
     fn absolute_paths_become_file_urls() {
         assert_eq!(norm("/tmp/page.html"), "file:///tmp/page.html");
+        // Windows paths, on any system: the browser may be another computer's.
+        assert_eq!(norm(r"C:\work\page.html"), "file:///C:/work/page.html");
+        assert_eq!(
+            norm("d:/a b/50% #1.html"),
+            "file:///d:/a%20b/50%25%20%231.html"
+        );
+        // One letter and a colon alone is still a scheme, and refused.
+        assert!(normalize_address("c:page", DEFAULT_SEARCH_TEMPLATE).is_err());
     }
 
     #[test]

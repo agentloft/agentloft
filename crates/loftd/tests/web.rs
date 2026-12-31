@@ -1436,8 +1436,9 @@ async fn tls_serves_https_with_secure_cookies() {
     let key_file = certs.path().join("key.pem");
     std::fs::write(&cert_file, generated.cert.pem()).unwrap();
     std::fs::write(&key_file, generated.signing_key.serialize_pem()).unwrap();
+    // In single quotes, TOML takes a Windows path's backslashes as they are.
     let f = start_with(&format!(
-        "tls_cert = \"{}\"\ntls_key = \"{}\"",
+        "tls_cert = '{}'\ntls_key = '{}'",
         cert_file.display(),
         key_file.display()
     ))

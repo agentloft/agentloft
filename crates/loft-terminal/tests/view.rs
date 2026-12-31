@@ -16,6 +16,24 @@ use std::time::Duration;
 
 type Events = Rc<RefCell<Vec<TerminalEvent>>>;
 
+/// The terminal's own shortcuts (`loft_terminal::init`): away from the Mac,
+/// Ctrl alone belongs to the shell.
+const COPY: &str = if cfg!(target_os = "macos") {
+    "cmd-c"
+} else {
+    "ctrl-shift-c"
+};
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "cmd-v"
+} else {
+    "ctrl-shift-v"
+};
+const SELECT_ALL: &str = if cfg!(target_os = "macos") {
+    "cmd-a"
+} else {
+    "ctrl-shift-a"
+};
+
 fn setup(cx: &mut TestAppContext) -> (Entity<TerminalView>, &mut VisualTestContext, Events) {
     cx.update(gpui_kit::init);
     let events: Events = Rc::default();
@@ -174,9 +192,9 @@ fn application_cursor_mode_changes_arrow_encoding(cx: &mut TestAppContext) {
 fn paste_uses_bracketed_mode_when_enabled(cx: &mut TestAppContext) {
     let (view, cx, events) = setup(cx);
     cx.write_to_clipboard(ClipboardItem::new_string("echo hi\nls".into()));
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(PASTE);
     feed(&view, cx, b"\x1b[?2004h");
-    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes(PASTE);
     assert_eq!(
         inputs(&events),
         vec![
@@ -190,7 +208,8 @@ fn paste_uses_bracketed_mode_when_enabled(cx: &mut TestAppContext) {
 fn select_all_and_copy(cx: &mut TestAppContext) {
     let (view, cx, _) = setup(cx);
     feed(&view, cx, b"first line\r\nsecond line");
-    cx.simulate_keystrokes("cmd-a cmd-c");
+    cx.simulate_keystrokes(SELECT_ALL);
+    cx.simulate_keystrokes(COPY);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("first line\nsecond line"));
     // Typing clears the selection.
@@ -233,7 +252,7 @@ fn the_selection_is_handed_to_the_host_for_its_message(cx: &mut TestAppContext) 
     // Nothing selected: nothing to hand over.
     cx.dispatch_action(loft_terminal::AddSelectionToMessage);
     assert!(asked(&events).is_empty());
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes(SELECT_ALL);
     cx.dispatch_action(loft_terminal::AddSelectionToMessage);
     assert_eq!(asked(&events), vec!["$ cargo test\ntest result: ok"]);
     // The selection stays, as after a copy.

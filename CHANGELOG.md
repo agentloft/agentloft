@@ -5,6 +5,10 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
+## Unreleased
+
+- **On Windows:** a page on your computer opens in the browser tab by its path (`C:\work\page.html`), for you and for agents; it used to be refused.
+
 ## 0.0.20
 
 - **Agents get through web pages in fewer steps:** they can send a whole form in one go, and every click or key press tells them what it changed, so they no longer look at the page again after each one. A form of about 20 steps took a quarter less of the model's time in our test, with half as much text to read.

@@ -798,6 +798,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         run(git(d).args(["init", "-q", "-b", "main"])).unwrap();
+        // Git for Windows turns line endings into CRLF by default.
+        run(git(d).args(["config", "core.autocrlf", "false"])).unwrap();
         run(git(d).args(["config", "user.name", "t"])).unwrap();
         run(git(d).args(["config", "user.email", "t@t"])).unwrap();
         std::fs::write(d.join("a.txt"), "one\n").unwrap();

@@ -29,6 +29,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use loft_config::WebPlan;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 
 pub(crate) type Body = BoxBody<Bytes, std::io::Error>;
@@ -335,6 +336,30 @@ fn harden(response: &mut Response<Body>, host: Option<&str>, tls: bool, framer: 
     }
 }
 
+/// A request's body of at most [`MAX_PAIR_BODY`] bytes; `None` if it is larger.
+///
+/// The rest of a larger one is read and thrown away, within limits: closing a
+/// connection with bytes still unread resets it, and the client may then lose
+/// the answer that says why (Windows drops what it hadn't read yet).
+async fn small_body(mut body: Incoming) -> Option<Bytes> {
+    const MAX_DISCARDED: usize = 1024 * 1024;
+    const DISCARD_TIMEOUT: Duration = Duration::from_secs(2);
+    if let Ok(whole) = Limited::new(&mut body, MAX_PAIR_BODY).collect().await {
+        return Some(whole.to_bytes());
+    }
+    let _ = tokio::time::timeout(DISCARD_TIMEOUT, async {
+        let mut left = MAX_DISCARDED;
+        while let Some(Ok(frame)) = body.frame().await {
+            left = left.saturating_sub(frame.data_ref().map_or(0, Bytes::len));
+            if left == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    None
+}
+
 pub(crate) async fn handle(request: Request<Incoming>, ctx: Ctx) -> Response<Body> {
     // 1. Host: an IP, localhost, a configured name, or the public name
     // while Cloudflare Tunnel fronts us.
@@ -429,12 +454,8 @@ async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
     let addr = client_ip(ctx, headers, host);
     let wants_bearer;
     let token = {
-        let body = match Limited::new(request.into_body(), MAX_PAIR_BODY)
-            .collect()
-            .await
-        {
-            Ok(body) => body.to_bytes(),
-            Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.\n"),
+        let Some(body) = small_body(request.into_body()).await else {
+            return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.\n");
         };
         #[derive(serde::Deserialize)]
         struct Pair {
@@ -549,12 +570,8 @@ async fn ticket(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<B
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let body = match Limited::new(request.into_body(), MAX_PAIR_BODY)
-        .collect()
-        .await
-    {
-        Ok(body) => body.to_bytes(),
-        Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.\n"),
+    let Some(body) = small_body(request.into_body()).await else {
+        return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.\n");
     };
     #[derive(serde::Deserialize)]
     struct Body {

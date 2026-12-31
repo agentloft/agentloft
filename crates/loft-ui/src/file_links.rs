@@ -458,6 +458,8 @@ mod tests {
             found("src/main.rs", "main.rs:12:5")
         );
         // A file whose own name ends that way is that file.
+        // (Not on Windows: `a:` is a drive there, and no name has a colon.)
+        #[cfg(not(windows))]
         assert_eq!(link("a:1"), found("a:1", "a:1"));
         // Commands, folders, names of nothing, and other code are code.
         assert_eq!(link("open /w/proj/src/main.rs"), None);
