@@ -13,8 +13,10 @@
 
 mod agents;
 mod automation;
+mod batch;
 mod capture;
 mod cdp;
+mod changes;
 mod chrome;
 mod demonstrate;
 mod keys;
@@ -32,7 +34,7 @@ mod interact;
 mod uploads;
 
 pub use agents::{HandoffOutcome, Handover, normalize_origins, valid_name};
-pub use automation::{AGENT_PAGE_SIZE, DriveOptions, is_file_url};
+pub use automation::{AGENT_PAGE_SIZE, DriveOptions, Wanted, is_file_url};
 pub use views::{StateKeeper, ViewRequest};
 
 /// Which browser the daemon would run, or why it can't (`browser_status`).

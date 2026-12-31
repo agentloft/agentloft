@@ -3659,11 +3659,7 @@ async fn tab_tools_without_a_browser() {
     );
     let unknown = f
         .core
-        .browser_call(
-            &thread.id,
-            Some("docs"),
-            BrowserCommand::Snapshot { within: None },
-        )
+        .browser_call(&thread.id, Some("docs"), BrowserCommand::snapshot())
         .await
         .unwrap_err();
     assert_eq!(unknown.code, ErrorCode::NotFound);

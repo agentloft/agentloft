@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><title>Records</title>
+<style>
+  #over { position: fixed; left: 0; right: 0; bottom: 0; height: 120px; background: #ddd }
+  #veil { position: absolute; inset: 0; background: #fffc }
+</style>
+<main>
+  <h1>Records</h1>
+  <table>
+    <tr><td>Contoso Ltd</td><td><button onclick="edit('Ltd')"><span>Edit</span></button></td></tr>
+    <tr><td>Contoso Pharma</td><td><button onclick="edit('Pharma')"><span>Edit</span></button></td></tr>
+    <tr><td>Fabrikam</td><td>closed</td></tr>
+  </table>
+  <p id="editing"></p>
+  <label>Name <input id="who"></label>
+  <label>Password <input id="pw" type="password"></label>
+  <button id="echo" onclick="said.textContent = 'You typed ' + pw.value; pw.type = 'text'">Show it</button>
+  <p id="said"></p>
+  <button id="soon" onclick="setTimeout(() => { late.hidden = false }, 600)">Bring the button</button>
+  <button id="late" hidden onclick="this.textContent = 'Late one pressed'">Late one</button>
+  <button id="idle">Does nothing</button>
+  <button id="slide" onmousemove="cover.hidden = false">Slides away</button>
+  <div style="position: relative; width: 600px; height: 200px">
+    <input id="under" aria-label="Covered field"><input id="under2" aria-label="Other covered field">
+    <button id="below" onclick="window.pressedBelow = true">Below</button>
+    <div id="veil"><h2>Please wait</h2><button onclick="veil.remove()">Dismiss</button></div>
+  </div>
+</main>
+<div id="cover" hidden style="position: fixed; inset: 0; background: #0003">A sudden offer</div>
+<script>
+  function edit(which) { editing.textContent = 'Editing Contoso ' + which; window.edits = (window.edits || 0) + 1; }
+</script>

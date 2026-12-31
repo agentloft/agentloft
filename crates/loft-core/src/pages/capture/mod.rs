@@ -12,8 +12,9 @@
 //! and an agent shares a page with them.
 //!
 //! - Nothing a page could notice runs unless an agent asks for it. Network
-//!   capture turns the page's `Network` domain on while it runs (pages
-//!   can't see that); console capture needs `Runtime`, which pages can
+//!   capture turns the page's `Network` domain on while it runs, and so does
+//!   an agent's driving the page, with `Log` and `Console` (`driven.rs`;
+//!   pages can't see those); console capture needs `Runtime`, which pages can
 //!   detect, so it is on only between `console_start` and `console_stop`.
 //! - A recording is one more watcher of the page's screencast: viewers'
 //!   pictures are the same with or without one, and a page nobody else
@@ -28,6 +29,7 @@
 
 mod console;
 mod cross_site;
+pub(super) mod driven;
 mod emulate;
 mod labels;
 mod mkv;
@@ -62,6 +64,13 @@ impl Captures {
         lock(&self.pages).get(id).cloned()
     }
 
+    /// The page went to another document.
+    pub(super) fn left(&self, id: &PageId) {
+        if let Some(capture) = self.get(id) {
+            capture.driven.left();
+        }
+    }
+
     /// The page's, made if it has none (forgetting closed pages').
     fn of(&self, browser: &Browser, id: &PageId) -> Arc<PageCapture> {
         let mut captures = lock(&self.pages);
@@ -84,15 +93,19 @@ pub(super) struct PageCapture {
     frames: Mutex<Option<Arc<Mutex<recording::Sink>>>>,
     shots: Mutex<shot::Baselines>,
     emulation: Mutex<emulate::Emulation>,
-    /// Who needs the page's `Network` domain on: a capture, or emulated
-    /// network conditions (which apply only while it is).
+    /// Who needs the page's `Network` domain on: a capture, emulated
+    /// network conditions (which apply only while it is), or an agent
+    /// driving the page (`driven.rs`).
     network_domain: Mutex<NetworkUse>,
+    /// What the page asks for and logs while an agent drives it.
+    pub(super) driven: driven::Driven,
 }
 
 #[derive(Default, Clone, Copy)]
 struct NetworkUse {
     capture: bool,
     conditions: bool,
+    driven: bool,
 }
 
 impl Browser {
@@ -112,6 +125,9 @@ impl Browser {
         let Some(capture) = self.captures.get(&page.id) else {
             return;
         };
+        if event.session.as_deref() == Some(&page.session) {
+            capture.driven.observe(event);
+        }
         if method.starts_with("Network.") {
             let frame = cross_site::frame_of(&self.captures, page, event);
             network::observe(&capture, event, frame.as_deref());
@@ -127,7 +143,7 @@ impl Browser {
 }
 
 impl Agent<'_> {
-    fn captures(&self) -> Arc<PageCapture> {
+    pub(super) fn captures(&self) -> Arc<PageCapture> {
         self.browser.captures.of(self.browser, &self.page.id)
     }
 
@@ -188,7 +204,7 @@ async fn network_off(
     let off = {
         let mut domain = lock(&state.network_domain);
         *who(&mut domain) = false;
-        !domain.capture && !domain.conditions
+        !domain.capture && !domain.conditions && !domain.driven
     };
     if off {
         let _ = cdp

@@ -5,6 +5,12 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
+## Unreleased
+
+- **Agents get through web pages in fewer steps:** they can send a whole form in one go, and every click or key press tells them what it changed, so they no longer look at the page again after each one. A form of about 20 steps took a quarter less of the model's time in our test, with half as much text to read.
+- **Agents click what they mean:** they can name the row or card a button is in. When several things match, or something covers the button or field, they are told so instead of clicking or typing in the wrong place.
+- What is in password fields is kept out of everything an agent is told about a page.
+
 ## 0.0.19
 
 - **Dictating to a thread on another computer** (SSH) uses the speech model and voice settings of the computer you are at. It used the other computer's before, and ended with "Choose a speech model first" if it had none.

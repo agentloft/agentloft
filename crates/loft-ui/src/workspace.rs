@@ -1803,6 +1803,9 @@ impl WorkspaceView {
                     let t = thread_id.clone();
                     self.float_device(&t, None, window, cx);
                 }
+                // Into the Dock (`later:<ms>:minimize`), to try what must go
+                // on without a window.
+                "minimize" => window.minimize_window(),
                 // Another browser tab, as the panel's + menu opens one.
                 "browsertab" => {
                     self.panel_open = true;

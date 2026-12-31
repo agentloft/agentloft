@@ -7,6 +7,7 @@ pub mod device_cli;
 mod http;
 pub mod mcp;
 mod mcp_automations;
+mod mcp_batch;
 mod mcp_devices;
 mod mcp_tabs;
 mod prices;

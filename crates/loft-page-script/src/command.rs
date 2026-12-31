@@ -27,8 +27,19 @@ pub enum BrowserCommand {
     Snapshot {
         /// What to outline: a CSS selector, or `"page"` for all of it.
         /// Unset: the page's main area when it has exactly one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "text_or_number",
+            skip_serializing_if = "Option::is_none"
+        )]
         within: Option<String>,
+        /// All of it, though the agent has seen this page: otherwise a
+        /// repeat snapshot answers with the lines that changed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
+        /// The browser's accessibility tree instead of the outline.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        accessibility: bool,
     },
     /// Click an element (scrolled into view, at its centre) or a point:
     /// real mouse input where the element is the one hit there.
@@ -259,6 +270,12 @@ pub enum BrowserCommand {
     /// Change how the tab presents itself (size, colour scheme, time zone,
     /// network, CPU, …).
     Emulate(Box<EmulateOptions>),
+    /// Several steps in one call, at most [`MAX_BATCH`]: all are checked
+    /// before any runs, and the first that fails or is blocked ends it
+    /// (`loft-core`'s `pages/batch.rs`).
+    Batch {
+        steps: Vec<BrowserCommand>,
+    },
     // Tabs and handoff (C)
     /// List the thread's tabs, open one, or close some (ADR-0017 §9). The
     /// call's `tab` is the one to close.
@@ -313,6 +330,14 @@ pub struct Target {
     /// them, `>> frame >>` enters an iframe, `>> nth=N` picks one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
+    /// Which row, record, dialog … of the page the selector is meant in: a
+    /// ref, a selector, or words that are in it (`Contoso Ltd`).
+    #[serde(
+        default,
+        deserialize_with = "text_or_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub within: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,7 +385,10 @@ impl Target {
         if let Some(id) = self.ref_id {
             format!("[ref={id}]")
         } else if let Some(selector) = self.selector.as_deref().filter(|s| !s.trim().is_empty()) {
-            format!("selector {selector:?}")
+            match self.within.as_deref() {
+                Some(within) => format!("selector {selector:?} within {within:?}"),
+                None => format!("selector {selector:?}"),
+            }
         } else if let Some((x, y)) = self.point() {
             format!("({x}, {y})")
         } else {
@@ -425,6 +453,21 @@ fn is_zero(n: &f64) -> bool {
     *n == 0.0
 }
 
+/// `"Contoso Ltd"`, or a ref as a number.
+fn text_or_number<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TextOrNumber {
+        Number(u64),
+        Text(String),
+    }
+    Ok(match Option::<TextOrNumber>::deserialize(de)? {
+        Some(TextOrNumber::Number(n)) => Some(n.to_string()),
+        Some(TextOrNumber::Text(text)) => Some(text).filter(|t| !t.trim().is_empty()),
+        None => None,
+    })
+}
+
 /// `"a"` or `["a", "b"]`.
 fn one_or_many<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
@@ -450,6 +493,15 @@ pub enum TabsOp {
 }
 
 impl BrowserCommand {
+    /// The plain `Snapshot`.
+    pub fn snapshot() -> Self {
+        Self::Snapshot {
+            within: None,
+            full: false,
+            accessibility: false,
+        }
+    }
+
     /// Whether it answers with what the page shows, so that what the last
     /// action set off should be let show first. `wait_for` does when it
     /// waits for something to go: that may not have come yet.
@@ -510,6 +562,7 @@ impl BrowserCommand {
             Self::RecordingStop => "recording_stop",
             Self::RecordingCancel => "recording_cancel",
             Self::Emulate(_) => "emulate",
+            Self::Batch { .. } => "batch",
             // Tabs and handoff (C)
             Self::Tabs { .. } => "tabs",
             Self::Handoff { .. } => "handoff",
@@ -524,6 +577,9 @@ impl BrowserCommand {
     /// there. `Eval` still runs: it can change the page, so
     /// read-only keeps an agent from wandering, it doesn't fence it in.
     pub fn allowed_read_only(&self) -> bool {
+        if let Self::Batch { steps } = self {
+            return steps.iter().all(Self::allowed_read_only);
+        }
         matches!(
             self,
             Self::Snapshot { .. }
@@ -569,7 +625,12 @@ impl BrowserCommand {
     /// Whether it sends the tab somewhere by itself (allowed even while the
     /// tab is outside its allowed origins: it is how to get back).
     pub fn goes_somewhere(&self) -> bool {
-        matches!(self, Self::Navigate { .. } | Self::Back | Self::Forward)
+        match self {
+            Self::Navigate { .. } | Self::Back | Self::Forward => true,
+            // Each step is judged again before it runs.
+            Self::Batch { steps } => steps.first().is_some_and(Self::goes_somewhere),
+            _ => false,
+        }
     }
 }
 
@@ -582,6 +643,11 @@ pub const EVAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `WaitFor` waits unless told otherwise, and at most.
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(10);
 pub const MAX_WAIT: Duration = Duration::from_secs(60);
+/// The most steps a `Batch` takes.
+pub const MAX_BATCH: usize = 20;
+/// How long a plain tool call waits for a target that isn't there (or is
+/// disabled) yet.
+pub const TARGET_WAIT: Duration = Duration::from_secs(3);
 // Scripts (D)
 /// How long an `Execute` may run when it doesn't say.
 pub const EXECUTE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -650,10 +716,7 @@ mod tests {
                 json!({"action": "navigate", "url": "example.com"}),
             ),
             (BrowserCommand::Back, json!({"action": "back"})),
-            (
-                BrowserCommand::Snapshot { within: None },
-                json!({"action": "snapshot"}),
-            ),
+            (BrowserCommand::snapshot(), json!({"action": "snapshot"})),
             (
                 BrowserCommand::Click {
                     target: Target::by_ref(7),

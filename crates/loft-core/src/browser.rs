@@ -81,6 +81,18 @@ impl Core {
         tab: Option<&str>,
         command: BrowserCommand,
     ) -> CoreResult<BrowserReply> {
+        self.browser_step(thread_id, tab, command, true).await
+    }
+
+    /// The same, as a plain tool call (`tool`), whose result says what it
+    /// changed, or as a script's step.
+    pub(crate) async fn browser_step(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        tab: Option<&str>,
+        command: BrowserCommand,
+        tool: bool,
+    ) -> CoreResult<BrowserReply> {
         let thread = self
             .with_store(|s| s.thread(thread_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such thread"))?;
@@ -122,7 +134,10 @@ impl Core {
                 let id = self.agent_tab(thread_id, tab, true).await?;
                 self.pages.used_by_agent(&id);
                 let mut options = self.drive_options(Some(&thread));
+                options.human_on_sites = options.human_input;
                 options.human_input &= !self.pages.is_own_page(&id);
+                options.tool = tool;
+                options.wanted = self.while_turn_runs(&thread);
                 let ran = self.pages.drive_with(&id, command, &options).await;
                 let (new_tabs, notes) = self.pages.take_news(&id);
                 match ran {
@@ -143,6 +158,28 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Whether the turn that made a call goes on: a person who stops an
+    /// agent stops the rest of its batch too. A call from outside a turn
+    /// is always wanted.
+    fn while_turn_runs(self: &Arc<Self>, thread: &loft_protocol::Thread) -> pages::Wanted {
+        let running = |t: &loft_protocol::Thread| {
+            matches!(
+                t.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            )
+        };
+        if !running(thread) {
+            return pages::Wanted::default();
+        }
+        let (core, id) = (self.clone(), thread.id.clone());
+        pages::Wanted(Some(Arc::new(move || {
+            core.with_store(|s| s.thread(&id))
+                .ok()
+                .flatten()
+                .is_none_or(|t| running(&t))
+        })))
     }
 
     /// The thread's tab an agent means: `handle` (an id or a name), else

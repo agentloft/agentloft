@@ -343,7 +343,11 @@ pub(super) async fn stop(agent: &Agent<'_>, state: &PageCapture) -> Result<Value
         return Ok(json!({ "capturing": false }));
     }
     let cdp = &agent.browser.cdp;
-    for method in ["Runtime.disable", "Log.disable"] {
+    let mut off = vec!["Runtime.disable"];
+    if !state.driven.on() {
+        off.push("Log.disable");
+    }
+    for method in off {
         let _ = cdp
             .send_within(method, json!({}), Some(&agent.page.session), SCRIPT_TIMEOUT)
             .await;

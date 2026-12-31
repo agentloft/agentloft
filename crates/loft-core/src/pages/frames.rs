@@ -266,8 +266,9 @@ impl Agent<'_> {
         mut args: Value,
     ) -> Result<Value, BrowserError> {
         args["refBase"] = json!(n * FRAME_REFS);
-        let body = script::helper_call(helper, &args);
+        let mut body = script::helper_call(helper, &args);
         let mut fresh = false;
+        let mut installed = 0;
         loop {
             let (frame, context) = self.frame_world(n, fresh).await?;
             let session = frame.session.as_deref().unwrap_or(&self.page.session);
@@ -300,9 +301,20 @@ impl Agent<'_> {
             if let Some(details) = reply.get("exceptionDetails") {
                 return Err(BrowserError::Script(exception_message(details)));
             }
+            // The helpers go to a document once (`script::install`).
+            if installed % 2 == 1 {
+                installed += 1;
+                body = script::helper_call(helper, &args);
+                continue;
+            }
             let text = reply["result"]["value"].as_str().ok_or_else(|| {
                 BrowserError::Script("the automation script returned nothing".into())
             })?;
+            if text == script::NOT_INSTALLED && installed < 4 {
+                installed += 1;
+                body = script::install();
+                continue;
+            }
             return serde_json::from_str(text)
                 .map_err(|e| BrowserError::Script(format!("unreadable automation result: {e}")));
         }

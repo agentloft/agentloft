@@ -1427,7 +1427,7 @@ async fn live_agents_drive_the_daemons_browser() {
         nav["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("\"title\": \"Built\""),
+            .contains("Title: Built"),
         "{nav}"
     );
     // The window that has the thread open hears that an agent is at work.
@@ -1443,8 +1443,8 @@ async fn live_agents_drive_the_daemons_browser() {
     assert_eq!(driven.0, thread.id);
     assert_eq!(driven.1.thread_id, thread.id);
 
-    let snap = bridge.tool("browser_snapshot", serde_json::json!({})).await;
-    let text = snap["content"][0]["text"].as_str().unwrap().to_owned();
+    // Where it arrived is told with it: no snapshot needed.
+    let text = nav["content"][0]["text"].as_str().unwrap().to_owned();
     assert!(text.contains("# Report"), "{text}");
     let ref_of = |what: &str| -> u32 {
         text.split("[ref=")
@@ -1510,7 +1510,7 @@ async fn live_agents_drive_the_daemons_browser() {
         element["content"][1]["text"]
             .as_str()
             .unwrap()
-            .contains("\"format\": \"jpeg\""),
+            .contains("\"format\":\"jpeg\""),
         "{element}"
     );
     let labelled = bridge
@@ -1530,7 +1530,7 @@ async fn live_agents_drive_the_daemons_browser() {
         same["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("\"matches\": true"),
+            .contains("\"matches\":true"),
         "{same}"
     );
     let console = bridge
@@ -1561,7 +1561,7 @@ async fn live_agents_drive_the_daemons_browser() {
         changed["content"][1]["text"]
             .as_str()
             .unwrap()
-            .contains("\"matches\": false"),
+            .contains("\"matches\":false"),
         "{changed}"
     );
     let network = bridge
@@ -1967,7 +1967,7 @@ async fn live_agents_name_their_tabs_and_hand_them_over() {
         again["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("\"existed\": true"),
+            .contains("\"existed\":true"),
         "{again}"
     );
     let snap = bridge
@@ -2013,7 +2013,7 @@ async fn live_agents_name_their_tabs_and_hand_them_over() {
         waiting["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("\"outcome\": \"waiting\""),
+            .contains("\"outcome\":\"waiting\""),
         "{waiting}"
     );
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -2047,8 +2047,8 @@ async fn live_agents_name_their_tabs_and_hand_them_over() {
         )
         .await;
     let text = done["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("\"outcome\": \"continued\""), "{done}");
-    assert!(text.contains("\"title\": \"Docs\""), "{done}");
+    assert!(text.contains("\"outcome\":\"continued\""), "{done}");
+    assert!(text.contains("\"title\":\"Docs\""), "{done}");
     assert_eq!(done["isError"], false);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -2067,7 +2067,7 @@ async fn live_agents_name_their_tabs_and_hand_them_over() {
 
     let status = bridge.tool("browser_status", serde_json::json!({})).await;
     let text = status["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("\"running\": true"), "{status}");
+    assert!(text.contains("\"running\":true"), "{status}");
     let closed = bridge
         .tool(
             "browser_tabs",

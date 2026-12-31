@@ -23,7 +23,7 @@
 
 use super::cdp::Event;
 use super::{Browser, Page, Pages, bad, check_url, first_real_entry, gone, lock};
-use super::{dialogs, frames, human};
+use super::{changes, dialogs, frames, human};
 use crate::BusMsg;
 use loft_page_script::{
     BrowserCommand, BrowserError, EVAL_TIMEOUT, Helper, NAVIGATION_TIMEOUT, SCRIPT_TIMEOUT,
@@ -95,6 +95,8 @@ pub(super) struct Driver {
     pub(super) drag: Mutex<Option<Value>>,
     /// The page's frames the helpers' world can't reach (`frames.rs`).
     pub(super) frames: Mutex<frames::Frames>,
+    /// What the agent has seen of the page (`changes.rs`).
+    pub(super) seen: changes::Seen,
     // Tabs and handoff (C)
     /// What the agent's tabs need kept (`agents.rs`).
     pub(super) tab: super::agents::TabDriver,
@@ -115,6 +117,42 @@ pub struct DriveOptions {
     /// The thread has full access: it may open any local file (its agent
     /// can read any anyway).
     pub any_local_file: bool,
+    /// A plain tool call, not a script's step: it waits a little for a
+    /// target that isn't there yet, and its result says what it changed
+    /// (`changes.rs`).
+    pub tool: bool,
+    /// `human_input` for the steps of a batch that are on a website, when
+    /// it began on a page of the user's own.
+    pub human_on_sites: bool,
+    /// Whether the rest of a batch is still wanted.
+    pub wanted: Wanted,
+}
+
+/// Asked between a batch's steps: whether the turn that called it goes on.
+#[derive(Clone, Default)]
+pub struct Wanted(pub Option<Arc<dyn Fn() -> bool + Send + Sync>>);
+
+impl Wanted {
+    pub(super) fn still(&self) -> bool {
+        self.0.as_ref().is_none_or(|wanted| wanted())
+    }
+}
+
+impl std::fmt::Debug for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Wanted(..)"
+        } else {
+            "Wanted"
+        })
+    }
+}
+
+impl Driver {
+    /// Which of the page's documents is there now.
+    pub(super) fn document(&self) -> u64 {
+        lock(&self.world).document
+    }
 }
 
 /// The main frame's loads, as the browser reports them.
@@ -300,6 +338,8 @@ impl Browser {
                 loads.error_page = url.starts_with("chrome-error:");
                 loads.committed = true;
                 loads.ready = None;
+                drop(loads);
+                self.captures.left(&page.id);
             }
             // A page (or a frame of it) loading a local file: only one the
             // daemon loaded itself (see `allow_file`).
@@ -371,7 +411,7 @@ impl Browser {
     }
 
     /// Tell whoever has the page's thread open that an agent is using it.
-    fn tell_driven(&self, page: &Page, driver: &Driver) {
+    pub(super) fn tell_driven(&self, page: &Page, driver: &Driver) {
         {
             let mut told = lock(&driver.told);
             if told.is_some_and(|at| at.elapsed() < TELL_EVERY) {
@@ -490,7 +530,47 @@ pub(super) struct Agent<'a> {
 }
 
 impl Agent<'_> {
+    /// A command, its result saying what it changed when a plain tool call
+    /// asked; never a password field's value.
     async fn run(&self, command: BrowserCommand) -> Result<Value, BrowserError> {
+        // What the page's own JavaScript returned is the page's.
+        let raw = matches!(
+            command,
+            BrowserCommand::Eval { .. }
+                | BrowserCommand::EvalOn { .. }
+                | BrowserCommand::WebMcp { .. }
+        );
+        let look = changes::look_after(&command).filter(|_| self.options.tool);
+        let ran = match command {
+            BrowserCommand::Batch { steps } => self.batch(steps).await,
+            command => match look {
+                Some(look) => {
+                    let before = self.look_before().await;
+                    match self.run_one(command).await {
+                        Ok(result) => Ok(self.with_changes(&before, look, result).await),
+                        Err(err) => Err(err),
+                    }
+                }
+                None => self.run_one(command).await,
+            },
+        };
+        match ran {
+            Ok(mut value) => {
+                self.tell_dialog(&mut value);
+                if !raw {
+                    self.driver.seen.hide_in(&mut value);
+                }
+                Ok(value)
+            }
+            Err(BrowserError::Action(why)) => {
+                Err(BrowserError::Action(self.driver.seen.hide(&why)))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// One command, or one step of a batch.
+    pub(super) async fn run_one(&self, command: BrowserCommand) -> Result<Value, BrowserError> {
         // A page held by a dialog runs nothing else until it is answered.
         if !matches!(command, BrowserCommand::Dialog { .. })
             && let Some(dialog) = self.driver.dialogs.held()
@@ -525,6 +605,12 @@ impl Agent<'_> {
             other => other,
         };
         let mut value = result?;
+        self.tell_dialog(&mut value);
+        Ok(value)
+    }
+
+    /// Say in a result that a dialog holds the page, or was answered.
+    pub(super) fn tell_dialog(&self, value: &mut Value) {
         if let Some(object) = value.as_object_mut() {
             if let Some(dialog) = self.driver.dialogs.held() {
                 object.insert("dialog".into(), dialog.json());
@@ -541,7 +627,6 @@ impl Agent<'_> {
                 object.insert("dialog_answered".into(), settled);
             }
         }
-        Ok(value)
     }
 
     async fn run_command(&self, command: BrowserCommand) -> Result<Value, BrowserError> {
@@ -563,7 +648,14 @@ impl Agent<'_> {
                 let result = self.reload().await?;
                 Ok(self.with_challenge(result).await)
             }
-            BrowserCommand::Snapshot { within } => self.snapshot(within.as_deref()).await,
+            BrowserCommand::Snapshot {
+                accessibility: true,
+                ..
+            } => self.accessibility().await,
+            BrowserCommand::Snapshot { within, full, .. } if self.options.tool => {
+                self.told_snapshot(within.as_deref(), full).await
+            }
+            BrowserCommand::Snapshot { within, .. } => self.snapshot(within.as_deref()).await,
             BrowserCommand::Click {
                 target,
                 button,
@@ -650,6 +742,9 @@ impl Agent<'_> {
                 Ok(self.after_action(before, result).await)
             }
             BrowserCommand::WebMcp { call, input } => self.webmcp(call, input).await,
+            BrowserCommand::Batch { .. } => {
+                Err(BrowserError::Unsupported("a batch inside a batch".into()))
+            }
             // Scripts (D)
             BrowserCommand::Execute { .. } => Err(BrowserError::Unsupported(
                 "a script runs in the daemon (`browser_execute`), not on a page".into(),
@@ -760,12 +855,26 @@ impl Agent<'_> {
             || !lock(&self.browser.pages).contains_key(&self.page.id)
     }
 
-    fn mark(&self) -> Mark {
+    pub(super) fn mark(&self) -> Mark {
         lock(&self.driver.loads).mark()
     }
 
     fn progress(&self, mark: Mark) -> Progress {
         lock(&self.driver.loads).progress(mark)
+    }
+
+    /// Whether a load began since `mark`, or the page asked for one.
+    pub(super) fn load_began(&self, mark: Mark) -> bool {
+        self.progress(mark).started
+    }
+
+    pub(super) fn load_asked(&self, mark: Mark) -> bool {
+        self.progress(mark).asked
+    }
+
+    /// The last action's effects were waited for already.
+    pub(super) fn forget_owed(&self) {
+        *lock(&self.driver.owed) = None;
     }
 
     /// The helpers' world in the current document, made if need be.
@@ -853,14 +962,20 @@ impl Agent<'_> {
 
     /// Run a helper from `agent.js` and parse its JSON.
     pub(super) async fn helper(&self, helper: Helper, args: Value) -> Result<Value, BrowserError> {
-        let reply = self
-            .evaluate(
-                &script::helper_call(helper, &args),
-                In::Helpers,
-                SCRIPT_TIMEOUT,
-                "waiting for the page to run the automation script",
-            )
-            .await?
+        const WHAT: &str = "waiting for the page to run the automation script";
+        let call = script::helper_call(helper, &args);
+        let run = async |body: &str| self.evaluate(body, In::Helpers, SCRIPT_TIMEOUT, WHAT).await;
+        let mut reply = run(&call).await?;
+        // The first in this document (or, again, in the one that came
+        // meanwhile): the helpers go there once.
+        for _ in 0..3 {
+            if reply.as_deref() != Some(script::NOT_INSTALLED) {
+                break;
+            }
+            run(&script::install()).await?;
+            reply = run(&call).await?;
+        }
+        let reply = reply
             .ok_or_else(|| BrowserError::Script("the automation script returned nothing".into()))?;
         serde_json::from_str(&reply)
             .map_err(|e| BrowserError::Script(format!("unreadable automation result: {e}")))

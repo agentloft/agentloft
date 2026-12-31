@@ -192,6 +192,18 @@ struct Combo {
 
 /// `"Control+Shift+K"` → [Control, Shift] + `K`. A `+` that would start a
 /// part is the `+` key (`Shift++`); a lone space is the Space key.
+/// Whether `key` is one `press` knows, without pressing it.
+pub(super) fn check_key(key: &str) -> Result<(), BrowserError> {
+    parse_combo(key).map(drop)
+}
+
+/// Whether `name` is a key that can be held during a click.
+pub(super) fn check_modifier(name: &str) -> Result<(), BrowserError> {
+    modifier_key(name).map(drop).ok_or_else(|| {
+        BrowserError::Action(format!("unknown modifier {name:?}; use {MODIFIER_NAMES}"))
+    })
+}
+
 fn parse_combo(combo: &str) -> Result<Combo, BrowserError> {
     let trimmed = combo.trim();
     if trimmed.is_empty() {

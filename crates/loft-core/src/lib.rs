@@ -1522,6 +1522,7 @@ impl Core {
             // temporary folder); local pages from the workspace.
             file_roots,
             any_local_file,
+            ..pages::DriveOptions::default()
         }
     }
 

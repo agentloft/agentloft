@@ -836,7 +836,7 @@ mod tests {
             .unwrap_err();
         assert!(clicked.to_string().contains("read-only"), "{clicked}");
         pages
-            .drive(&docs, BrowserCommand::Snapshot { within: None }, search)
+            .drive(&docs, BrowserCommand::snapshot(), search)
             .await
             .unwrap();
         pages.set_agent(&docs, |a| a.read_only = false);
@@ -855,7 +855,7 @@ mod tests {
             .unwrap();
         assert!(!fresh && Arc::ptr_eq(&again, &handover));
         let busy = pages
-            .drive(&docs, BrowserCommand::Snapshot { within: None }, search)
+            .drive(&docs, BrowserCommand::snapshot(), search)
             .await
             .unwrap_err();
         assert!(busy.to_string().contains("handed to the person"), "{busy}");

@@ -24,11 +24,12 @@ pub use capture::{
     NetworkStopOptions, RecordingOptions, Region, ScreenshotOptions, ShotScale,
 };
 pub use command::{
-    BrowserCommand, BrowserError, DEFAULT_WAIT, EVAL_TIMEOUT, EXECUTE_TIMEOUT, MAX_EXECUTE_TIMEOUT,
-    MAX_WAIT, MouseButton, NAVIGATION_TIMEOUT, SCRIPT_TIMEOUT, ScrollEdge, TabsOp, Target,
+    BrowserCommand, BrowserError, DEFAULT_WAIT, EVAL_TIMEOUT, EXECUTE_TIMEOUT, MAX_BATCH,
+    MAX_EXECUTE_TIMEOUT, MAX_WAIT, MouseButton, NAVIGATION_TIMEOUT, SCRIPT_TIMEOUT, ScrollEdge,
+    TARGET_WAIT, TabsOp, Target,
 };
 pub use script::{Helper, MAX_EVAL_CHARS, action_result, eval_reply};
 pub use snapshot::{
     Block, BlockKind, ElementInfo, FormattedSnapshot, FrameInfo, MAX_SNAPSHOT_CHARS, PageSnapshot,
-    Part, Viewport, format_snapshot,
+    Part, Viewport, format_lines, format_snapshot,
 };

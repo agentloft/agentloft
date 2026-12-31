@@ -83,7 +83,7 @@ impl Tabs for ThreadTabs {
             );
             let reply = self
                 .core
-                .browser_call(&self.thread, Some(tab), command)
+                .browser_step(&self.thread, Some(tab), command, false)
                 .await
                 .map_err(|error| error.message)?;
             let mut value = reply.value;

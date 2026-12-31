@@ -37,6 +37,13 @@ pub struct PageSnapshot {
     /// blocks that stand for them ([`Block::frame`] counts from 1).
     #[serde(default)]
     pub frames: Vec<FrameInfo>,
+    /// What has the focus (`[ref=3] input "Name"`), if anything does.
+    #[serde(default)]
+    pub focus: String,
+    /// What the page's secret fields hold, for the host to keep out of all
+    /// it passes on; never shown.
+    #[serde(default, skip_serializing)]
+    pub secrets: Vec<String>,
 }
 
 /// A frame of another site, as its `<iframe>` says.
@@ -100,7 +107,7 @@ pub enum Part {
     Element(ElementInfo),
 }
 
-/// An interactive element tagged with `data-loft-ref`.
+/// An interactive element, by its number in the helpers' world.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ElementInfo {
@@ -117,9 +124,6 @@ pub struct ElementInfo {
     /// Input type (`text`, `email`, `password`, …).
     #[serde(default, rename = "type")]
     pub input_type: Option<String>,
-    /// The form field's `name` attribute.
-    #[serde(default)]
-    pub field: Option<String>,
     #[serde(default)]
     pub value: Option<String>,
     #[serde(default)]
@@ -132,6 +136,17 @@ pub struct ElementInfo {
     pub expanded: Option<bool>,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub invalid: bool,
+    #[serde(default)]
+    pub focused: bool,
+    /// The shortest selector that finds only it (`#email`, `[name=q]`,
+    /// `testid=save`). Without one, its role and name do:
+    /// `role=button[name="Save"]`, with `>> nth=N` when `nth` is set.
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub nth: Option<u32>,
     /// A field holds something typed into it; what is never shown.
     #[serde(default)]
     pub filled: bool,
@@ -162,6 +177,17 @@ impl PageSnapshot {
             .filter(|p| matches!(p, Part::Element(_)))
             .count()
     }
+}
+
+/// The outline's lines alone, one per block (a code block is one line of
+/// several), for telling what changed.
+pub fn format_lines(snapshot: &PageSnapshot) -> Vec<String> {
+    snapshot
+        .blocks
+        .iter()
+        .map(|block| format_block(block, &snapshot.url))
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// Renders the outline, keeping it under about `max_chars` characters.
@@ -296,8 +322,10 @@ pub fn format_element(e: &ElementInfo, page_url: &str) -> String {
     {
         let _ = write!(out, " type={t}");
     }
-    if let Some(field) = e.field.as_deref().filter(|f| !f.is_empty()) {
-        let _ = write!(out, " name={}", quoted(&one_line(field, 60)));
+    if let Some(selector) = e.selector.as_deref().filter(|s| !s.is_empty()) {
+        let _ = write!(out, " {selector}");
+    } else if let Some(nth) = e.nth {
+        let _ = write!(out, " nth={nth}");
     }
     if let Some(p) = e
         .placeholder
@@ -343,6 +371,12 @@ pub fn format_element(e: &ElementInfo, page_url: &str) -> String {
     }
     if e.disabled {
         flags.push("disabled");
+    }
+    if e.invalid {
+        flags.push("invalid");
+    }
+    if e.focused {
+        flags.push("focused");
     }
     if !flags.is_empty() {
         let _ = write!(out, " ({})", flags.join(", "));
@@ -479,11 +513,11 @@ mod tests {
                     ")"
                 ]},
                 {"kind": "item", "parts": [
-                    {"ref": 7, "role": "input", "name": "Email", "type": "email", "field": "email",
+                    {"ref": 7, "role": "input", "name": "Email", "type": "email", "selector": "[name=email]",
                      "placeholder": "you@example.com", "value": "a@b.c"},
                     {"ref": 8, "role": "input", "name": "Search", "type": "text", "placeholder": "Search"},
                     {"ref": 9, "role": "checkbox", "name": "Remember me", "checked": true},
-                    {"ref": 10, "role": "select", "name": "Size", "field": "size", "value": "M",
+                    {"ref": 10, "role": "select", "name": "Size", "nth": 1, "value": "M",
                      "options": ["S", "M", "L"], "optionCount": 3},
                     {"ref": 11, "role": "button", "name": "Save", "disabled": true},
                     {"ref": 12, "role": "tab", "name": "Code", "selected": true},
@@ -502,9 +536,9 @@ mod tests {
         );
         assert_eq!(
             lines[4],
-            "- [ref=7] input \"Email\" type=email name=\"email\" placeholder=\"you@example.com\" \
+            "- [ref=7] input \"Email\" type=email [name=email] placeholder=\"you@example.com\" \
              value=\"a@b.c\" [ref=8] input \"Search\" [ref=9] checkbox \"Remember me\" (checked) \
-             [ref=10] select \"Size\" name=\"size\" value=\"M\" options=[\"S\", \"M\", \"L\"] \
+             [ref=10] select \"Size\" nth=1 value=\"M\" options=[\"S\", \"M\", \"L\"] \
              [ref=11] button \"Save\" (disabled) [ref=12] tab \"Code\" (selected) \
              [ref=13] button \"Menu\" (collapsed)"
         );

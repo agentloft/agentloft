@@ -182,7 +182,7 @@ mod tests {
 
         let (tab, cmd) = command("snapshot", &Value::Null).unwrap();
         assert_eq!(tab, None);
-        assert_eq!(cmd, BrowserCommand::Snapshot { within: None });
+        assert_eq!(cmd, BrowserCommand::snapshot());
 
         // A numeric tab is its decimal string; `ref=` forms are numbers.
         let (tab, cmd) = command("hover", &json!({"ref_id": "ref=12", "tab": 4})).unwrap();

@@ -80,6 +80,14 @@ pub enum Helper {
     // Scripts (D)
     /// Elements found by a chain of steps, given refs (`Locate`).
     Locate,
+    /// What took the press aimed at an element instead of it (`Aim` with
+    /// `watch`): `{ok, missed}`.
+    Pressed,
+    /// Start counting what changes on the page: `{ok, url, title, focus}`.
+    Watch,
+    /// Wait until that has settled: `{ok, changes, quiet}`, or `fresh` when
+    /// the document is another.
+    Settle,
 }
 
 impl Helper {
@@ -102,11 +110,13 @@ impl Helper {
             Helper::FrameOffset => "loftFrameOffset",
             // Scripts (D)
             Helper::Locate => "loftLocate",
+            Helper::Pressed => "loftPressed",
+            Helper::Watch => "loftWatch",
+            Helper::Settle => "loftSettle",
         }
     }
 
-    #[cfg(test)]
-    const ALL: [Helper; 16] = [
+    const ALL: [Helper; 19] = [
         Helper::FrameOffset,
         Helper::Snapshot,
         Helper::Click,
@@ -123,15 +133,34 @@ impl Helper {
         Helper::Wait,
         Helper::Probe,
         Helper::Locate,
+        Helper::Pressed,
+        Helper::Watch,
+        Helper::Settle,
     ];
 }
 
-/// A body that runs one helper with `args` and returns its JSON result.
+/// A body that runs one helper with `args` and returns its JSON result, in
+/// a world where [`install`] ran; [`NOT_INSTALLED`] where it hasn't. The
+/// helpers are sent once per document, not with every call.
 pub fn helper_call(helper: Helper, args: &Value) -> String {
     // serde_json output is a valid JS expression (ES2019+ accepts U+2028).
     format!(
-        "const ARGS = {args};\n{AGENT_JS}\nreturn JSON.stringify(await {}(ARGS));\n",
+        "if (!globalThis.__loftRun) return {NOT_INSTALLED:?};\n\
+         return JSON.stringify(await globalThis.__loftRun({:?}, {args}));\n",
         helper.function()
+    )
+}
+
+/// What [`helper_call`] returns in a world without the helpers.
+pub const NOT_INSTALLED: &str = "not installed";
+
+/// A body that puts the helpers in a world of ours, for [`helper_call`].
+pub fn install() -> String {
+    let names: Vec<&str> = Helper::ALL.iter().map(|h| h.function()).collect();
+    format!(
+        "globalThis.__loftRun = async (name, ARGS) => {{\n{AGENT_JS}\n\
+         return attempt({{ {} }}[name], ARGS);\n}};\n",
+        names.join(", ")
     )
 }
 
@@ -287,9 +316,8 @@ mod tests {
             Helper::Focus,
             &json!({"ref": 3, "text": "a\"b</script>\u{2028}"}),
         );
-        assert!(body.starts_with(r#"const ARGS = {"ref":3,"text":"a\"b</script>"#));
-        assert!(body.ends_with("return JSON.stringify(await loftFocus(ARGS));\n"));
-        assert!(body.contains("function loftSnapshot(args)"));
+        assert!(body.contains(r#"__loftRun("loftFocus", {"ref":3,"text":"a\"b</script>"#));
+        assert!(install().contains("function loftSnapshot(args)"));
     }
 
     #[test]

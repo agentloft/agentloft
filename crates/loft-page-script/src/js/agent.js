@@ -1,8 +1,8 @@
 // Agentloft browser automation helpers.
 //
-// This file is the body of an async function. The host prepends
-// `const ARGS = {...};` and appends `return JSON.stringify(await <helper>(ARGS));`,
-// then runs it in an isolated world named "agentloft" (a DevTools isolated
+// This file is the body of an async function with `ARGS` in scope
+// (`script.rs`): installed once per document as `__loftRun(helper, ARGS)`,
+// in an isolated world named "agentloft" (a DevTools isolated
 // world in the daemon's browser): page scripts can neither see nor patch
 // these helpers or the built-ins they use. Nothing is left in the page:
 // refs live in this world (a WeakMap from element to number), not in the
@@ -43,6 +43,39 @@ if (!state.frames) state.frames = new WeakMap();
 // In such a frame, refs count from the frame's number × 100000, so a ref
 // says which frame it is in.
 if (ARGS.refBase && state.nextRef <= ARGS.refBase) state.nextRef = ARGS.refBase + 1;
+// Fields that were secret once stay so ("show password" makes one plain).
+if (!state.secret) state.secret = new WeakSet();
+
+// How long something on top of an element is given to go (a toast fading,
+// a layout settling).
+const COVER_WAIT = 400;
+
+function pause(ms) {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
+// Run a helper, again and again while what it needs isn't there yet: for
+// `args.wait` ms when nothing matches, the element is disabled or a select
+// lacks the option; for a moment when something is on top. A failure that
+// was waited for says where the page is and what comes closest.
+async function attempt(helper, args) {
+  const started = performance.now();
+  for (;;) {
+    const result = await helper(args);
+    if (!result || result.ok !== false) return result;
+    const waited = performance.now() - started;
+    const limit = ['no_match', 'disabled', 'no_option'].includes(result.code) ? args.wait || 0
+      : result.code === 'covered' ? COVER_WAIT : 0;
+    if (waited < limit) {
+      await pause(40);
+      continue;
+    }
+    if (args.wait && result.code === 'no_match') {
+      result.error += ' (waited ' + (args.wait / 1000) + ' s) at ' + location.href + '. ' + closestControls(args.target);
+    }
+    return result;
+  }
+}
 
 // -- refs ---------------------------------------------------------------------
 
@@ -100,9 +133,25 @@ function isEditable(el) {
 // A password, a one-time code or a card's number: its value is never shown.
 function isSecret(el) {
   if (!el || el.nodeType !== 1) return false;
-  if (el.localName === 'input' && String(el.type || '').toLowerCase() === 'password') return true;
+  if (state.secret.has(el)) return true;
   const tokens = String(el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
-  return tokens.some((token) => SECRET_AUTOCOMPLETE.has(token));
+  const secret = (el.localName === 'input' && (String(el.type || '').toLowerCase() === 'password' ||
+      (isTextField(el) && /passw(or)?d|passphrase/i.test((el.getAttribute('name') || '') + ' ' + el.id)))) ||
+    tokens.some((token) => SECRET_AUTOCOMPLETE.has(token));
+  if (secret) state.secret.add(el);
+  return secret;
+}
+
+// What secret fields hold now: the host keeps it out of all it passes on.
+function secretValues() {
+  const out = [];
+  for (const root of openRoots()) {
+    for (const el of root.querySelectorAll('input')) {
+      if (isSecret(el) && el.value) out.push(String(el.value).slice(0, 500));
+      if (out.length >= 20) return out;
+    }
+  }
+  return out;
 }
 
 function roleOf(el, style) {
@@ -153,6 +202,15 @@ function roleOf(el, style) {
     if (named && text.length <= 120) return 'clickable';
   }
   return null;
+}
+
+// Every role `role=` finds it by: its ARIA one, and what an outline calls it.
+function rolesOf(el) {
+  const shown = roleOf(el, styleOf(el));
+  const roles = new Set([ariaRole(el), shown].filter(Boolean));
+  if (['input', 'textarea', 'editable'].includes(shown)) roles.add('textbox');
+  if (shown === 'select') roles.add('combobox');
+  return roles;
 }
 
 // A label's own words, without those of the controls in it (a select's
@@ -233,7 +291,7 @@ function fieldValue(el, info) {
   else info.filled = true;
 }
 
-function describe(el, role) {
+function describeElement(el, role) {
   const info = { ref: refFor(el), role, name: clip(accessibleName(el), 200) };
   const tag = el.localName;
   if (role === 'link' && tag === 'a') {
@@ -251,18 +309,15 @@ function describe(el, role) {
       if (el.value) info.value = clip(el.value, 40);
     }
     if (role === 'checkbox' || role === 'radio') info.checked = !!el.checked;
-    if (el.name) info.field = el.name;
   } else if (tag === 'textarea') {
     if (el.placeholder) info.placeholder = clip(squash(el.placeholder), 120);
     fieldValue(el, info);
-    if (el.name) info.field = el.name;
   } else if (tag === 'select') {
     const options = [...el.options];
     info.optionCount = options.length;
     info.options = options.slice(0, 25).map((o) => clip(squash(o.label || o.text), 80));
     const selected = [...el.selectedOptions].map((o) => squash(o.label || o.text)).join(', ');
     if (selected) info.value = clip(selected, 200);
-    if (el.name) info.field = el.name;
   } else {
     const checked = el.getAttribute('aria-checked');
     if (checked === 'true' || checked === 'false') info.checked = checked === 'true';
@@ -272,7 +327,147 @@ function describe(el, role) {
   const expanded = el.getAttribute('aria-expanded');
   if (expanded === 'true' || expanded === 'false') info.expanded = expanded === 'true';
   if (el.disabled || el.getAttribute('aria-disabled') === 'true') info.disabled = true;
+  if (el.getAttribute('aria-invalid') === 'true') info.invalid = true;
+  if (el === deepActiveElement()) info.focused = true;
   return info;
+}
+
+// -- selectors an agent can use -----------------------------------------------
+
+// The document and every open shadow root in it.
+function openRoots() {
+  const out = [];
+  const stack = [document];
+  while (stack.length) {
+    const root = stack.pop();
+    out.push(root);
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) stack.push(el.shadowRoot);
+  }
+  return out;
+}
+
+// An id or a name a person gave, not one a build or a framework makes up
+// (`:r3:`, `ember1042`, `input-8f3a2c`), which is another one next time.
+function isStable(token) {
+  return /^[A-Za-z][\w-]{0,39}$/.test(token) && !/\d{3,}|(?=[a-f-]*\d)[a-f\d]{6,}/i.test(token);
+}
+
+// What makes selectors for the elements of one outline.
+function selectorMaker() {
+  const roots = openRoots();
+  const only = (css, el) => {
+    let found = null;
+    for (const root of el.ownerDocument === document ? roots : [el.ownerDocument]) {
+      for (const other of root.querySelectorAll(css)) {
+        if (found) return false;
+        found = other;
+      }
+    }
+    return found === el;
+  };
+  // Every visible control by the roles `role=` knows it by.
+  let controls = null;
+  const alike = (role, name) => {
+    if (!controls) {
+      controls = new Map();
+      const widgets = INTERACTIVE + ',' + [...ARIA_WIDGETS].map((r) => '[role=' + r + ']').join(',');
+      for (const el of queryDeep(document, widgets)) {
+        if (!isVisible(el)) continue;
+        const own = accessibleName(el);
+        for (const r of rolesOf(el)) {
+          const key = r + '\n' + own;
+          if (!controls.has(key)) controls.set(key, []);
+          controls.get(key).push(el);
+        }
+      }
+    }
+    return controls.get(role + '\n' + name) || [];
+  };
+  const path = (el) => {
+    const steps = [];
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      if (n !== el && isStable(n.id) && only('#' + n.id, n)) {
+        steps.unshift('#' + n.id);
+        break;
+      }
+      const twins = n.parentElement ? [...n.parentElement.children].filter((o) => o.localName === n.localName) : [n];
+      steps.unshift(n.localName + (twins.length > 1 ? ':nth-of-type(' + (twins.indexOf(n) + 1) + ')' : ''));
+      const css = steps.join('>');
+      if (only(css, el)) return css;
+    }
+    const css = steps.join('>');
+    return only(css, el) ? css : null;
+  };
+  // Adds the shortest there is: `selector`, or `nth` among those of its
+  // role and name; neither when the role and name say it all.
+  return (el, info) => {
+    // In a frame of this site: through its <iframe>.
+    if (el.ownerDocument !== document) {
+      const frame = el.ownerDocument.defaultView && el.ownerDocument.defaultView.frameElement;
+      if (!frame || frame.ownerDocument !== document) return;
+      const outer = isStable(frame.id) && only('#' + frame.id, frame) ? '#' + frame.id : path(frame);
+      const inner = isStable(el.id) && only('#' + el.id, el) ? '#' + el.id : path(el);
+      if (outer && inner) info.selector = outer + ' >> frame >> ' + inner;
+      return;
+    }
+    if (isStable(el.id) && only('#' + el.id, el)) {
+      info.selector = '#' + el.id;
+      return;
+    }
+    const testid = el.getAttribute('data-testid');
+    if (testid && /^[\w-]{1,60}$/.test(testid) && only('[data-testid="' + testid + '"]', el)) {
+      info.selector = 'testid=' + testid;
+      return;
+    }
+    if (isFormField(el) && isStable(el.name || '')) {
+      const css = '[name=' + el.name + ']';
+      if (only(css, el)) {
+        info.selector = css;
+        return;
+      }
+    }
+    const name = accessibleName(el);
+    if (name && name.length <= 80 && !name.includes('"') && info.role !== 'clickable') {
+      const same = alike(info.role, name);
+      if (same.length === 1) return;
+      const n = same.indexOf(el);
+      if (n >= 0) {
+        info.nth = n;
+        return;
+      }
+    }
+    const css = path(el);
+    if (css) info.selector = css;
+  };
+}
+
+// The controls whose words come closest to what a target asked for.
+function closestControls(target) {
+  const words = (text) => String(text || '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1);
+  const syntax = new Set(['css', 'text', 'role', 'name', 'label', 'placeholder', 'testid', 'nth', 'data', 'type', 'input']);
+  const wanted = words(target && target.selector).filter((w) => !syntax.has(w));
+  const scored = [];
+  for (const el of queryDeep(document, INTERACTIVE).slice(0, 1000)) {
+    if (!isVisible(el)) continue;
+    const role = roleOf(el, styleOf(el));
+    if (!role) continue;
+    const own = words([accessibleName(el), el.id, el.getAttribute('name'), el.getAttribute('placeholder')].join(' '));
+    let score = 0;
+    for (const w of wanted) {
+      if (own.includes(w)) score += 2;
+      else if (w.length > 3 && own.some((o) => o.length > 3 && (o.startsWith(w.slice(0, 4)) || w.startsWith(o)))) score += 1;
+      else if (w === role) score += 0.5;
+    }
+    if (score > 0) scored.push([score, el]);
+  }
+  scored.sort((a, b) => b[0] - a[0]);
+  if (!scored.length) return 'No control there has a similar name; take a snapshot.';
+  return 'Closest controls: ' + scored.slice(0, 5).map(([, el]) => withRef(el)).join(', ') + '.';
+}
+
+function withRef(el) {
+  return '[ref=' + refFor(el) + '] ' + shortDescription(el);
 }
 
 function shortDescription(el) {
@@ -336,10 +531,16 @@ function hostOf(src) {
 // the page's text, no modal dialog is open, and something is left out.
 function snapshotScope(within) {
   const body = document.body;
-  const result = { root: body, notes: [], header: [] };
+  const result = { root: body, notes: [], header: [], over: [] };
   if (within && within !== 'page' && within !== 'body') {
     const target = /^\d+$/.test(within.trim()) ? { ref: Number(within) } : { selector: within };
-    const found = resolve(target);
+    let found = resolve(target);
+    // Words rather than a selector: the row or record they are in.
+    if (!found.el && !target.ref) {
+      const records = new Set(containers(within).map(recordOf));
+      if (records.size === 1) found = { el: [...records][0] };
+      else if (records.size > 1) found = { error: fail('ambiguous', records.size + ' places hold it') };
+    }
     if (found.el) {
       result.root = found.el;
       result.notes.push('Only ' + shortDescription(found.el) + ' (within ' + JSON.stringify(within) +
@@ -397,9 +598,10 @@ function scopeToMainArea(result) {
     const target = el.ownerDocument.getElementById(id);
     return !!target && (target === main || isInside(target, main) || isInside(main, target));
   };
+  const over = floatingOver(main);
   let leftOut = 0;
   for (const el of queryDeep(document, INTERACTIVE)) {
-    if (kept.has(el) || isInside(el, main) || skipsToMain(el) || !isVisible(el)) continue;
+    if (kept.has(el) || isInside(el, main) || over.some((box) => isInside(el, box)) || skipsToMain(el) || !isVisible(el)) continue;
     leftOut++;
     if (leftOut >= MAX_LEFT_OUT) break;
   }
@@ -410,13 +612,47 @@ function scopeToMainArea(result) {
   const verb = leftOut === 1 ? 'is' : 'are';
   result.root = main;
   result.header = header;
+  result.over = over;
   result.notes.push('Scoped to the page\'s main area: ' + count + ' ' + noun + ' outside it ' +
-    '(navigation, sidebars, footer) ' + verb + ' not shown; take a snapshot with within "page" ' +
-    'to include them.');
+    '(navigation, sidebars, footer) ' + verb + ' not shown; within: "page" shows them.');
   return result;
 }
 
+// What lies over the page outside its main area and may be in the way or
+// news: a cookie bar, a dialog that isn't marked as one, a toast.
+function floatingOver(main) {
+  const out = [];
+  const look = (el, depth) => {
+    if (el === main || out.length >= 4 || SKIP_TAGS.has(el.localName)) return;
+    if (el.matches('nav,header,[role=navigation],[role=banner]')) return;
+    const style = styleOf(el);
+    if (style.display === 'none') return;
+    const floats = style.position === 'fixed' || el.matches('dialog[open],[role=dialog],[role=alertdialog],[role=alert],[role=status]');
+    if (floats && !isInside(main, el)) {
+      const text = textOf(el);
+      if (text && text.length <= 3000 && isVisible(el)) {
+        out.push(el);
+        return;
+      }
+    }
+    if (depth < 12) for (const child of el.children) look(child, depth + 1);
+  };
+  if (document.body) look(document.body, 0);
+  return out;
+}
+
 function loftSnapshot(args) {
+  if (args.done && state.watch) {
+    state.watch.observer.disconnect();
+    state.watch = null;
+  }
+  // Refs alone reach into another site's frame.
+  const addSelector = args.refBase || args.selectors === false ? () => {} : selectorMaker();
+  const describe = (el, role) => {
+    const info = describeElement(el, role);
+    addSelector(el, info);
+    return info;
+  };
   const maxBlocks = Math.min(args.maxBlocks || MAX_BLOCKS, MAX_BLOCKS);
   const blocks = [];
   const frames = [];
@@ -600,6 +836,12 @@ function loftSnapshot(args) {
     }
     if (scope.root) walk(scope.root, { muteText: false, shortCell: false, skip: new Set(scope.header) });
     flush();
+    for (const box of scope.over) {
+      begin('text');
+      pushText('Over the page:');
+      walk(box, { muteText: false, shortCell: false });
+      flush();
+    }
   } catch (e) {
     if (e !== STOP) throw e;
   }
@@ -618,6 +860,8 @@ function loftSnapshot(args) {
     notes: scope.notes,
     frames,
     truncated,
+    focus: focusNow(),
+    secrets: secretValues(),
   };
 }
 
@@ -657,6 +901,41 @@ function textMatcher(value) {
   return (s) => squash(s).toLowerCase().includes(want);
 }
 
+// The innermost elements under `scope` whose text holds `value` (or, when
+// it is quoted, is exactly that): going down only where the text is.
+function innermostText(scope, value) {
+  const quoted = /^\s*(["'])(.*)\1[is]?\s*$/.exec(value);
+  const want = squash(quoted ? quoted[2] : value);
+  const lower = want.toLowerCase();
+  const out = [];
+  if (!want) return out;
+  const look = (el) => {
+    if (SKIP_TAGS.has(el.localName) || el.localName === 'select') return false;
+    const button = el.localName === 'input' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase());
+    const text = button ? squash(el.value) : textOf(el);
+    if (!text.toLowerCase().includes(lower)) return false;
+    let inside = false;
+    for (const child of el.children) inside = look(child) || inside;
+    if (inside) return true;
+    if (quoted && text !== want) return false;
+    out.push(el);
+    return true;
+  };
+  const top = scope.nodeType === 9 ? [scope.documentElement] : [scope];
+  // A component's text isn't part of its host's.
+  for (const el of allElements(scope).concat(scope)) if (el.shadowRoot) top.push(...el.shadowRoot.children);
+  for (const el of top) if (el) look(el);
+  return preferWhole(out, textOf, want);
+}
+
+// Of what holds the words, what is just those words, if anything is: "Edit"
+// is the Edit button, not "Editing Contoso".
+function preferWhole(found, nameOf, value) {
+  const want = squash(value).toLowerCase();
+  const whole = found.length > 1 ? found.filter((el) => nameOf(el).toLowerCase() === want) : [];
+  return whole.length ? whole : found;
+}
+
 // One step of a selector, from each element (or document) in `scopes`.
 function selectStep(scopes, step) {
   const out = [];
@@ -670,17 +949,13 @@ function selectStep(scopes, step) {
         for (const el of queryDeep(scope, value)) add(el);
         break;
       case 'text': {
-        const matches = textMatcher(value);
-        const hits = allElements(scope).filter((el) => !SKIP_TAGS.has(el.localName) && matches(textOf(el)));
-        // The innermost elements holding the text.
-        for (const el of hits) if (!hits.some((other) => other !== el && el.contains(other))) add(el);
+        for (const el of innermostText(scope, value)) add(el);
         break;
       }
       case 'label': {
         const matches = textMatcher(value);
-        for (const el of allElements(scope)) {
-          if ((isFormField(el) || isEditable(el)) && matches(accessibleName(el))) add(el);
-        }
+        const found = allElements(scope).filter((el) => (isFormField(el) || isEditable(el)) && matches(accessibleName(el)));
+        for (const el of preferWhole(found, accessibleName, value)) add(el);
         break;
       }
       case 'placeholder': {
@@ -701,13 +976,8 @@ function selectStep(scopes, step) {
         if (!m) throw new SyntaxError('role selectors look like role=button[name="Save"]');
         const role = m[1].toLowerCase();
         const matches = m[2] ? textMatcher(m[2]) : null;
-        for (const el of allElements(scope)) {
-          const own = (el.getAttribute('role') || '').toLowerCase().split(/\s+/)[0];
-          const r = own || roleOf(el, styleOf(el));
-          const same = r === role || (role === 'textbox' && (r === 'input' || r === 'textarea' || r === 'editable')) ||
-            (role === 'combobox' && r === 'select');
-          if (same && (!matches || matches(accessibleName(el)))) add(el);
-        }
+        const found = allElements(scope).filter((el) => rolesOf(el).has(role) && (!matches || matches(accessibleName(el))));
+        for (const el of m[2] ? preferWhole(found, accessibleName, m[2]) : found) add(el);
         break;
       }
       default:
@@ -719,8 +989,8 @@ function selectStep(scopes, step) {
 
 // All the elements a selector matches: steps chained with `>>`, `frame`
 // entering iframes (this site's own), `nth=N` picking one of the matches.
-function selectAll(selector) {
-  let scopes = [document];
+function selectAll(selector, from) {
+  let scopes = from || [document];
   for (const raw of selector.split('>>')) {
     const step = raw.trim();
     if (!step) continue;
@@ -740,6 +1010,9 @@ function selectAll(selector) {
     const nth = /^nth=(-?\d+)$/.exec(step);
     if (nth) {
       const n = Number(nth[1]);
+      // Counted as a person would: among what can be seen, if any can.
+      const seen = scopes.filter((el) => el.nodeType === 1 && isVisible(el));
+      if (seen.length) scopes = seen;
       const pick = scopes[n < 0 ? scopes.length + n : n];
       scopes = pick ? [pick] : [];
       continue;
@@ -749,8 +1022,74 @@ function selectAll(selector) {
   return scopes.filter((el) => el && el.nodeType === 1);
 }
 
+// What one row, card or dialog is.
+const RECORD = 'tr,li,article,section,form,fieldset,dialog,[role=row],[role=listitem],[role=option],[role=article],' +
+  '[role=treeitem],[role=group],[role=region],[role=dialog],[role=alertdialog]';
+
+// One of those, or (for pages made of plain boxes) one of several alike
+// side by side, with parts of its own.
+function isRecord(el) {
+  if (el.matches(RECORD)) return true;
+  if (el.childElementCount < 2 || !el.parentElement) return false;
+  return [...el.parentElement.children].some((other) => other !== el && other.localName === el.localName &&
+    other.classList[0] === el.classList[0] && other.childElementCount >= 2);
+}
+
+function recordOf(el) {
+  for (let n = el; n && n !== document.body; n = n.parentElement) if (isRecord(n)) return n;
+  return el;
+}
+
+function preferVisible(found) {
+  const visible = found.filter(isVisible);
+  return visible.length ? visible : found;
+}
+
+// What `within` names: a ref, a selector, or words on the page.
+function containers(within) {
+  const text = String(within).trim();
+  const byRef = /^\d+$/.test(text) ? findRef(Number(text)) : null;
+  if (byRef) return [byRef];
+  let found = [];
+  try { found = selectAll(text); } catch (_) { /* words, then */ }
+  if (!found.length) {
+    const hits = preferVisible(innermostText(document, text));
+    found = preferWhole(hits, textOf, text);
+  }
+  return preferVisible(found);
+}
+
+// What `selector` matches in the row or record `within` names: in it, or in
+// the smallest box around it that has a match, but never past the row or
+// record it is in: the next one's button is not this one's.
+function selectWithin(selector, within) {
+  const shown = JSON.stringify(within);
+  const places = containers(within);
+  if (!places.length) return { error: fail('no_match', 'nothing on the page is ' + shown + ' (within)') };
+  const found = new Map();
+  for (const place of places) {
+    for (let box = place; box && box !== document.body && box.nodeType === 1; box = box.parentElement || (box.getRootNode() || {}).host) {
+      const inside = selectAll(selector, [box]);
+      if (inside.length) {
+        found.set(box, preferVisible(inside));
+        break;
+      }
+      if (isRecord(box)) break;
+    }
+  }
+  const all = [...new Set([...found.values()].flat())];
+  if (!all.length) {
+    return { error: fail('no_match', 'nothing matches selector ' + JSON.stringify(selector) + ' within ' + shown) };
+  }
+  if (all.length > 1 && found.size > 1) {
+    const where = [...found.keys()].slice(0, 4).map((box) => JSON.stringify(clip(textOf(recordOf(box)), 60))).join(', ');
+    return { error: fail('ambiguous', 'within ' + shown + ' fits ' + found.size + ' places (' + where + '); use words only one of them has') };
+  }
+  return { found: all };
+}
+
 // The element a target names: `{ref}` or `{selector}` (which must match one,
-// or one visible).
+// or one visible), the latter in the row or record `within` names.
 function resolve(target) {
   if (!target) return { error: fail('no_target', 'no element given') };
   if (target.ref) {
@@ -762,7 +1101,13 @@ function resolve(target) {
   if (!selector) return { error: fail('no_target', 'no element given') };
   let found;
   try {
-    found = selectAll(selector);
+    if (target.within) {
+      const inside = selectWithin(selector, target.within);
+      if (inside.error) return inside;
+      found = inside.found;
+    } else {
+      found = selectAll(selector);
+    }
   } catch (e) {
     return { error: fail('bad_selector', 'selector ' + JSON.stringify(selector) + ': ' + (e && e.message || e)) };
   }
@@ -772,10 +1117,20 @@ function resolve(target) {
   }
   if (found.length === 0) return { error: fail('no_match', 'nothing matches selector ' + JSON.stringify(selector)) };
   if (found.length > 1) {
-    const shown = found.slice(0, 5).map(shortDescription).join(', ');
+    const visible = found.filter(isVisible);
+    // Options of a closed menu, tabs not shown: what is meant isn't there yet.
+    if (!visible.length) {
+      return { error: fail('no_match', 'nothing visible matches selector ' + JSON.stringify(selector) + ' (' + found.length + ' hidden elements do)') };
+    }
+    const shown = visible.slice(0, 5).map((el) => {
+      const control = el.closest(INTERACTIVE) || el;
+      const record = recordOf(control);
+      return withRef(control) + (record === control ? '' : ' in ' + JSON.stringify(clip(textOf(record), 40)));
+    }).join(', ');
     return {
       error: fail('ambiguous', 'selector ' + JSON.stringify(selector) + ' matches ' + found.length +
-        ' elements (' + shown + (found.length > 5 ? ', …' : '') + '); make it more specific or add >> nth=0'),
+        ' elements (' + shown + (found.length > 5 ? ', …' : '') + '); use a ref, make it more specific, ' +
+        'or name the row or record with within'),
     };
   }
   return { el: found[0] };
@@ -790,7 +1145,7 @@ function loftDescribe(args) {
 // -- pointing -------------------------------------------------------------------
 
 function isDisabled(el) {
-  return !!el.disabled || el.getAttribute('aria-disabled') === 'true' || !!el.closest('fieldset[disabled]');
+  return !!el.disabled || !!el.closest('[aria-disabled=true],fieldset[disabled],[inert]');
 }
 
 // The element's box in the top document's viewport, through the frames of
@@ -833,44 +1188,127 @@ function reaches(hit, el) {
   return false;
 }
 
-// Where real input aimed at the element would land: its centre (or
-// `offset` from its top-left corner), scrolled into view, in the top
-// document's viewport. `covered` names what is on top there instead;
-// `synthetic` says why only a dispatched event can reach it.
+// Whether a press that lands on `hit` is one on `el`: on it, on its label,
+// or on what is behind it when presses go through it by design.
+function pressReaches(hit, el) {
+  if (reaches(hit, el)) return true;
+  if (el.labels && [...el.labels].some((label) => reaches(hit, label))) return true;
+  if (el.localName === 'label' && el.control && reaches(hit, el.control)) return true;
+  return reaches(el, hit) && styleOf(el).pointerEvents === 'none';
+}
+
+// Where on the element a press reaches it, from its box's top-left corner:
+// its centre, or else another point of it. `cover`: what is on top of all of
+// them; `behind`: only its own container is there (it is cut off, or has no
+// box of its own).
+function openPoint(el, offset) {
+  const box = el.getBoundingClientRect();
+  const points = offset ? [[offset.x, offset.y]] : [[box.width / 2, box.height / 2]];
+  if (!offset) {
+    for (const r of [...el.getClientRects()].filter((r) => r.width > 1 && r.height > 1).slice(0, 3)) {
+      for (const [fx, fy] of [[0.5, 0.5], [0.2, 0.5], [0.8, 0.5], [0.5, 0.2], [0.5, 0.8]]) {
+        points.push([r.left - box.left + r.width * fx, r.top - box.top + r.height * fy]);
+      }
+    }
+  }
+  const found = { x: points[0][0], y: points[0][1], cover: null, behind: false };
+  const view = el.ownerDocument.defaultView || window;
+  for (const [x, y] of points) {
+    if (box.left + x < 0 || box.top + y < 0 || box.left + x >= view.innerWidth || box.top + y >= view.innerHeight) continue;
+    const hit = hitAt(el.ownerDocument, box.left + x, box.top + y);
+    if (!hit || pressReaches(hit, el)) return { x, y, cover: null, behind: false };
+    if (reaches(el, hit)) found.behind = true;
+    else found.cover = found.cover || hit;
+  }
+  return found;
+}
+
+// What is on top of `el`, for a message: the whole overlay, and the
+// controls in it that may close it.
+function coverText(cover, el) {
+  let box = cover;
+  for (let n = cover.parentElement; n && !reaches(el, n); n = n.parentElement) box = n;
+  const words = clip(squash(box.getAttribute('aria-label')) || textOf(box), 80);
+  const controls = [...(box.matches(INTERACTIVE) ? [box] : []), ...queryDeep(box, INTERACTIVE)].filter(isVisible).slice(0, 4);
+  return (words ? box.localName + ' ' + JSON.stringify(words) : shortDescription(cover)) +
+    (controls.length ? ' (its controls: ' + controls.map(withRef).join(', ') + ')' : '');
+}
+
+// Where real input aimed at the element would land: its centre (or another
+// point of it that isn't covered, or `offset` from its top-left corner),
+// scrolled into view, in the top document's viewport. `covered` names what
+// is on top there instead; with `args.strict` that is a failure.
+// `synthetic` says why only a dispatched event can reach it. `args.watch`:
+// remember where the next press lands (`loftPressed`).
 function loftAim(args) {
   const { el, error } = resolve(args.target);
   if (error) return error;
   if (args.enabled !== false && isDisabled(el)) return fail('disabled', shortDescription(el) + ' is disabled');
   const element = shortDescription(el);
+  // Not drawn at all: it may be yet. (A styled checkbox or radio never is,
+  // and takes a dispatched click.)
+  if (args.strict && !el.getClientRects().length && !isFormField(el)) {
+    return fail('no_match', element + ' is on the page but hidden, so nothing was clicked');
+  }
   let rect = topRect(el);
   if (!rect) return { ok: true, element, synthetic: 'in another site\'s frame' };
-  if (!inViewport(rect)) {
+  const centre = () => {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     rect = topRect(el);
-  }
+  };
+  const centred = !inViewport(rect);
+  if (centred) centre();
   if (rect.width < 1 || rect.height < 1) return { ok: true, element, synthetic: 'no size' };
-  const offset = args.offset;
-  const lx = offset ? offset.x : rect.width / 2;
-  const ly = offset ? offset.y : rect.height / 2;
-  const x = rect.left + lx;
-  const y = rect.top + ly;
-  if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+  // Hit-test in the element's own document, then each frame on the way up.
+  const probe = () => {
+    const spot = openPoint(el, args.offset);
+    const x = rect.left + spot.x;
+    const y = rect.top + spot.y;
+    let cover = spot.cover;
+    for (let win = el.ownerDocument.defaultView; !cover && win !== window; win = win.frameElement.ownerDocument.defaultView) {
+      const frame = win.frameElement;
+      const top = topRect(frame);
+      const fr = frame.getBoundingClientRect();
+      const fh = hitAt(frame.ownerDocument, fr.left + (x - top.left), fr.top + (y - top.top));
+      if (fh && !reaches(fh, frame)) cover = fh;
+    }
+    return { x, y, cover, behind: spot.behind };
+  };
+  let at = probe();
+  // Under a bar along an edge: in the middle of the page it isn't.
+  if (at.cover && !centred) {
+    centre();
+    at = probe();
+  }
+  if (at.x < 0 || at.y < 0 || at.x >= window.innerWidth || at.y >= window.innerHeight) {
     return { ok: true, element, synthetic: 'outside the viewport' };
   }
-  // Hit-test in the element's own document, then each frame on the way up.
-  const own = el.getBoundingClientRect();
-  const hit = hitAt(el.ownerDocument, own.left + lx, own.top + ly);
-  let cover = hit && !reaches(hit, el) ? hit : null;
-  for (let win = el.ownerDocument.defaultView; !cover && win !== window; win = win.frameElement.ownerDocument.defaultView) {
-    const frame = win.frameElement;
-    const top = topRect(frame);
-    const fr = frame.getBoundingClientRect();
-    const fh = hitAt(frame.ownerDocument, fr.left + (x - top.left), fr.top + (y - top.top));
-    if (fh && !reaches(fh, frame)) cover = fh;
+  if (!at.cover && at.behind) return { ok: true, element, synthetic: 'it is cut off or has no box of its own' };
+  if (at.cover && args.strict) {
+    return fail('covered', coverText(at.cover, el) + ' is on top of ' + element + ' and would take the click, so ' +
+      'nothing was clicked: close it first, or act in it');
   }
-  const result = { ok: true, element, x, y };
-  if (cover) result.covered = shortDescription(cover);
+  if (args.watch) watchPress(el);
+  const result = { ok: true, element, x: at.x, y: at.y };
+  if (at.cover) result.covered = coverText(at.cover, el);
   return result;
+}
+
+// Remember what the next press lands on, seen from the helpers' world.
+function watchPress(el) {
+  state.press = { on: null };
+  const press = state.press;
+  window.addEventListener('mousedown', (event) => {
+    const hit = event.composedPath()[0];
+    press.on = !hit || hit.nodeType !== 1 || pressReaches(hit, el) ? '' : coverText(hit, el);
+  }, { capture: true, once: true });
+}
+
+// What took the press aimed at the element instead of it, if anything did.
+function loftPressed(args) {
+  const press = state.press;
+  state.press = null;
+  return { ok: true, missed: (press && press.on) || null };
 }
 
 // Where the content of the frame numbered `args.frame` starts in the
@@ -968,6 +1406,31 @@ function hasFocus(el) {
   return active === el || (el.isContentEditable && el.contains(active));
 }
 
+// What lies over a field, so that a person couldn't type into it. Not
+// counted: a field drawn elsewhere (the hidden one a code editor or a styled
+// select has), and the parts of the field's own little box (a placeholder,
+// an icon).
+function fieldCover(el) {
+  const inView = () => {
+    const rect = topRect(el);
+    return !rect || inViewport(rect);
+  };
+  if (!inView()) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  const style = styleOf(el);
+  if (r.width <= 4 || r.height <= 4 || Number(style.opacity) === 0 || style.pointerEvents === 'none') return null;
+  let { cover } = openPoint(el);
+  if (!cover) return null;
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  ({ cover } = openPoint(el));
+  if (!cover) return null;
+  let around = el.parentElement;
+  while (around && !reaches(cover, around)) around = around.parentElement;
+  if (around && around !== document.body && around.getBoundingClientRect().height <= r.height * 2 + 60 &&
+      around.querySelectorAll('input:not([type=hidden]),textarea,select').length <= 1) return null;
+  return cover;
+}
+
 // Focus the element for typing, its caret at the end (or everything in it
 // selected, to type over it).
 function loftFocus(args) {
@@ -975,6 +1438,10 @@ function loftFocus(args) {
   if (error) return error;
   if (isDisabled(el)) return fail('disabled', shortDescription(el) + ' is disabled');
   const element = shortDescription(el);
+  const cover = fieldCover(el);
+  if (cover) {
+    return fail('covered', coverText(cover, el) + ' is on top of ' + element + ', so nothing was typed: close it first, or act in it');
+  }
   if (!hasFocus(el)) el.focus({ preventScroll: false });
   if (!hasFocus(el)) {
     return fail('no_focus', element + ' did not take focus (it may be hidden, covered or not focusable), so nothing was typed');
@@ -991,7 +1458,7 @@ function loftFocus(args) {
     selection.removeAllRanges();
     selection.addRange(range);
   }
-  return { ok: true, element };
+  return { ok: true, element, secret: isSecret(el) };
 }
 
 // The field that has focus, to check what typing or a paste left in it:
@@ -1049,7 +1516,7 @@ function loftFillKind(args) {
   }
   const focused = loftFocus({ target: { ref: refFor(el) }, select: true });
   if (!focused.ok) return focused;
-  return { ok: true, kind: 'text', element, ref: refFor(el), empty: !(el.value || textOf(el)), editable: !!el.isContentEditable };
+  return { ok: true, kind: 'text', element, ref: refFor(el), empty: !(el.value || textOf(el)), editable: !!el.isContentEditable, secret: isSecret(el) };
 }
 
 // What the field holds now, as a result may show it.
@@ -1100,6 +1567,8 @@ function loftSelect(args) {
     return fail('not_select', element + ' is not a <select>; for a custom dropdown, click it and then the option');
   }
   if (isDisabled(el)) return fail('disabled', element + ' is disabled');
+  const cover = fieldCover(el);
+  if (cover) return fail('covered', coverText(cover, el) + ' is on top of ' + element + ', so nothing was picked: close it first, or act in it');
   const values = args.values || [];
   if (!values.length) return fail('no_values', 'no option given');
   if (values.length > 1 && !el.multiple) return fail('not_multiple', element + ' takes one option');
@@ -1288,6 +1757,61 @@ function loftWait(args) {
   }
   if (args.url && !urlMatches(args.url, location.href)) unmet.push('the address to match ' + JSON.stringify(args.url));
   return { ok: true, met: unmet.length === 0, unmet, url: location.href };
+}
+
+// -- what an action changed ------------------------------------------------------
+
+// What has the focus, as a report says it.
+function focusNow() {
+  const el = deepActiveElement();
+  return !el || el === document.body || el === document.documentElement ? '' : withRef(el);
+}
+
+const WATCHED = ['hidden', 'class', 'open', 'disabled', 'checked', 'value', 'href', 'aria-expanded', 'aria-selected',
+  'aria-checked', 'aria-hidden', 'aria-invalid', 'aria-disabled', 'style'];
+
+// Start counting what changes on the page. An animation's steps (inline
+// styles that neither show nor hide) don't count, or some pages would never
+// be quiet.
+function loftWatch(args) {
+  if (state.watch) state.watch.observer.disconnect();
+  const watch = { changes: 0, told: 0, at: performance.now(), observer: null };
+  const shows = /display|visibility/;
+  watch.observer = new MutationObserver((list) => {
+    const counts = list.some((m) => m.attributeName !== 'style' || shows.test(m.oldValue || '') ||
+      shows.test(m.target.getAttribute('style') || ''));
+    if (!counts) return;
+    watch.changes++;
+    watch.at = performance.now();
+  });
+  for (const root of openRoots()) {
+    watch.observer.observe(root, {
+      subtree: true, childList: true, characterData: true, attributeOldValue: true, attributeFilter: WATCHED,
+    });
+  }
+  state.watch = watch;
+  return { ok: true, url: location.href, title: document.title, focus: focusNow() };
+}
+
+// Wait until the page has been quiet for `quiet` ms after changing, or
+// hasn't changed for `look` ms (since the last time it was waited for); at
+// most `most` ms. `fresh`: this is
+// another document than the one watched.
+async function loftSettle(args) {
+  const started = performance.now();
+  const watch = state.watch;
+  if (!watch) return { ok: true, fresh: true, changes: 0, quiet: true };
+  const before = watch.told;
+  for (;;) {
+    const now = performance.now();
+    const changes = watch.changes - before;
+    const quiet = changes ? now - watch.at >= args.quiet : now - started >= args.look;
+    if (quiet || now - started >= args.most) {
+      watch.told = watch.changes;
+      return { ok: true, changes, quiet };
+    }
+    await pause(15);
+  }
 }
 
 // -- challenges ---------------------------------------------------------------------
