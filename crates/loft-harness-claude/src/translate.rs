@@ -973,6 +973,11 @@ impl Translator {
                         self.agents.insert(id.to_owned());
                     }
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
+                    // Kept by this process only: it must be there when the
+                    // time comes. When it is done with isn't said.
+                    if matches!(name.as_str(), "CronCreate" | "ScheduleWakeup") {
+                        out.push(Out::Event(HarnessEvent::KeepOpen(true)));
+                    }
                     out.push(Out::Event(HarnessEvent::ItemStarted {
                         parent: parent.clone(),
                         native_id: id.to_owned(),
@@ -1906,6 +1911,24 @@ mod tests {
             seen = so_far.len();
         }
         assert_eq!(*last, (&whole, false), "and once more, whole");
+    }
+
+    #[test]
+    fn what_claude_schedules_keeps_its_process_open() {
+        let call = |name: &str| {
+            let out = Translator::new().on_line(
+                &json!({ "type": "assistant", "message": { "id": "msg_1", "content": [
+                    { "type": "tool_use", "id": "toolu_1", "name": name, "input": {} }
+                ]}})
+                .to_string(),
+            );
+            events(&out)
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::KeepOpen(true)))
+        };
+        assert!(call("ScheduleWakeup"));
+        assert!(call("CronCreate"));
+        assert!(!call("Read"));
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //!   of an image and a browser screenshot, by turns), the way Claude's do;
 //! - contains `look:<path>`: views the image at `<path>` (to the end of the
 //!   word) and answers with no picture, the way Codex's `view_image` does;
+//! - contains `keepopen`: says the session must stay open while idle;
 //! - contains `fail`: completes the turn as failed;
 //! - contains `limit`: fails the turn the way a used-up plan does.
 //!   `limit:<seconds>` says the limit resets that many seconds from now
@@ -230,6 +231,9 @@ async fn run_turn(
 ) -> bool {
     ends.emit(HarnessEvent::TurnStarted);
 
+    if text.contains("keepopen") {
+        ends.emit(HarnessEvent::KeepOpen(true));
+    }
     if text.contains("bgresume") {
         let agent = "agent-1-0".to_owned();
         let step = format!("{agent}-resumed");

@@ -1405,6 +1405,235 @@ async fn automatic_cleanup_never_deletes_a_remote_branch() {
     );
 }
 
+/// A repository with one commit, and a core that cleans up by itself.
+fn auto_cleanup_fixture(dir: &std::path::Path) -> (PathBuf, Arc<Core>) {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@t"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target/\ndata/\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "init"]);
+    let mut config = loft_config::Config::default();
+    config.worktrees.cleanup = "auto".into();
+    let core = Core::new(
+        Store::open(&dir.join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            flush_interval: Duration::from_millis(20),
+            worktrees_dir: dir.join("worktrees"),
+            config,
+            ..Default::default()
+        },
+    );
+    (repo, core)
+}
+
+/// Send a message and wait for its turn to end.
+async fn say(core: &Arc<Core>, id: &ThreadId, text: &str) {
+    let before = thread_snapshot(core, id).1.len();
+    core.handle(Request::SendMessage {
+        thread_id: id.clone(),
+        text: text.into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(core, id, |_, turns| {
+        turns.len() > before && turns.iter().all(|t| t.status.is_terminal())
+    })
+    .await;
+}
+
+/// A thread with a worktree of its own, after its first message.
+async fn worktree_thread(core: &Arc<Core>, repo: &std::path::Path) -> (Thread, PathBuf, String) {
+    let thread = new_thread(core, repo).await;
+    core.handle(Request::SetThreadWorkspace {
+        thread_id: thread.id.clone(),
+        worktree: true,
+        base: None,
+    })
+    .await
+    .unwrap();
+    say(core, &thread.id, "Add notes").await;
+    let thread = thread_snapshot(core, &thread.id).0;
+    let ThreadWorkspace::Worktree { path, branch, .. } = thread.workspace.clone() else {
+        panic!("{:?}", thread.workspace)
+    };
+    (thread, PathBuf::from(path), branch)
+}
+
+#[tokio::test]
+async fn a_shared_worktree_is_cleaned_up_for_all_and_shared_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, core) = auto_cleanup_fixture(dir.path());
+    let (first, wt, branch) = worktree_thread(&core, &repo).await;
+    // Another thread in the same folder, as one an agent starts is.
+    let mut second = first.clone();
+    second.id = ThreadId::new();
+    second.native_session_id = None;
+    second.harness_sessions.clear();
+    second.parent = Some(loft_protocol::ThreadParent {
+        thread_id: first.id.clone(),
+        turn_id: None,
+        kind: loft_protocol::ForkKind::Spawned,
+        detached: false,
+    });
+    core.commit(vec![Event::ThreadCreated {
+        thread: second.clone(),
+    }])
+    .unwrap();
+    std::fs::write(wt.join("notes.txt"), "notes\n").unwrap();
+    git(&wt, &["add", "."]);
+    git(&wt, &["commit", "-qm", "notes"]);
+    git(&repo, &["merge", "-q", "--ff-only", &branch]);
+
+    // Merged, but the other thread is at work there.
+    core.handle(Request::SendMessage {
+        thread_id: second.id.clone(),
+        text: "slow".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    core.check_landed(&first.id, false).await;
+    assert!(wt.exists());
+    let err = core.clean_up_worktree(&first.id, true).await.unwrap_err();
+    assert_eq!(err.message, "another thread works in this worktree");
+    // Its turn over, the worktree goes, for both threads.
+    wait_for(&core, &second.id, |t, turns| {
+        turn_done(t, turns) && matches!(t.workspace, ThreadWorkspace::Released { .. })
+    })
+    .await;
+    let (one, two) = (
+        thread_snapshot(&core, &first.id).0,
+        thread_snapshot(&core, &second.id).0,
+    );
+    assert!(matches!(
+        &one.workspace,
+        ThreadWorkspace::Released { tip: Some(_), .. }
+    ));
+    assert_eq!(one.workspace, two.workspace);
+    assert!(!wt.exists());
+    assert_eq!(git(&repo, &["branch", "--list", &branch]), "");
+
+    // The first to go on makes it again, the other joins it there, so both
+    // keep the folder their agent's conversation belongs to.
+    say(&core, &second.id, "Go on").await;
+    say(&core, &first.id, "Go on too").await;
+    let (one, _, items, _) = thread_snapshot(&core, &first.id);
+    let two = thread_snapshot(&core, &second.id).0;
+    assert_eq!(one.workspace, two.workspace);
+    assert_eq!(one.cwd, wt.to_string_lossy());
+    assert!(wt.join("notes.txt").exists());
+    assert!(items.iter().any(|i| matches!(&i.body,
+        ItemBody::Notice { text, .. } if text.starts_with("Joined the worktree on"))));
+}
+
+#[tokio::test]
+async fn a_worktree_nothing_was_done_in_goes_after_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, core) = auto_cleanup_fixture(dir.path());
+    let (thread, wt, _) = worktree_thread(&core, &repo).await;
+    let released = |core: &Core| {
+        let thread = thread_snapshot(core, &thread.id).0;
+        matches!(thread.workspace, ThreadWorkspace::Released { .. })
+    };
+    core.check_landed(&thread.id, false).await;
+    assert!(!released(&core), "in use until just now");
+    let mut old = thread_snapshot(&core, &thread.id).0;
+    old.updated_at_ms -= 8 * 24 * 60 * 60 * 1000;
+    core.save_thread(&old).unwrap();
+
+    // Git calls it clean, but this may exist nowhere else.
+    std::fs::create_dir_all(wt.join("data")).unwrap();
+    std::fs::write(wt.join("data/local.db"), "rows").unwrap();
+    core.check_landed(&thread.id, false).await;
+    assert!(!released(&core), "it holds data");
+    std::fs::remove_dir_all(wt.join("data")).unwrap();
+
+    // Build output can be made again.
+    std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+    std::fs::write(wt.join("target/CACHEDIR.TAG"), "Signature").unwrap();
+    core.check_landed(&thread.id, false).await;
+    assert!(released(&core));
+    assert!(!wt.exists());
+}
+
+/// How many agent processes the fake was asked for, and each one's resume id.
+struct Counted(FakeHarness, Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+impl loft_harness::Harness for Counted {
+    fn id(&self) -> loft_protocol::HarnessId {
+        self.0.id()
+    }
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        self.0.capabilities()
+    }
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        self.1.lock().unwrap().push(cfg.resume.clone());
+        self.0.open_session(cfg)
+    }
+}
+
+#[tokio::test]
+async fn an_idle_agent_is_closed_and_resumed_by_the_next_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let idle = Duration::from_millis(150);
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(Counted(FakeHarness, opened.clone()))],
+        CoreOptions {
+            flush_interval: Duration::from_millis(20),
+            close_idle_after: Some(idle),
+            ..Default::default()
+        },
+    );
+    let opened = || opened.lock().unwrap().clone();
+    let thread = new_thread(&core, dir.path()).await;
+    say(&core, &thread.id, "hello").await;
+    say(&core, &thread.id, "at once").await;
+    assert_eq!(opened(), [None], "one process while it is used");
+    tokio::time::sleep(idle * 3).await;
+    let (before, turns, ..) = thread_snapshot(&core, &thread.id);
+    assert_eq!(before.status, ThreadStatus::Idle);
+    assert_eq!(turns.len(), 2);
+    say(&core, &thread.id, "after a while").await;
+    let session = before.native_session_id.clone();
+    assert!(session.is_some());
+    assert_eq!(opened(), [None, session], "the same conversation");
+
+    // One that has work in the background, or says it must stay, stays.
+    for text in ["bgagents", "keepopen", "approve"] {
+        let thread = new_thread(&core, dir.path()).await;
+        let count = opened().len();
+        core.handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: text.into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(idle * 4).await;
+        let (now, turns, _, requests) = thread_snapshot(&core, &thread.id);
+        match text {
+            "bgagents" => assert!(turn_done(&now, &turns) && now.is_waiting()),
+            "keepopen" => assert!(turn_done(&now, &turns)),
+            _ => assert_eq!(requests.len(), 1, "still asking"),
+        }
+        if text != "approve" {
+            say(&core, &thread.id, "still there?").await;
+        }
+        assert_eq!(opened().len(), count + 1, "{text}");
+    }
+}
+
 #[tokio::test]
 async fn fork_gets_own_worktree_and_saved_context() {
     let dir = tempfile::tempdir().unwrap();

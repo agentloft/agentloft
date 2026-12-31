@@ -233,10 +233,16 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         secret_asked: HashMap::new(),
         handovers: 0,
         dirty: HashSet::new(),
+        last_active: tokio::time::Instant::now(),
+        keep_open: false,
     };
     tokio::spawn(actor.run(rx));
     tx
 }
+
+/// How often an idle session is looked at while closing idle ones is off
+/// (it may be turned on meanwhile).
+const IDLE_RECHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 struct ThreadActor {
     /// Stop looking up inherited context once the provider has it.
@@ -315,6 +321,10 @@ struct ThreadActor {
     handovers: usize,
     /// Streaming items whose live text hasn't been snapshotted yet.
     dirty: HashSet<ItemId>,
+    /// When the session was last at work or asked something.
+    last_active: tokio::time::Instant,
+    /// The session said it must stay open (`HarnessEvent::KeepOpen`).
+    keep_open: bool,
 }
 
 impl ThreadActor {
@@ -322,6 +332,7 @@ impl ThreadActor {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let idle_check = self.last_active + self.idle_limit().unwrap_or(IDLE_RECHECK);
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
@@ -332,6 +343,14 @@ impl ThreadActor {
                         return;
                     }
                     Some(cmd) => {
+                        // Not what Agentloft looks up by itself about an
+                        // idle thread: that would keep it open for good.
+                        if !matches!(
+                            cmd,
+                            ThreadCmd::SetPullRequest { .. } | ThreadCmd::SetLanded { .. }
+                        ) {
+                            self.last_active = tokio::time::Instant::now();
+                        }
                         if self.session.is_some()
                             && self.session_harness.as_ref() != Some(&self.thread.harness)
                             && self.turn.is_none()
@@ -382,10 +401,25 @@ impl ThreadActor {
                         return;
                     }
                 },
-                event = next_event(&mut self.session) => match event {
-                    Some(event) => self.on_harness_event(event),
-                    None => self.on_session_lost(None, String::new()),
-                },
+                event = next_event(&mut self.session) => {
+                    self.last_active = tokio::time::Instant::now();
+                    match event {
+                        Some(event) => self.on_harness_event(event),
+                        None => self.on_session_lost(None, String::new()),
+                    }
+                }
+                _ = tokio::time::sleep_until(idle_check),
+                    if self.session.is_some() && self.turn.is_none() =>
+                {
+                    self.last_active = tokio::time::Instant::now();
+                    if self.idle_limit().is_some() && self.can_close_idle() {
+                        tracing::info!(
+                            thread = %self.thread.id.as_str(),
+                            "closing an idle agent; the next message resumes it"
+                        );
+                        self.stop_session().await;
+                    }
+                }
                 // Only while there is live text to save: an idle thread's
                 // actor sleeps until a command or an event, instead of
                 // waking four times a second for as long as the daemon runs.
@@ -399,6 +433,53 @@ impl ThreadActor {
                 self.send_next_queued();
             }
         }
+    }
+
+    /// How long the session may sit idle (`threads.close_idle_minutes`).
+    fn idle_limit(&self) -> Option<std::time::Duration> {
+        self.core.opts().close_idle_after.or_else(|| {
+            let minutes = self.core.close_idle_minutes();
+            (minutes > 0).then(|| std::time::Duration::from_secs(u64::from(minutes) * 60))
+        })
+    }
+
+    /// Whether ending the idle session's process loses nothing the thread
+    /// can't get back by resuming the conversation: nothing is running,
+    /// waiting or being asked, in a turn or in the background.
+    fn can_close_idle(&self) -> bool {
+        let nothing_open = {
+            let live = self.core.live();
+            !self
+                .items
+                .values()
+                .chain(self.subagents.values())
+                .any(|id| live.contains_key(id))
+        };
+        // Sessions are named before they are used, and only one that had a
+        // turn can be resumed.
+        let resumable = self.session_harness.as_ref().is_some_and(|harness| {
+            self.thread
+                .harness_sessions
+                .get(harness.as_str())
+                .is_some_and(|s| s.native_session_id.is_some())
+        });
+        resumable
+            && nothing_open
+            && !self.keep_open
+            && self.turn.is_none()
+            && self.pending_start.is_none()
+            && self.after_compact.is_none()
+            && self.pending_handoff_ctx.is_none()
+            && self.active_handoff.is_none()
+            && self.queue.is_empty()
+            && !self.send_next
+            && self.thread.waiting_on.is_empty()
+            && self.requests.is_empty()
+            && self.setup_asked.is_none()
+            && self.agent_asked.is_empty()
+            && self.secret_asked.is_empty()
+            && self.handovers == 0
+            && self.dirty.is_empty()
     }
 
     // -- commands -----------------------------------------------------------
@@ -2152,6 +2233,7 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        self.keep_open = false;
         self.session_harness = Some(self.thread.harness.clone());
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
@@ -2571,6 +2653,7 @@ impl ThreadActor {
                 error,
             } => self.finish_turn(status, usage, error)?,
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
+            HarnessEvent::KeepOpen(keep) => self.keep_open = keep,
             HarnessEvent::PromptSuggestion(text) => {
                 if let Some(text) = crate::suggestions::clean(&text) {
                     self.offer_suggestion(text);

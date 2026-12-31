@@ -496,6 +496,53 @@ pub fn worktree_landed(
     branch_landed(repo, branch, base, merged_head, fetch_env)
 }
 
+/// Whether nothing was ever done in a thread's worktree: it has nothing
+/// uncommitted, its branch adds nothing to `base`, and what git ignores in
+/// it can be made again ([`only_rebuildable`]).
+pub fn worktree_untouched(repo: &Path, worktree: &Path, branch: &str, base: &str) -> Result<bool> {
+    if !worktree.exists()
+        || is_dirty(worktree)?
+        || current_branch(worktree).as_deref() != Some(branch)
+    {
+        return Ok(false);
+    }
+    for into in base_revs(repo, base, None) {
+        if ahead(repo, branch, &into)? == 0 {
+            return only_rebuildable(repo, worktree);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every ignored file in `worktree` is build output or a download
+/// (a folder with a `CACHEDIR.TAG`, such as Cargo's `target`; npm's
+/// `node_modules`; Python's `__pycache__`) or the same as the checkout's
+/// (files copied into a new worktree). Git says a worktree with a local
+/// database in an ignored folder is clean; this doesn't.
+fn only_rebuildable(repo: &Path, worktree: &Path) -> Result<bool> {
+    let out = run(git(worktree).args(["status", "--porcelain", "--ignored", "-z"]))?;
+    Ok(out
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("!! "))
+        .all(|name| {
+            let path = worktree.join(name);
+            let leaf = path.file_name().unwrap_or_default();
+            if path.is_dir() {
+                leaf == "node_modules"
+                    || leaf == "__pycache__"
+                    || path.join("CACHEDIR.TAG").is_file()
+            } else {
+                leaf == ".DS_Store" || same_file(&path, &repo.join(name))
+            }
+        }))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let size = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+    size(a).is_some_and(|len| len <= 1 << 20 && size(b) == Some(len))
+        && std::fs::read(a).ok() == std::fs::read(b).ok()
+}
+
 /// The remote that has `branch` exactly as it is here, if any: everything
 /// on the local branch was pushed.
 pub fn pushed_to(repo: &Path, branch: &str) -> Option<String> {

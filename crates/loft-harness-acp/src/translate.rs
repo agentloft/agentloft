@@ -1013,7 +1013,11 @@ impl Translator {
                     resume = self.resume_session,
                     "ACP agent initialized"
                 );
-                self.open_session()
+                let mut out = self.open_session();
+                if !self.load_session && !self.resume_session {
+                    out.push(Out::Event(HarnessEvent::KeepOpen(true)));
+                }
+                out
             }
             Pending::NewSession | Pending::LoadSession | Pending::ResumeSession => {
                 self.replaying = false;

@@ -3,7 +3,8 @@
 //! off, the message's first line is the title. And when archived threads
 //! are deleted for good (`[threads] delete_archived_after_days`), and
 //! whether threads a usage limit stopped carry on at its reset
-//! (`[threads] resume_at_reset`). And whether the empty composer offers
+//! (`[threads] resume_at_reset`), and when idle agents are closed
+//! (`[threads] close_idle_minutes`). And whether the empty composer offers
 //! the agent's guess at the next message (`[threads] suggest_next`).
 
 use super::{Field, SettingsView, agents::AGENTS, web::heading};
@@ -36,6 +37,22 @@ const ARCHIVE_PRESETS: [(u32, &str); 4] = [
     (7, "After a week"),
     (30, "After a month"),
 ];
+
+/// Picks for closing idle agents: minutes (0 = never) and their label.
+const CLOSE_PRESETS: [(u32, &str); 5] = [
+    (0, "Never"),
+    (30, "After 30 minutes"),
+    (60, "After an hour"),
+    (240, "After 4 hours"),
+    (1440, "After a day"),
+];
+
+fn close_label(minutes: u32) -> String {
+    match CLOSE_PRESETS.iter().find(|(m, _)| *m == minutes) {
+        Some((_, label)) => (*label).to_owned(),
+        None => format!("After {minutes} minutes"),
+    }
+}
 
 fn archive_label(days: u32) -> String {
     match ARCHIVE_PRESETS.iter().find(|(d, _)| *d == days) {
@@ -170,6 +187,18 @@ impl SettingsView {
                     .into_any_element(),
                 p,
             ));
+        page = page
+            .child(heading(
+                "Memory",
+                "Each thread's agent is a program that keeps running between messages, at 100 to 300 MB each.",
+                p,
+            ))
+            .child(self.setting_row(
+                "Close idle agents",
+                "The thread stays as it is, and your next message starts its agent again with the conversation. \"Allow for this session\" is asked again then. Agents with something running, waiting or scheduled stay open.",
+                self.close_picker(cx),
+                p,
+            ));
         page = page.child(heading(
             "Archive",
             "Archived threads leave the sidebar and wait under Archived, where you can bring them back.",
@@ -192,6 +221,38 @@ impl SettingsView {
             ));
         }
         page.into_any_element()
+    }
+
+    fn close_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let minutes = self.config.threads.close_idle_minutes;
+        let view = cx.entity();
+        Button::new("threads-close-idle")
+            .cursor_pointer()
+            .outline()
+            .small()
+            .label(close_label(minutes))
+            .dropdown_menu(move |mut menu, _, _| {
+                let default = loft_config::ThreadsConfig::default().close_idle_minutes;
+                for (preset, name) in CLOSE_PRESETS {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(preset == minutes)
+                            .on_click(move |_, _, cx| {
+                                let value = if preset == default {
+                                    SettingValue::Unset
+                                } else {
+                                    SettingValue::Int(i64::from(preset))
+                                };
+                                view.update(cx, |this, cx| {
+                                    this.write(&["threads", "close_idle_minutes"], value, true, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
     }
 
     fn archive_picker(&self, cx: &mut Context<Self>) -> AnyElement {

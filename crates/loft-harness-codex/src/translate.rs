@@ -755,7 +755,12 @@ impl Translator {
                 );
                 self.activate_goal = true;
                 let turn = self.turn_start_request(&prompt, &[], thread);
-                vec![Out::Send(clear), Out::Send(goal), Out::Send(turn)]
+                vec![
+                    Out::Event(HarnessEvent::KeepOpen(true)),
+                    Out::Send(clear),
+                    Out::Send(goal),
+                    Out::Send(turn),
+                ]
             }
         }
     }
@@ -1182,7 +1187,10 @@ impl Translator {
         match kind {
             Pending::Quiet => return vec![],
             Pending::GoalSay(text) => {
-                return match v.get("error") {
+                // Codex comes back by itself only to an active goal.
+                let active = text.starts_with("Goal resumed");
+                let failed = v.get("error").is_some();
+                let mut out = match v.get("error") {
                     Some(err) => self.say(format!(
                         "Codex: {}",
                         err.get("message")
@@ -1191,6 +1199,11 @@ impl Translator {
                     )),
                     None => self.say(text.to_owned()),
                 };
+                // Before the reply, whose last event ends the turn.
+                if !failed {
+                    out.insert(0, Out::Event(HarnessEvent::KeepOpen(active)));
+                }
+                return out;
             }
             Pending::GoalShow => {
                 let goal = v.pointer("/result/goal").filter(|g| !g.is_null());
@@ -3214,6 +3227,12 @@ mod tests {
             ["thread/goal/clear", "thread/goal/set", "turn/start"]
         );
         assert_eq!(s[1].1["params"]["status"], "paused");
+        // Codex goes on with it by itself, so its process has to stay.
+        assert!(
+            events(&out)
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::KeepOpen(true)))
+        );
         let turn_id = s[2].1["id"].as_u64().unwrap();
         let out = t.on_line(&format!(
             r#"{{"id":{turn_id},"result":{{"turn":{{"id":"U1"}}}}}}"#
@@ -3231,6 +3250,7 @@ mod tests {
         let id = sent(&out)[0].1["id"].as_u64().unwrap();
         let out = t.on_line(&format!(r#"{{"id":{id},"result":{{"goal":null}}}}"#));
         let ev = events(&out);
+        assert!(matches!(ev[0], HarnessEvent::KeepOpen(false)));
         assert!(matches!(
             ev.last(),
             Some(HarnessEvent::TurnCompleted { .. })

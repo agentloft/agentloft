@@ -13,6 +13,9 @@ with the change itself, and rename that heading to the version when releasing
 - **Much less memory with pictures:** Agentloft no longer keeps every screenshot and image it has shown at full size until you quit. A thread with 120 screenshots took between a fifth and a tenth of the memory in our tests. Pictures still open at full size.
 - **Less work while agents run:** with a long list of threads, the window needs about a fifth of the processor time while a turn runs, and about half while a reply is being written.
 - **Long threads and search are faster:** sending a message no longer reads the whole conversation first, and searching your threads' messages is up to a hundred times faster on a large history. The first start after this update takes a moment longer, once.
+- **Idle agents close by themselves** after an hour, which frees 100 to 300 MB each. The thread stays as it is, and your next message starts its agent again with the conversation. "Allow for this session" is asked again then. Agents with something running, waiting or scheduled stay open. Change the time, or turn it off, in Settings ▸ Threads.
+- **A much smaller database:** Agentloft kept a record of every change it ever made, which nothing used and which could take more than half of the file. It keeps the latest 5,000 now. Your threads and messages are not touched. The first start after this update makes the file smaller.
+- **Automatic worktree cleanup misses fewer:** a worktree several threads share is cleaned up once its work is merged and none of them is at work; it used to stay for good. One nothing was done in goes after a week without use. A message to any of those threads makes the worktree again.
 
 ## 0.0.19
 

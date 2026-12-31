@@ -15,6 +15,10 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Events kept in the log: enough to see what led up to a problem. Nothing
+/// in the app reads them back (ADR-0006).
+pub const EVENTS_KEPT: u32 = 5_000;
+
 const MIGRATIONS: &[&str] = &[
     // 1: initial schema
     r#"
@@ -159,6 +163,9 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        // A new file gives freed pages back a few at a time
+        // ([`Store::give_back`]); this only takes before its first table.
+        conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -186,6 +193,76 @@ impl Store {
             tracing::info!(version = i + 1, "applied migration");
         }
         Ok(())
+    }
+
+    /// Delete up to `batch` of the oldest logged events, leaving the latest
+    /// `keep`; returns how many went. The projections hold everything the
+    /// app shows, so what goes is only the record of how it came about.
+    /// `seq` never goes back: the last event always stays, and SQLite keeps
+    /// the highest it gave out (`AUTOINCREMENT`).
+    pub fn trim_events(&mut self, keep: u32, batch: u32) -> Result<usize> {
+        let cut = self.max_seq()? as i64 - i64::from(keep.max(1));
+        Ok(self.conn.execute(
+            "DELETE FROM events WHERE seq IN
+                 (SELECT seq FROM events WHERE seq <= ?1 ORDER BY seq LIMIT ?2)",
+            params![cut, batch],
+        )?)
+    }
+
+    /// Bytes of the file that hold nothing.
+    pub fn free_bytes(&self) -> Result<u64> {
+        Ok(self.pragma("freelist_count")? * self.pragma("page_size")?)
+    }
+
+    fn pragma(&self, name: &str) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))? as u64)
+    }
+
+    /// Shorten the file by up to `pages` free pages. Does nothing to a file
+    /// from before it could, until [`Store::compact`].
+    pub fn give_back(&mut self, pages: u32) -> Result<()> {
+        // A page per step, so to the end: `execute` takes only the first.
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    }
+
+    /// Trim the log of a file that can't be shortened in place (one made
+    /// before 0.0.20) and rewrite the file without its free pages, when
+    /// they are a good part of it; from then on it can be. `Some`: the
+    /// bytes freed. It takes seconds and holds everything else up, so only
+    /// the daemon's start does it, and not for a file so big that the app
+    /// would stop waiting. A stop half-way, or a full disk, loses nothing.
+    pub fn compact(&mut self) -> Result<Option<u64>> {
+        const WORTH: u64 = 64 << 20;
+        const AT_MOST: u64 = 4 << 30;
+        let size = self.pragma("page_count")? * self.pragma("page_size")?;
+        if self.pragma("auto_vacuum")? != 0 || !(WORTH..=AT_MOST).contains(&size) {
+            return Ok(None);
+        }
+        while self.trim_events(EVENTS_KEPT, 5_000)? > 0 {}
+        let free = self.free_bytes()?;
+        if free < WORTH || free < size / 4 {
+            return Ok(None);
+        }
+        // The copy goes to a file: in memory it would take as much of it as
+        // the database is big.
+        let done = self.conn.execute_batch(
+            "PRAGMA temp_store=FILE;
+             PRAGMA auto_vacuum=INCREMENTAL;
+             VACUUM;",
+        );
+        self.conn.execute_batch(
+            "PRAGMA temp_store=MEMORY;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        done?;
+        Ok(Some(free))
     }
 
     /// Online backup (`VACUUM INTO`), taken before upgrades.
@@ -583,7 +660,8 @@ impl Store {
 
     /// Events after `seq`, optionally limited to one thread: as they were
     /// committed, whatever the log left out to say them in less (see
-    /// [`logged`]).
+    /// [`logged`]). A thread's commands last spelled out in an event that
+    /// was trimmed ([`Store::trim_events`]) read back as none.
     pub fn events_after(&self, seq: u64, thread: Option<&ThreadId>) -> Result<Vec<EventEnvelope>> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, at_ms, payload FROM events
@@ -1273,5 +1351,169 @@ mod tests {
             }])
             .unwrap();
         assert!(store.queue(&t.id).unwrap().is_empty());
+    }
+
+    /// A project's thread changed `n` times, with `pad` in its title to
+    /// give the events some size.
+    fn busy_log(store: &mut Store, n: usize, pad: usize) -> Thread {
+        let p = project();
+        let mut t = thread(&p);
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p },
+                Event::ThreadCreated { thread: t.clone() },
+            ])
+            .unwrap();
+        for i in 0..n {
+            t.title = format!("{i} {}", "x".repeat(pad));
+            store
+                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+                .unwrap();
+        }
+        t
+    }
+
+    #[test]
+    fn trimming_the_log_keeps_the_latest_and_never_reuses_a_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let t = busy_log(&mut store, 48, 10);
+        assert_eq!(store.max_seq().unwrap(), 50);
+
+        assert_eq!(store.trim_events(10, 25).unwrap(), 25, "a batch at a time");
+        assert_eq!(store.trim_events(10, 25).unwrap(), 15);
+        assert_eq!(store.trim_events(10, 25).unwrap(), 0);
+        let left = store.events_after(0, None).unwrap();
+        assert_eq!(left.first().unwrap().seq, 41);
+        assert_eq!(left.len(), 10);
+        assert_eq!(
+            store.thread(&t.id).unwrap().unwrap(),
+            t,
+            "nothing shown went"
+        );
+
+        // Asked to keep none, it keeps the last: `seq` goes on from there,
+        // after a restart too.
+        store.trim_events(0, 100).unwrap();
+        assert_eq!(store.max_seq().unwrap(), 50);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.max_seq().unwrap(), 50);
+        let next = store
+            .commit(vec![Event::ThreadUpdated { thread: t }])
+            .unwrap();
+        assert_eq!(next[0].seq, 51);
+    }
+
+    #[test]
+    fn a_trimmed_file_gets_smaller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let size = || std::fs::metadata(&path).unwrap().len();
+        // A file from before: its pages can't be given back in place.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA auto_vacuum=NONE; CREATE TABLE old(x);")
+            .unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let t = busy_log(&mut store, 800, 120_000);
+        while store.trim_events(5, 100).unwrap() > 0 {}
+        let free = store.free_bytes().unwrap();
+        store.give_back(1_000_000).unwrap();
+        assert_eq!(store.free_bytes().unwrap(), free, "not in place");
+        let freed = store.compact().unwrap().expect("worth it");
+        assert!(freed > 64 << 20);
+        assert!(size() < 4 << 20, "{}", size());
+        assert_eq!(store.compact().unwrap(), None, "once");
+        assert_eq!(store.thread(&t.id).unwrap().unwrap(), t);
+        assert_eq!(store.events_after(0, None).unwrap().len(), 5);
+
+        // From now on in place, a few pages at a time.
+        for _ in 0..100 {
+            store
+                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+                .unwrap();
+        }
+        while store.trim_events(5, 100).unwrap() > 0 {}
+        let free = store.free_bytes().unwrap();
+        store.give_back(100).unwrap();
+        assert_eq!(free - store.free_bytes().unwrap(), 100 * 4096);
+        let ok: String = store
+            .conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+        // A new file can from the start.
+        let new = Store::open(&dir.path().join("new.sqlite")).unwrap();
+        assert_eq!(new.pragma("auto_vacuum").unwrap(), 2);
+    }
+
+    /// Times what a database like a real one takes (1.2 GB, 710 MB of it
+    /// events): `cargo test --release -p loft-store big_log -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "writes 1.2 GB"]
+    fn live_a_big_log() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA auto_vacuum=NONE; CREATE TABLE kept(x);")
+            .unwrap();
+        let mut store = Store::open(&path).unwrap();
+        busy_log(&mut store, 1, 10);
+        let rows = |n: u32, table: &str, size: u32| {
+            format!(
+                "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n < {n})
+                 INSERT INTO {table} SELECT {} hex(randomblob({size})) FROM i;",
+                if table == "events" {
+                    "NULL, NULL, 0, 'item_upserted',"
+                } else {
+                    ""
+                }
+            )
+        };
+        store
+            .conn
+            .execute_batch(&(rows(234_000, "events", 1_550) + &rows(100_000, "kept", 2_400)))
+            .unwrap();
+        let mb = || std::fs::metadata(&path).unwrap().len() >> 20;
+        println!("{} MB", mb());
+        let at = Instant::now();
+        let freed = store.compact().unwrap().unwrap();
+        println!(
+            "trim and compact: {:.1} s, freed {} MB, now {} MB",
+            at.elapsed().as_secs_f64(),
+            freed >> 20,
+            mb()
+        );
+        let at = Instant::now();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.compact().unwrap(), None);
+        println!("next start: {:.0} ms", at.elapsed().as_secs_f64() * 1e3);
+        store
+            .conn
+            .execute_batch(&rows(20_000, "events", 1_550))
+            .unwrap();
+        let mut longest = 0.0f64;
+        loop {
+            let at = Instant::now();
+            let n = store.trim_events(5_000, 250).unwrap();
+            longest = longest.max(at.elapsed().as_secs_f64() * 1e3);
+            if n == 0 {
+                break;
+            }
+        }
+        println!("trim while serving: longest {longest:.1} ms");
+        let mut longest = 0.0f64;
+        while store.free_bytes().unwrap() > 16 << 20 {
+            let at = Instant::now();
+            store.give_back(256).unwrap();
+            longest = longest.max(at.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("give back: longest {longest:.1} ms, now {} MB", mb());
     }
 }

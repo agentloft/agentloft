@@ -84,7 +84,12 @@ impl Daemon {
         paths.ensure_dirs()?;
         let lock = acquire_lock(&paths)?;
 
-        let store = loft_store::Store::open(&paths.db_file())?;
+        let mut store = loft_store::Store::open(&paths.db_file())?;
+        match store.compact() {
+            Ok(Some(freed)) => tracing::info!(freed, "compacted the database"),
+            Ok(None) => {}
+            Err(err) => tracing::warn!("couldn't compact the database: {err:#}"),
+        }
         reaper::reap_orphans(&store);
 
         let env_cache = paths.run_dir().join("login-env.json");

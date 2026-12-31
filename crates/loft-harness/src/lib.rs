@@ -283,6 +283,10 @@ pub enum HarnessEvent {
     HandoffDelivered {
         injected: bool,
     },
+    /// Whether the session must stay open however long it sits idle: the
+    /// agent has something to come back to by itself, or its conversation
+    /// can't be resumed. `false` until an adapter says so.
+    KeepOpen(bool),
     /// The session's process went away. No more events follow.
     Exited {
         code: Option<i32>,

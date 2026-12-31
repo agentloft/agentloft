@@ -10,6 +10,13 @@
 //! merged, after Merge, and every hour for every worktree thread (the base
 //! fetched once per repository). `offer` shows it on the thread; `auto`
 //! cleans up there and then, as long as nothing runs in the worktree.
+//!
+//! Threads can share a worktree (agents a thread started, forks in the same
+//! folder). It goes for all of them at once, when none of them is at work;
+//! the first to get a message makes it again and the others join it there
+//! (`ensure_workspace`). With `auto`, a worktree nothing was ever done in
+//! goes too, once nobody has used it for [`UNTOUCHED_FOR_DAYS`].
+//!
 //! Only local worktrees and branches go by themselves: a remote branch is
 //! deleted only when the user cleans up and has asked for that.
 
@@ -18,8 +25,8 @@ use crate::worktrees::blocking;
 use crate::{Core, CoreResult, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, ProjectId, PullRequestState, Response, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace, WorktreeLeftover,
+    ErrorBody, ErrorCode, Event, ProjectId, PullRequestState, Response, Thread, ThreadId,
+    ThreadStatus, ThreadWorkspace, WorktreeLeftover,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,6 +43,21 @@ pub(crate) fn turn_ended(core: &Arc<Core>, thread: &Thread) {
     tokio::spawn(async move { core.check_landed(&id, false).await });
 }
 
+/// How long a worktree with no work of its own is kept for its threads'
+/// next message (`cleanup = "auto"`).
+const UNTOUCHED_FOR_DAYS: i64 = 7;
+
+/// What there is to lose in a thread's worktree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// Something, or it is in use.
+    Keep,
+    /// Its work is in the base.
+    Landed,
+    /// Nothing was done in it, and it has sat unused for a while.
+    Untouched,
+}
+
 /// The head of the thread's merged pull request, if it has one.
 fn merged_head(thread: &Thread) -> Option<String> {
     thread
@@ -50,12 +72,86 @@ fn conflict(text: impl Into<String>) -> ErrorBody {
 }
 
 impl Core {
-    /// Another thread that isn't archived works in this thread's folder (a
-    /// fork sharing its worktree).
+    /// The other threads that work in this thread's folder (agents it
+    /// started, forks sharing its worktree): not archived ones, nor ones
+    /// whose worktree was cleaned up and that only remember the folder.
+    fn sharers(&self, thread: &Thread) -> CoreResult<Vec<Thread>> {
+        let mut threads = self.with_store(|s| s.threads())?;
+        threads.retain(|t| {
+            t.id != thread.id
+                && t.status != ThreadStatus::Archived
+                && t.cwd == thread.cwd
+                && !matches!(t.workspace, ThreadWorkspace::Released { .. })
+        });
+        Ok(threads)
+    }
+
     pub(crate) fn shares_folder(&self, thread: &Thread) -> CoreResult<bool> {
-        Ok(self.with_store(|s| s.threads())?.iter().any(|t| {
-            t.id != thread.id && t.status != ThreadStatus::Archived && t.cwd == thread.cwd
-        }))
+        Ok(!self.sharers(thread)?.is_empty())
+    }
+
+    /// The worktree now at the folder a thread's cleaned-up one had, if
+    /// a thread of the same family (one started or forked the other, or the
+    /// same thread did both) made it: they shared it before.
+    pub(crate) fn family_worktree(
+        &self,
+        thread: &Thread,
+        folder: &str,
+    ) -> CoreResult<Option<ThreadWorkspace>> {
+        let threads = self.with_store(|s| s.threads())?;
+        let parents: HashMap<ThreadId, ThreadId> = threads
+            .iter()
+            .filter_map(|t| Some((t.id.clone(), t.parent.as_ref()?.thread_id.clone())))
+            .collect();
+        let first = |id: &ThreadId| {
+            let mut id = id;
+            // Bounded, should two threads ever name each other.
+            for _ in 0..parents.len() {
+                match parents.get(id) {
+                    Some(parent) => id = parent,
+                    None => break,
+                }
+            }
+            id.clone()
+        };
+        let family = first(&thread.id);
+        Ok(threads
+            .iter()
+            .find(|t| {
+                t.id != thread.id
+                    && t.status != ThreadStatus::Archived
+                    && matches!(&t.workspace,
+                        ThreadWorkspace::Worktree { path, .. } if path == folder)
+                    && first(&t.id) == family
+            })
+            .map(|t| t.workspace.clone()))
+    }
+
+    /// Why this thread's worktree can't go now, whatever is in it: its agent
+    /// is at work there.
+    fn at_work(&self, thread: &Thread) -> Option<&'static str> {
+        if matches!(
+            thread.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        ) {
+            return Some("wait for the turn to finish before cleaning up");
+        }
+        (!thread.waiting_on.is_empty())
+            .then_some("the agent still has work running in the background there")
+    }
+
+    /// One of the thread's terminals is running something.
+    fn terminal_busy(&self, thread: &Thread) -> bool {
+        self.terminals
+            .busy_prefix(&format!("thread:{}", thread.id.as_str()))
+    }
+
+    /// Why the worktree `thread` shares with `others` can't go now.
+    fn others_at_work(&self, thread: &Thread, others: &[Thread]) -> Option<&'static str> {
+        others
+            .iter()
+            .any(|t| t.workspace != thread.workspace || self.at_work(t).is_some())
+            .then_some("another thread works in this worktree")
     }
 
     /// Stop the thread's agent session (its actor) and its terminals.
@@ -73,33 +169,37 @@ impl Core {
 
     /// Whether the thread's worktree can go now without losing anything.
     /// `fetch`: bring the base up to date from its remote first.
-    async fn look_landed(&self, thread: &Thread, fetch: bool) -> CoreResult<bool> {
+    async fn look(&self, thread: &Thread, fetch: bool) -> CoreResult<Look> {
         let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone() else {
-            return Ok(false);
+            return Ok(Look::Keep);
         };
-        if matches!(
-            thread.status,
-            ThreadStatus::Archived | ThreadStatus::Running | ThreadStatus::WaitingApproval
-        ) || !thread.waiting_on.is_empty()
-            || self.shares_folder(thread)?
+        let others = self.sharers(thread)?;
+        if thread.status == ThreadStatus::Archived
+            || self.at_work(thread).is_some()
+            || self.others_at_work(thread, &others).is_some()
         {
-            return Ok(false);
+            return Ok(Look::Keep);
         }
         let Some(project) = self.with_store(|s| s.project(&thread.project_id))? else {
-            return Ok(false);
+            return Ok(Look::Keep);
         };
+        let last_used = others
+            .iter()
+            .map(|t| t.updated_at_ms)
+            .fold(thread.updated_at_ms, i64::max);
+        let unused = loft_store::now_ms() - last_used > UNTOUCHED_FOR_DAYS * 24 * 60 * 60 * 1000;
         let repo = PathBuf::from(project.root_path);
         let head = merged_head(thread);
         let env = fetch.then(|| self.env());
         blocking(move || {
-            wt::worktree_landed(
-                &repo,
-                Path::new(&path),
-                &branch,
-                &base,
-                head.as_deref(),
-                env.as_deref(),
-            )
+            let dir = Path::new(&path);
+            if wt::worktree_landed(&repo, dir, &branch, &base, head.as_deref(), env.as_deref())? {
+                return Ok(Look::Landed);
+            }
+            if unused && wt::worktree_untouched(&repo, dir, &branch, &base)? {
+                return Ok(Look::Untouched);
+            }
+            Ok(Look::Keep)
         })
         .await
     }
@@ -117,14 +217,15 @@ impl Core {
             return;
         }
         let cleans_up = self.config().worktrees.cleans_up();
-        let landed = match self.look_landed(&thread, fetch).await {
-            // Only shown (and acted on) when cleaning up is on.
-            Ok(landed) => landed && cleans_up,
+        let look = match self.look(&thread, fetch).await {
+            Ok(look) => look,
             Err(err) => {
                 tracing::debug!(thread = %id.as_str(), err = %err.message, "landed check");
                 return;
             }
         };
+        // Only shown (and acted on) when cleaning up is on.
+        let landed = look == Look::Landed && cleans_up;
         if landed != thread.landed
             && let Err(err) = self
                 .thread_call(id, |reply| ThreadCmd::SetLanded { landed, reply })
@@ -133,9 +234,9 @@ impl Core {
             tracing::debug!(thread = %id.as_str(), err = %err.message, "landed not saved");
             return;
         }
-        if landed && self.config().worktrees.cleans_up_automatically() {
+        if look != Look::Keep && self.config().worktrees.cleans_up_automatically() {
             match self.clean_up_worktree(id, false).await {
-                Ok(_) => tracing::info!(thread = %id.as_str(), "cleaned up a merged worktree"),
+                Ok(_) => tracing::info!(thread = %id.as_str(), "cleaned up a worktree"),
                 Err(err) => {
                     tracing::debug!(thread = %id.as_str(), err = %err.message, "no automatic cleanup")
                 }
@@ -180,7 +281,7 @@ impl Core {
     }
 
     /// Remove a landed worktree (and per the settings its branch); the
-    /// thread is then `Released`. `by_user`: the user asked for it now, so
+    /// thread, and any that share the worktree, are then `Released`. `by_user`: the user asked for it now, so
     /// the base is fetched first (the automatic cleanup comes right after a
     /// look that did) and, with `delete_remote_branch`, the remote branch
     /// goes too. Nothing on a remote is ever deleted unasked.
@@ -193,7 +294,7 @@ impl Core {
             // Outside the lock: other threads' worktrees needn't wait on
             // the network.
             let thread = self.load_thread(id)?;
-            let _ = self.look_landed(&thread, true).await;
+            let _ = self.look(&thread, true).await;
         }
         let _guard = self.worktree_lock.lock().await;
         let thread = self.load_thread(id)?;
@@ -209,28 +310,26 @@ impl Core {
                 "an archived thread's worktree is already gone",
             ));
         }
-        if matches!(
-            thread.status,
-            ThreadStatus::Running | ThreadStatus::WaitingApproval
-        ) {
-            return Err(conflict("wait for the turn to finish before cleaning up"));
+        let others = self.sharers(&thread)?;
+        if let Some(why) = self
+            .at_work(&thread)
+            .or_else(|| self.others_at_work(&thread, &others))
+        {
+            return Err(conflict(why));
         }
-        if !thread.waiting_on.is_empty() {
-            return Err(conflict(
-                "the agent still has work running in the background there",
-            ));
-        }
-        if self.shares_folder(&thread)? {
-            return Err(conflict("another thread works in this worktree"));
-        }
-        let prefix = format!("thread:{}", id.as_str());
-        if self.terminals.busy_prefix(&prefix) {
+        if self.terminal_busy(&thread) {
             return Err(conflict(
                 "a terminal of this thread is running something; stop it first",
             ));
         }
+        if others.iter().any(|t| self.terminal_busy(t)) {
+            return Err(conflict(
+                "a terminal of another thread in this worktree is running something",
+            ));
+        }
         // Decided on what is true now.
-        if !self.look_landed(&thread, false).await? {
+        let look = self.look(&thread, false).await?;
+        if look == Look::Keep || (by_user && look != Look::Landed) {
             if thread.landed {
                 let _ = self
                     .thread_call(id, |reply| ThreadCmd::SetLanded {
@@ -243,19 +342,23 @@ impl Core {
                 "not everything in this worktree is in {base} yet"
             )));
         }
-        self.stop_thread_actor(id).await;
-        // A message may have come in while the agent was stopping.
+        let mut stopping = tokio::task::JoinSet::new();
+        for id in std::iter::once(id).chain(others.iter().map(|t| &t.id)) {
+            let (core, id) = (self.clone(), id.clone());
+            stopping.spawn(async move { core.stop_thread_actor(&id).await });
+        }
+        stopping.join_all().await;
+        // A message may have come in while the agents were stopping.
         let thread = self.load_thread(id)?;
-        if matches!(
-            thread.status,
-            ThreadStatus::Running | ThreadStatus::WaitingApproval
-        ) {
+        let others = self.sharers(&thread)?;
+        if self.at_work(&thread).is_some() || self.others_at_work(&thread, &others).is_some() {
             return Err(conflict("a turn started; try again when it ends"));
         }
         let project = self
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         let cfg = self.config().worktrees.clone();
+        let (delete_branch, delete_remote_branch) = (cfg.delete_branch, cfg.delete_remote_branch);
         let env = self.env();
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""));
         let pr_merged = merged_head(&thread).is_some();
@@ -268,11 +371,11 @@ impl Core {
             let tip = wt::tip(&repo, &b)?;
             wt::remove(&repo, &dir, false)?;
             let _ = wt::prune(&repo);
-            if !cfg.delete_branch {
+            if !delete_branch {
                 return Ok(None);
             }
             if by_user
-                && cfg.delete_remote_branch
+                && delete_remote_branch
                 && pr_merged
                 && let Some(remote) = wt::pushed_to(&repo, &b)
                 && let Err(err) = wt::delete_remote_branch(&repo, &remote, &b, &env, gh.as_deref())
@@ -283,20 +386,33 @@ impl Core {
             Ok(Some(tip))
         })
         .await?;
-        let mut thread = self.load_thread(id)?;
-        thread.workspace = ThreadWorkspace::Released {
+        let released = ThreadWorkspace::Released {
             path,
             branch,
             base,
             tip,
         };
-        thread.landed = false;
-        if cfg.archive_after_cleanup {
-            thread.status = ThreadStatus::Archived;
-            // Archiving stamps the time (for `delete_archived_after_days`).
-            thread.updated_at_ms = loft_store::now_ms();
+        let release = |id: &ThreadId| -> CoreResult<Thread> {
+            let mut thread = self.load_thread(id)?;
+            thread.workspace = released.clone();
+            thread.landed = false;
+            if cfg.archive_after_cleanup {
+                thread.status = ThreadStatus::Archived;
+                // Archiving stamps the time (for `delete_archived_after_days`).
+                thread.updated_at_ms = loft_store::now_ms();
+            }
+            Ok(thread)
+        };
+        let thread = release(id)?;
+        let mut events = vec![Event::ThreadUpdated {
+            thread: thread.clone(),
+        }];
+        for other in &others {
+            events.push(Event::ThreadUpdated {
+                thread: release(&other.id)?,
+            });
         }
-        self.save_thread(&thread)?;
+        self.commit(events)?;
         Ok(Response::Thread { thread })
     }
 
@@ -325,13 +441,24 @@ impl Core {
             wt::restore_branch(&repo, &b, &tip)
         })
         .await?;
+        // For every thread that had that worktree.
+        let deleted = thread.workspace.clone();
         thread.workspace = ThreadWorkspace::Released {
             path,
             branch,
             base,
             tip: None,
         };
-        self.save_thread(&thread)?;
+        let mut events = vec![Event::ThreadUpdated {
+            thread: thread.clone(),
+        }];
+        for mut other in self.with_store(|s| s.threads())? {
+            if other.id != thread.id && other.workspace == deleted {
+                other.workspace = thread.workspace.clone();
+                events.push(Event::ThreadUpdated { thread: other });
+            }
+        }
+        self.commit(events)?;
         Ok(Response::Thread { thread })
     }
 

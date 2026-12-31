@@ -430,6 +430,11 @@ pub struct ThreadsConfig {
     pub compact_when_idle: bool,
     pub compact_idle_minutes: u32,
     pub compact_min_tokens: u64,
+    /// Close a thread's agent process once it has sat idle this long (0 =
+    /// never); the thread's next message starts it again, with the
+    /// conversation. An idle one keeps 85-310 MB. Not before an hour by
+    /// default: the prompt cache is gone by then in any case.
+    pub close_idle_minutes: u32,
     /// A thread its agent's usage limit stopped carries on by itself when
     /// the limit resets (each thread can also be told to, one at a time).
     pub resume_at_reset: bool,
@@ -446,6 +451,7 @@ impl Default for ThreadsConfig {
             compact_when_idle: true,
             compact_idle_minutes: 60,
             compact_min_tokens: 100_000,
+            close_idle_minutes: 60,
             resume_at_reset: false,
             suggest_next: true,
         }

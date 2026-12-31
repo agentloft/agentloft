@@ -167,6 +167,24 @@ impl Core {
             } => (None, Some((path, branch, base))),
             _ => return Ok(()),
         };
+        // A thread it shared that worktree with has made it again: they
+        // share it as before.
+        if let Some((path, old_branch, base)) = &again
+            && Path::new(path).exists()
+            && let Some(there) = self.family_worktree(&thread, path)?
+            && let ThreadWorkspace::Worktree { branch, .. } = &there
+        {
+            let notice = format!("Joined the worktree on {branch}");
+            let note = format!(
+                "[Agentloft: this thread's worktree (branch `{old_branch}`) was removed once its work was in {base}. You are in the one made since in the same folder, on branch `{branch}`, shared with another thread as before. Files may differ from what you saw earlier; re-read them before relying on earlier edits.]"
+            );
+            lock(&self.pending_notes).insert(id.clone(), (notice, note));
+            thread.cwd = path.clone();
+            thread.workspace = there;
+            thread.updated_at_ms = now_ms();
+            lock(&self.threads).remove(id);
+            return self.save_thread(&thread);
+        }
         let env = self.env();
         let project = self
             .with_store(|s| s.project(&thread.project_id))?
@@ -632,6 +650,43 @@ impl Core {
         deleted
     }
 
+    /// Keep the event log to its latest [`loft_store::EVENTS_KEPT`] and give the disk
+    /// back what it no longer needs. A little at a time, so that nothing
+    /// waits on the store for long.
+    pub(crate) async fn trim_event_log(&self) {
+        const BATCH: u32 = 250;
+        // Free pages left in the file for what is written next.
+        const SPARE: u64 = 16 << 20;
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(20));
+        let mut trimmed = 0;
+        loop {
+            match self.with_store(|s| s.trim_events(loft_store::EVENTS_KEPT, BATCH)) {
+                Ok(0) => break,
+                Ok(n) => trimmed += n,
+                Err(err) => {
+                    tracing::warn!(err = %err.message, "couldn't trim the event log");
+                    return;
+                }
+            }
+            pause().await;
+        }
+        if trimmed > 0 {
+            tracing::info!(trimmed, "trimmed the event log");
+        }
+        let mut before = u64::MAX;
+        while let Ok(free) = self.with_store(|s| {
+            s.give_back(256)?;
+            s.free_bytes()
+        }) {
+            // No smaller: a file that can't be shortened in place yet.
+            if free <= SPARE || free >= before {
+                break;
+            }
+            before = free;
+            pause().await;
+        }
+    }
+
     /// Run [`Self::delete_expired_archived`] now, every hour, and whenever
     /// the config is reloaded; [`Self::check_all_landed`] now and hourly. Ends when the core is dropped (or abort it).
     pub fn spawn_archive_cleanup(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -651,6 +706,7 @@ impl Core {
                 if swept.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(55 * 60)) {
                     swept = Some(std::time::Instant::now());
                     c.check_all_landed().await;
+                    c.trim_event_log().await;
                 }
                 drop(c);
                 tokio::select! {

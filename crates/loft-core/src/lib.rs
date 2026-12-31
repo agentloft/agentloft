@@ -198,6 +198,9 @@ pub struct CoreOptions {
     pub config: loft_config::Config,
     /// Snapshot cadence for streaming items (ADR-0006: ≈250 ms).
     pub flush_interval: Duration,
+    /// How long an agent process sits idle before it is closed, instead of
+    /// `threads.close_idle_minutes` (tests).
+    pub close_idle_after: Option<Duration>,
     /// Attach the Agentloft MCP server to agent sessions.
     pub mcp_bridge: Option<McpBridge>,
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
@@ -242,6 +245,7 @@ impl Default for CoreOptions {
             env: Arc::new(loft_config::process_env()),
             config: loft_config::Config::default(),
             flush_interval: Duration::from_millis(250),
+            close_idle_after: None,
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
@@ -661,6 +665,15 @@ impl Core {
     }
 
     /// The current config (reloaded by the settings window).
+    /// `threads.close_idle_minutes`, without copying the whole config.
+    pub(crate) fn close_idle_minutes(&self) -> u32 {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .threads
+            .close_idle_minutes
+    }
+
     pub fn config(&self) -> loft_config::Config {
         self.config
             .read()

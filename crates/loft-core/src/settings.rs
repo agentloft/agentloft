@@ -202,6 +202,11 @@ const KEYS: &[Key] = &[
         about: "Compact when idle only when the context holds at least this many tokens (default 100000)",
     },
     Key {
+        key: "threads.close_idle_minutes",
+        kind: Kind::Int(0, 10080),
+        about: "Close a thread's agent process after this many idle minutes to free its memory; the next message starts it again with the conversation (default 60); 0 = never",
+    },
+    Key {
         key: "threads.resume_at_reset",
         kind: Kind::Bool,
         about: "A thread stopped by its agent's usage limit carries on by itself when the limit resets (default off; each thread can be told to on its own)",
