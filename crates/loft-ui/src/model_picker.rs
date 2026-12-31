@@ -823,6 +823,7 @@ pub fn can_steer(harness: &HarnessId) -> bool {
             | HarnessId::CODEX
             | HarnessId::ANTIGRAVITY
             | HarnessId::KIRO
+            | HarnessId::OPENCODE
             | HarnessId::FAKE
     )
 }

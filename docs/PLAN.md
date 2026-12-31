@@ -252,7 +252,7 @@ Notice{level, text}   Error{fatal, text}   SessionExited{code, signal}
 |---|---|---|---|
 | streaming text deltas | ✅ `stream_event` | ✅ `item/agentMessage/delta` | ✅ `agent_message_chunk` |
 | reasoning stream | ✅ thinking blocks | ✅ `item/reasoning/*Delta` | ✅ `agent_thought_chunk` |
-| steer mid-turn | ✅ (stdin user msg while running; queued by CLI) | ✅ `turn/steer` | ❌ (extension only) |
+| steer mid-turn | ✅ (stdin user msg while running; queued by CLI) | ✅ `turn/steer` | ⚠️ extensions: Kiro `_session/steer`, OpenCode `_session/steering`; Antigravity takes a second `session/prompt` |
 | interrupt | ✅ control `interrupt` | ✅ `turn/interrupt` | ✅ `session/cancel` |
 | live model switch | ✅ control `set_model` | ✅ per-turn `model`/`effort` | ⚠️ `session/set_config_option` if offered |
 | live mode switch | ✅ control `set_permission_mode` | ✅ per-turn `approvalPolicy`/`sandboxPolicy` | ⚠️ `session/set_mode` |

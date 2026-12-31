@@ -507,8 +507,13 @@ impl Harness for AcpHarness {
         Capabilities {
             client_session_id: false,
             // Antigravity handles a second ACP prompt while one is running;
-            // Kiro accepts mid-turn steering through `_session/steer`.
-            steer: matches!(self.id.as_str(), HarnessId::ANTIGRAVITY | HarnessId::KIRO),
+            // Kiro accepts mid-turn steering through `_session/steer`, OpenCode
+            // through `_session/steering` (versions without it get the message
+            // as the turn's next prompt).
+            steer: matches!(
+                self.id.as_str(),
+                HarnessId::ANTIGRAVITY | HarnessId::KIRO | HarnessId::OPENCODE
+            ),
             native_fork: false,
             // Effort is a session config option (`thought_level`) where the
             // agent offers one, set on the live session.
@@ -627,6 +632,7 @@ impl Harness for AcpHarness {
         );
         translator.is_antigravity = self.id == HarnessId::ANTIGRAVITY;
         translator.is_kiro = self.id == HarnessId::KIRO;
+        translator.is_opencode = self.id == HarnessId::OPENCODE;
         translator.auth_hint = self.auth_hint.map(str::to_owned);
         translator.effort = cfg.effort.clone();
         // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
@@ -1053,7 +1059,7 @@ mod tests {
     fn presets() {
         let oc = AcpHarness::opencode();
         assert_eq!(oc.id().as_str(), "opencode");
-        assert!(!oc.capabilities().steer);
+        assert!(oc.capabilities().steer);
         let args = oc.build_args(Path::new("/nonexistent/opencode"), &cfg(vec!["-x".into()]));
         assert_eq!(args, vec!["acp", "-x"]);
         let agy = AcpHarness::antigravity();

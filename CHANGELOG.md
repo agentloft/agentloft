@@ -7,6 +7,7 @@ with the change itself, and rename that heading to the version when releasing
 
 ## Unreleased
 
+- **OpenCode takes messages while it works:** "Send now" on a queued message, or Ctrl+Enter (⌘↩ on a Mac), puts it into the running turn instead of waiting for the turn to end. With an OpenCode version that can't do this yet, it gets the message as soon as it's done with the last one.
 - **On Windows:** a page on your computer opens in the browser tab by its path (`C:\work\page.html`), for you and for agents; it used to be refused.
 
 ## 0.0.20

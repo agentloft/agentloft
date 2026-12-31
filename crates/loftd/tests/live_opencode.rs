@@ -357,3 +357,96 @@ fn live_opencode_lists_models_before_any_session() {
     println!("{}", with_effort.join("\n"));
     assert!(!with_effort.is_empty(), "no model offered effort levels");
 }
+
+/// A message sent into the running turn reaches OpenCode without stopping it.
+#[tokio::test]
+#[ignore = "drives the real opencode CLI"]
+async fn live_opencode_steering() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("home"));
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("wait.js"), "setTimeout(() => {}, 6000)\n").unwrap();
+    std::fs::write(repo.join("second.js"), "console.log(222)\n").unwrap();
+
+    let d = daemon(&paths).await;
+    let (client, mut rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "live")
+        .await
+        .unwrap();
+    let Response::Project { project } = client
+        .request(Request::AddProject {
+            path: repo.to_string_lossy().into_owned(),
+            name: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Response::Thread { thread } = client
+        .request(Request::CreateThread {
+            project_id: project.id,
+            harness: HarnessId(HarnessId::OPENCODE.into()),
+            title: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    client.subscribe(Topic::Thread(thread.id.clone()));
+    let ClientEvent::Snapshot { snapshot, .. } = rx.recv().await.unwrap() else {
+        panic!()
+    };
+    let mut model = ThreadModel::from_snapshot(snapshot).unwrap();
+    client
+        .request(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "Run the shell command `node wait.js`. When it has finished, run `node second.js` in a separate tool call. Then reply with the single word FINISHED.".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let mut steered = false;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("turn timed out")
+            .unwrap()
+        {
+            ClientEvent::Event { event, .. } => {
+                model.apply_event(&event);
+            }
+            ClientEvent::Delta { delta, .. } => {
+                model.apply_delta(&delta);
+            }
+            _ => {}
+        }
+        if !steered && !tools(&model).is_empty() {
+            steered = true;
+            client
+                .request(Request::Steer {
+                    thread_id: thread.id.clone(),
+                    text: "Change of plan: skip any remaining commands and end your reply with the exact word PINEAPPLE.".into(),
+                    attachments: vec![],
+                })
+                .await
+                .unwrap();
+        }
+        if !model.turns.is_empty() && model.turns.iter().all(|t| t.status.is_terminal()) {
+            break;
+        }
+    }
+    println!("tools={:?} answer={:?}", tools(&model), last_text(&model));
+    assert!(steered);
+    assert_eq!(model.turns.len(), 1, "{:?}", model.turns);
+    assert_eq!(model.turns[0].status, TurnStatus::Completed);
+    assert!(
+        last_text(&model).contains("PINEAPPLE"),
+        "{}",
+        last_text(&model)
+    );
+    d.shutdown().await;
+}

@@ -13,7 +13,7 @@ use loft_protocol::{
     Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// ACP protocol version we speak.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -39,6 +39,9 @@ enum Pending {
     ContextQuery,
     /// Kiro's `_session/steer` extension RPC.
     Steer,
+    /// OpenCode's `_session/steering` extension RPC (its message is kept in
+    /// `Translator::steers` until it is answered).
+    Steering,
     /// A model switch can replace the advertised effort options.
     SetModel,
     Setting,
@@ -204,6 +207,9 @@ enum ElicitationFieldKind {
     Number,
 }
 
+/// A message's text and its images as `(mime, base64)`.
+type Message = (String, Vec<(String, String)>);
+
 /// The streamed message or thought currently open.
 #[derive(Debug, Clone)]
 struct OpenStream {
@@ -234,6 +240,10 @@ pub struct Translator {
     resume_session: bool,
     pub(crate) is_antigravity: bool,
     pub(crate) is_kiro: bool,
+    pub(crate) is_opencode: bool,
+    /// OpenCode takes messages mid-turn (`_meta.steering.supported`); older
+    /// versions don't, and refuse a second prompt while one is running.
+    takes_steering: bool,
     agent_version: Option<String>,
     pub(crate) auth_hint: Option<String>,
     /// The session could not be opened; every turn fails with this.
@@ -268,6 +278,15 @@ pub struct Translator {
     /// The latest prompt owns completion. Antigravity ends superseded RPCs
     /// as it takes steering messages, before the final assistant reply.
     active_prompt: Option<u64>,
+    /// OpenCode: messages sent into the turn and not answered yet, by
+    /// request id (so in the order they were sent).
+    steers: BTreeMap<u64, Message>,
+    /// OpenCode: messages it couldn't take mid-turn. They go in once it is
+    /// seen working, or as the turn's next prompt when this one ends.
+    held: Vec<Message>,
+    /// OpenCode: how the prompt ended while `steers` were still unanswered.
+    /// One of them may turn out to need a prompt of its own.
+    ended: Option<(TurnStatus, Option<String>)>,
     turn_usage: Option<Usage>,
     interrupted: bool,
     /// Cumulative session cost when the turn started (`usage_update.cost`).
@@ -423,21 +442,7 @@ impl Translator {
             return vec![Out::Send(request)];
         }
         let mut out = Vec::new();
-        let images = if images.is_empty() || self.images_ok {
-            images
-        } else {
-            out.push(Self::notice(
-                NoticeLevel::Warning,
-                "This agent doesn't accept images; they weren't sent.",
-            ));
-            Vec::new()
-        };
-        let mut prompt = vec![json!({ "type": "text", "text": text })];
-        prompt.extend(
-            images
-                .iter()
-                .map(|(mime, data)| json!({ "type": "image", "mimeType": mime, "data": data })),
-        );
+        let prompt = self.prompt_blocks(text, &images, &mut out);
         if self.active_prompt.is_none() {
             self.cost_at_start = self.cost_now;
         }
@@ -449,6 +454,30 @@ impl Translator {
         self.active_prompt = Some(self.next_id);
         out.push(Out::Send(request));
         out
+    }
+
+    /// A message as ACP content blocks; `out` gets a notice if the agent
+    /// takes no images.
+    fn prompt_blocks(
+        &self,
+        text: &str,
+        images: &[(String, String)],
+        out: &mut Vec<Out>,
+    ) -> Vec<Value> {
+        let mut prompt = vec![json!({ "type": "text", "text": text })];
+        if self.images_ok {
+            prompt.extend(
+                images
+                    .iter()
+                    .map(|(mime, data)| json!({ "type": "image", "mimeType": mime, "data": data })),
+            );
+        } else if !images.is_empty() {
+            out.push(Self::notice(
+                NoticeLevel::Warning,
+                "This agent doesn't accept images; they weren't sent.",
+            ));
+        }
+        prompt
     }
 
     fn ready_for_prompts(&self) -> Option<String> {
@@ -658,6 +687,16 @@ impl Translator {
                 out.push(Out::Send(request));
                 return out;
             }
+            if self.is_opencode {
+                if self.takes_steering {
+                    return self.send_steering((text.to_owned(), images), &session);
+                }
+                self.held.push((text.to_owned(), images));
+                return vec![Self::notice(
+                    NoticeLevel::Info,
+                    "This version of OpenCode can't take a message mid-turn; it gets this one when it's done with the last. Update OpenCode to steer it.",
+                )];
+            }
             self.autonomous_turn = false;
             self.autonomous_spoke = false;
             self.autonomous_settle = false;
@@ -674,7 +713,109 @@ impl Translator {
         self.start_turn_with(text, images)
     }
 
+    /// A message into OpenCode's running turn. The turn's `session/prompt`
+    /// stays the one that ends it.
+    fn send_steering(&mut self, message: Message, session: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        let prompt = self.prompt_blocks(&message.0, &message.1, &mut out);
+        let request = self.request(
+            Pending::Steering,
+            "_session/steering",
+            json!({ "sessionId": session, "prompt": prompt }),
+        );
+        self.steers.insert(self.next_id, message);
+        out.push(Out::Send(request));
+        out
+    }
+
+    /// OpenCode answers `injected`, or `promptRequired` when nothing is
+    /// running: the turn just ended, or hasn't quite started.
+    fn on_steering_reply(&mut self, id: u64, v: &Value) -> Vec<Out> {
+        let Some(message) = self.steers.remove(&id) else {
+            return vec![]; // the turn it was for is over
+        };
+        let mut out = Vec::new();
+        if let Some(err) = v.get("error") {
+            let msg = str_at(err, "message");
+            // Not tried again this session: it would fail at every step.
+            self.takes_steering = false;
+            self.held.push(message);
+            out.push(Self::notice(
+                NoticeLevel::Warning,
+                format!(
+                    "{} couldn't steer the turn: {msg}. It gets the message when it's done with the last.",
+                    self.agent
+                ),
+            ));
+        } else if v.pointer("/result/outcome").and_then(Value::as_str) != Some("injected") {
+            self.held.push(message);
+        }
+        if self.steers.is_empty()
+            && let Some((status, error)) = self.ended.take()
+        {
+            out.extend(self.prompt_ended(status, error));
+        }
+        out
+    }
+
+    /// OpenCode is seen working: what it couldn't take before goes in now.
+    fn steer_held(&mut self) -> Vec<Out> {
+        if !self.takes_steering
+            || self.held.is_empty()
+            || self.active_prompt.is_none()
+            || self.ended.is_some()
+            || self.interrupted
+        {
+            return vec![];
+        }
+        let Some(session) = self.session_id.clone() else {
+            return vec![];
+        };
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .flat_map(|message| self.send_steering(message, &session))
+            .collect()
+    }
+
+    /// The turn's prompt was answered. The turn ends with it, unless a
+    /// message sent into it still has to reach the agent.
+    fn prompt_ended(&mut self, status: TurnStatus, error: Option<String>) -> Vec<Out> {
+        if !self.steers.is_empty() {
+            self.ended = Some((status, error));
+            return vec![];
+        }
+        if self.held.is_empty() {
+            return self.end_turn(status, error);
+        }
+        let held = std::mem::take(&mut self.held);
+        let mut out = self.close_stream();
+        if status == TurnStatus::Completed
+            && !self.interrupted
+            && let Some(session) = self.session_id.clone()
+        {
+            let (texts, images): (Vec<_>, Vec<_>) = held.into_iter().unzip();
+            out.extend(self.send_prompt(&texts.join("\n\n"), images.concat(), &session));
+            return out;
+        }
+        out.push(Self::notice(
+            NoticeLevel::Warning,
+            format!(
+                "The turn ended before {} read your last message; send it again.",
+                self.agent
+            ),
+        ));
+        out.extend(self.end_turn(status, error));
+        out
+    }
+
     pub fn interrupt(&mut self) -> Vec<Out> {
+        // The prompt is over and only a steering answer is missing: there is
+        // nothing left to cancel.
+        if self.ended.take().is_some() {
+            self.held
+                .extend(std::mem::take(&mut self.steers).into_values());
+            return self.prompt_ended(TurnStatus::Interrupted, None);
+        }
         if self.active_prompt.is_none() {
             if self.autonomous_turn {
                 let Some(session) = self.session_id.clone() else {
@@ -969,11 +1110,15 @@ impl Translator {
                 return vec![];
             }
         }
+        if kind == Pending::Steering {
+            return self.on_steering_reply(id, v);
+        }
         if let Some(err) = v.get("error") {
             return self.on_error(kind, err);
         }
         let result = v.get("result").unwrap_or(&Value::Null);
         match kind {
+            Pending::Steering => vec![], // answered above
             Pending::Initialize => {
                 let caps = result.get("agentCapabilities").unwrap_or(&Value::Null);
                 self.load_session = caps
@@ -987,6 +1132,10 @@ impl Translator {
                 self.resume_session = caps
                     .pointer("/sessionCapabilities/resume")
                     .is_some_and(|v| !v.is_null());
+                self.takes_steering = result
+                    .pointer("/_meta/steering/supported")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if self.auth_hint.is_none() {
                     self.auth_hint = result
                         .pointer("/authMethods/0/description")
@@ -1147,6 +1296,7 @@ impl Translator {
                 }
                 vec![]
             }
+            Pending::Steering => vec![], // `on_steering_reply`
             Pending::Steer => vec![Self::notice(
                 NoticeLevel::Warning,
                 format!("{} couldn't steer the turn: {msg}", self.agent),
@@ -1171,7 +1321,7 @@ impl Translator {
                 } else {
                     (TurnStatus::Failed, Some(format!("{}: {msg}", self.agent)))
                 };
-                self.end_turn(status, error)
+                self.prompt_ended(status, error)
             }
             Pending::SetModel | Pending::Setting => {
                 self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
@@ -1266,7 +1416,7 @@ impl Translator {
             // end_turn, and anything newer than us.
             _ => (TurnStatus::Completed, None),
         };
-        self.end_turn(status, error)
+        self.prompt_ended(status, error)
     }
 
     fn record_prompt_usage(&mut self, usage: &Value) {
@@ -1387,6 +1537,9 @@ impl Translator {
         }
         out.extend(self.sync_background_tasks());
         self.active_prompt = None;
+        self.steers.clear();
+        self.held.clear();
+        self.ended = None;
         self.autonomous_turn = false;
         self.autonomous_spoke = false;
         self.autonomous_settle = false;
@@ -1476,6 +1629,12 @@ impl Translator {
             }
         }
         let mut out = Vec::new();
+        if matches!(
+            update_kind,
+            Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
+        ) {
+            out.extend(self.steer_held());
+        }
         if self.is_antigravity && self.active_prompt.is_none() && !self.autonomous_turn {
             let wakes = match update_kind {
                 Some("agent_message_chunk" | "agent_thought_chunk") => {
@@ -5615,6 +5774,193 @@ mod tests {
                 status: TurnStatus::Completed,
                 ..
             }
+        ));
+    }
+
+    /// OpenCode with an open session `S` and prompt 3 running; `init` is the
+    /// `_meta` it announces.
+    fn opencode_working(init: Value) -> Translator {
+        let mut t = translator(None);
+        t.is_opencode = true;
+        t.initialize();
+        t.on_value(&json!({ "jsonrpc": "2.0", "id": 1, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": { "promptCapabilities": { "image": true } },
+            "_meta": init } }));
+        t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
+        assert_eq!(sends(&t.start_turn("work"))[0]["id"], 3);
+        t
+    }
+
+    fn steerable_opencode() -> Translator {
+        opencode_working(json!({ "steering": { "supported": true } }))
+    }
+
+    fn completed(out: &[Out]) -> Vec<TurnStatus> {
+        events(out)
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::TurnCompleted { status, .. } => Some(*status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const PROMPT_REQUIRED: &str = r#"{"jsonrpc":"2.0","id":4,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#;
+    const PROMPT_DONE: &str = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":1}}}"#;
+
+    #[test]
+    fn opencode_steering_replays_fixture() {
+        let mut t = steerable_opencode();
+        let lines: Vec<&str> = include_str!("../fixtures/opencode-2.7.0-steering.jsonl")
+            .lines()
+            .collect();
+        let answer = lines.iter().position(|l| l.contains("injected")).unwrap();
+        for line in &lines[..answer] {
+            t.on_line(line);
+        }
+        let steered = t.steer_with("skip the rest", vec![("image/png".into(), "AA==".into())]);
+        assert_eq!(
+            sends(&steered),
+            [&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "_session/steering",
+                "params": { "sessionId": "S", "prompt": [
+                    { "type": "text", "text": "skip the rest" },
+                    { "type": "image", "mimeType": "image/png", "data": "AA==" },
+                ] }
+            })]
+        );
+        // The turn's own prompt still ends it.
+        assert_eq!(t.active_prompt, Some(3));
+        let out: Vec<_> = lines[answer..].iter().flat_map(|l| t.on_line(l)).collect();
+        assert!(sends(&out).is_empty());
+        assert!(events(&out).iter().any(
+            |e| matches!(e, HarnessEvent::ItemDelta { text, .. } if text.contains("PINEAPPLE"))
+        ));
+        assert_eq!(completed(&out), [TurnStatus::Completed]);
+    }
+
+    /// Sent before OpenCode counts the turn as running, it goes in once the
+    /// agent is seen working.
+    #[test]
+    fn opencode_steering_too_early_goes_in_later() {
+        let mut t = steerable_opencode();
+        t.steer_with("also this", Vec::new());
+        assert!(t.on_line(PROMPT_REQUIRED).is_empty());
+        let out = t.on_line(&update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": "Hm" }
+        })));
+        let sent = sends(&out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "_session/steering");
+        assert_eq!(sent[0]["params"]["prompt"][0]["text"], "also this");
+        t.on_line(r#"{"jsonrpc":"2.0","id":5,"result":{"outcome":"injected"}}"#);
+        assert_eq!(completed(&t.on_line(PROMPT_DONE)), [TurnStatus::Completed]);
+    }
+
+    /// The turn ended as the message was sent: whichever answer comes first,
+    /// the message is the same turn's next prompt.
+    #[test]
+    fn opencode_steering_too_late_becomes_the_next_prompt() {
+        for answers in [
+            [PROMPT_REQUIRED, PROMPT_DONE],
+            [PROMPT_DONE, PROMPT_REQUIRED],
+        ] {
+            let mut t = steerable_opencode();
+            t.steer_with("one more thing", Vec::new());
+            assert!(t.on_line(answers[0]).is_empty());
+            let out = t.on_line(answers[1]);
+            assert!(completed(&out).is_empty());
+            let sent = sends(&out);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["method"], "session/prompt");
+            assert_eq!(sent[0]["params"]["prompt"][0]["text"], "one more thing");
+            let out = t.on_line(
+                r#"{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}"#,
+            );
+            // One turn, with the tokens of both prompts.
+            assert!(events(&out).iter().any(|e| matches!(
+                e,
+                HarnessEvent::TurnCompleted { status: TurnStatus::Completed, usage: Some(u), .. }
+                    if u.input_tokens == 15 && u.output_tokens == 3
+            )));
+        }
+    }
+
+    #[test]
+    fn opencode_turn_waits_for_a_steering_answer() {
+        let mut t = steerable_opencode();
+        t.steer_with("quick", Vec::new());
+        assert!(t.on_line(PROMPT_DONE).is_empty());
+        let out = t.on_line(r#"{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}"#);
+        assert_eq!(completed(&out), [TurnStatus::Completed]);
+
+        // Stopping doesn't wait for an answer that never comes.
+        let mut t = steerable_opencode();
+        t.steer_with("quick", Vec::new());
+        t.on_line(PROMPT_DONE);
+        let out = t.interrupt();
+        assert_eq!(completed(&out), [TurnStatus::Interrupted]);
+        assert!(sends(&out).is_empty());
+        assert!(t.on_line(PROMPT_REQUIRED).is_empty());
+    }
+
+    /// Versions without steering refuse a second prompt while one runs.
+    #[test]
+    fn older_opencode_gets_the_message_when_the_prompt_ends() {
+        let mut t = opencode_working(Value::Null);
+        for text in ["first", "second"] {
+            let out = t.steer_with(text, Vec::new());
+            assert!(sends(&out).is_empty());
+            assert!(matches!(
+                events(&out)[..],
+                [HarnessEvent::Notice {
+                    level: NoticeLevel::Info,
+                    ..
+                }]
+            ));
+        }
+        let out = t.on_line(PROMPT_DONE);
+        assert!(completed(&out).is_empty());
+        assert_eq!(sends(&out)[0]["method"], "session/prompt");
+        assert_eq!(
+            sends(&out)[0]["params"]["prompt"][0]["text"],
+            "first\n\nsecond"
+        );
+    }
+
+    #[test]
+    fn opencode_steering_refused_or_stopped() {
+        // Refused: said once, not tried again, and sent when the prompt ends.
+        let mut t = steerable_opencode();
+        t.steer_with("this", Vec::new());
+        let out =
+            t.on_line(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"no such"}}"#);
+        assert!(matches!(
+            &events(&out)[..],
+            [HarnessEvent::Notice { level: NoticeLevel::Warning, text }] if text.contains("no such")
+        ));
+        let chunk = update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Hi" }
+        }));
+        assert!(sends(&t.on_line(&chunk)).is_empty());
+        assert_eq!(
+            sends(&t.on_line(PROMPT_DONE))[0]["method"],
+            "session/prompt"
+        );
+
+        // Stopped: the turn ends, and says the message wasn't read.
+        let mut t = steerable_opencode();
+        t.steer_with("this", Vec::new());
+        t.on_line(PROMPT_REQUIRED);
+        assert_eq!(sends(&t.interrupt())[0]["method"], "session/cancel");
+        let out = t.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#);
+        assert!(sends(&out).is_empty());
+        assert_eq!(completed(&out), [TurnStatus::Interrupted]);
+        assert!(events(&out).iter().any(
+            |e| matches!(e, HarnessEvent::Notice { text, .. } if text.contains("send it again"))
         ));
     }
 
