@@ -5,10 +5,11 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
-## Unreleased
+## 0.0.22
 
 - **Files you can click:** agents are now told to write every file they mention as a link, so you no longer have to ask for one. A click opens the file in the side panel.
 - Links to a folder show it in Finder, and links to files with spaces in their names open. Both did nothing before.
+- **Updating shows how far it is:** after "Update now" the notice stays, with the download's progress, then unpacking, installing and restarting. It used to disappear, and Agentloft restarted a few seconds later without a word. Settings ▸ About shows the same. You'll see it from the next update on.
 
 ## 0.0.21
 
