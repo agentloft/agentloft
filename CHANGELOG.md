@@ -5,6 +5,11 @@ a release's section when it offers the update. Add a line under "Unreleased"
 with the change itself, and rename that heading to the version when releasing
 (the release fails without a section for its version).
 
+## Unreleased
+
+- **Files you can click:** agents are now told to write every file they mention as a link, so you no longer have to ask for one. A click opens the file in the side panel.
+- Links to a folder show it in Finder, and links to files with spaces in their names open. Both did nothing before.
+
 ## 0.0.21
 
 - **OpenCode takes messages while it works:** "Send now" on a queued message, or Ctrl+Enter (⌘↩ on a Mac), puts it into the running turn instead of waiting for the turn to end. With an OpenCode version that can't do this yet, it gets the message as soon as it's done with the last one.

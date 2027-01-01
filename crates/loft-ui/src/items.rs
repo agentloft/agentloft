@@ -162,9 +162,15 @@ pub(crate) fn reply_text_view(
                 (Some(open), Some(store), Some(thread)) => {
                     store.update(cx, |s, cx| s.open_file(thread, open, cx));
                 }
-                // Not a local file of ours: a web or mail link opens in the
-                // browser; anything else is never handed to the system.
-                _ => crate::file_links::open_outside(url, cx),
+                // A folder is shown in Finder; a web or mail link opens in
+                // the browser; anything else is never handed to the system.
+                _ => match (!elsewhere)
+                    .then(|| crate::file_links::link_folder_target(url, &link_cwd))
+                    .flatten()
+                {
+                    Some(folder) => cx.reveal_path(&folder),
+                    None => crate::file_links::open_outside(url, cx),
+                },
             }
         })
         .image_source(local_images(cwd, source_thread, None))

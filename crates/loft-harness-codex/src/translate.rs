@@ -652,12 +652,12 @@ impl Translator {
 
     /// Standing instructions for a session with the Agentloft MCP server:
     /// "threads" are Agentloft threads (Codex otherwise reaches for its own
-    /// subagents).
-    fn developer_instructions(&self) -> Option<&'static str> {
+    /// subagents), and files are named as links.
+    fn developer_instructions(&self) -> Option<String> {
         self.auto_allow_mcp
             .iter()
             .any(|s| s == "agentloft")
-            .then_some(AGENTLOFT_INSTRUCTIONS)
+            .then(|| format!("{AGENTLOFT_INSTRUCTIONS}\n\n{}", loft_harness::FILE_LINKS))
     }
 
     fn open_thread(&mut self) -> Value {
@@ -2704,6 +2704,7 @@ mod tests {
         assert_eq!(start["method"], "thread/start");
         let text = start["params"]["developerInstructions"].as_str().unwrap();
         assert!(text.contains("spawn_thread"), "{text}");
+        assert!(text.contains(loft_harness::FILE_LINKS), "{text}");
     }
 
     #[test]

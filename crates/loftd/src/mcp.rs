@@ -76,7 +76,10 @@ pub async fn run(paths: Paths, thread_id: ThreadId) -> Result<()> {
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "agentloft", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": format!(
-                        "Agentloft tools. {BROWSER_INSTRUCTIONS} {INSTRUCTIONS} {} {}",
+                        // Files first: Claude Code cuts long instructions
+                        // short, and this matters in every thread.
+                        "{} Agentloft tools. {BROWSER_INSTRUCTIONS} {INSTRUCTIONS} {} {}",
+                        loft_harness::FILE_LINKS,
                         crate::mcp_tabs::INSTRUCTIONS,
                         crate::mcp_devices::INSTRUCTIONS,
                     ),

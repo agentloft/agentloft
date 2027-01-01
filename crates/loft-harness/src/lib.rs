@@ -16,6 +16,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+/// What every agent is told about naming files in its replies. A click on
+/// such a link opens the file in the side panel; a bare name does nothing.
+pub const FILE_LINKS: &str = "Files in replies: whenever you tell the user about a file or folder \
+they may want to open (one you made, changed or found), write it as a Markdown link to its \
+absolute path, without being asked: `[report.pdf](/full/path/report.pdf)`, with `:12` after the \
+path for a line and `%20` for a space. One click opens it in Agentloft. Link each file by itself, \
+in lists too: never a folder's path followed by bare file names, which can't be clicked.";
+
 /// Everything needed to start (or resume) one provider session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {

@@ -67,7 +67,28 @@ pub(crate) fn open_outside(url: &str, cx: &mut gpui_kit::App) {
 /// `:line[:column]`): what the side panel should be asked for. `None` for
 /// anything else (http links, missing files), which is opened the usual way.
 pub(crate) fn link_file_target(target: &str, cwd: &str) -> Option<String> {
-    file_link(target, cwd, is_file).map(|l| l.open)
+    link_target(target, cwd, is_file)
+}
+
+/// The target as it is written, or else with its `%20`s read as a URL's.
+fn link_target(target: &str, cwd: &str, is_file: impl Fn(&Path) -> bool) -> Option<String> {
+    file_link(target, cwd, &is_file)
+        .or_else(|| file_link(&percent_decode_path(target)?, cwd, &is_file))
+        .map(|l| l.open)
+}
+
+/// A Markdown link whose target is a folder on this machine, to be shown in
+/// Finder (never opened: an `.app` is a folder too).
+pub(crate) fn link_folder_target(target: &str, cwd: &str) -> Option<PathBuf> {
+    let target = target.trim();
+    let folder = |raw: &str| {
+        let relative = !raw.starts_with('/') && !raw.starts_with("~/");
+        if raw.is_empty() || raw.starts_with('#') || relative && cwd.is_empty() {
+            return None;
+        }
+        crate::items::local_image_path(raw, cwd).filter(|path| path.is_dir())
+    };
+    folder(target).or_else(|| folder(&percent_decode_path(target)?))
 }
 
 /// A Markdown link's target as a path on the computer the daemon runs on,
@@ -90,7 +111,8 @@ pub(crate) fn link_path_target(target: &str, cwd: &str) -> Option<String> {
         if target.starts_with("~/") || target.starts_with('#') || first.contains(':') {
             return None;
         }
-        target
+        decoded = percent_decode_path(target).unwrap_or_else(|| target.to_owned());
+        decoded.as_str()
     };
     // Nothing to look at: a trailing `:line` is a line, not a name.
     let path = line_suffix(target).map_or(target, |at| &target[..at]);
@@ -482,6 +504,18 @@ mod tests {
         // don't exist, so it never matches.)
         assert_eq!(link_file_target("/does/not/exist.rs", "/w/proj"), None);
         assert_eq!(link_file_target("https://pi.dev", "/w/proj"), None);
+        // A space may be written as a URL's; a name that has `%20` in it wins.
+        let clip = |p: &Path| p == Path::new("/w/other/clip one.mp4");
+        for written in ["/w/other/clip%20one.mp4", "file:///w/other/clip%20one.mp4"] {
+            assert_eq!(
+                link_target(written, "/w/proj", clip).as_deref(),
+                Some("/w/other/clip one.mp4")
+            );
+        }
+        assert_eq!(
+            link_target("a%20b", "/w/proj", |_| true).as_deref(),
+            Some("a%20b")
+        );
         // On another computer, paths and `file://` URLs are taken at their word.
         assert_eq!(
             link_path_target("/srv/app/main.rs:12", "/srv/app").as_deref(),
@@ -496,11 +530,34 @@ mod tests {
             Some("/Users/me/Application Support/shot.png")
         );
         assert_eq!(
+            link_path_target("/srv/app/my%20notes.md", "/srv/app").as_deref(),
+            Some("my notes.md")
+        );
+        assert_eq!(
             link_path_target("file:///srv/app/main.rs#L10-L20", "/srv/app").as_deref(),
             Some("main.rs")
         );
         assert_eq!(link_path_target("https://pi.dev/x", "/srv/app"), None);
         assert_eq!(link_path_target("mailto:me@x.y", "/srv/app"), None);
         assert_eq!(link_path_target("~/notes.md", "/srv/app"), None);
+    }
+
+    #[test]
+    fn a_markdown_link_to_a_folder_is_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("my source");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        let cwd = dir.path().to_string_lossy();
+        for written in [
+            folder.to_string_lossy().into_owned(),
+            format!("file://{cwd}/my%20source"),
+            "my%20source".into(),
+        ] {
+            assert_eq!(link_folder_target(&written, &cwd), Some(folder.clone()));
+        }
+        for other in ["a.txt", "nope", "https://pi.dev", "#top", ""] {
+            assert_eq!(link_folder_target(other, &cwd), None, "{other}");
+        }
     }
 }
