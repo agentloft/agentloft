@@ -532,4 +532,7 @@ pub struct AppUpdateInfo {
     /// The latest release is downloaded and checked already.
     #[serde(default)]
     pub downloaded: bool,
+    /// Bytes downloaded so far while `Request::DownloadAppUpdate` is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
 }

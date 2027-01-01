@@ -101,11 +101,23 @@ pub fn needs_idle_daemon() -> bool {
     matches!(install(), Some(Install::Windows(_) | Install::Fake))
 }
 
+/// What [`start`] is doing right now, for the progress notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStep {
+    /// Opening or unpacking the downloaded disk image or archive.
+    Unpacking,
+    /// Copying the new version into place.
+    Installing,
+    /// Launching the new version and quitting this one.
+    Restarting,
+}
+
 /// Put the release in `file` in this one's place and have it open once this
 /// process has ended: the caller quits when this succeeds. Blocking.
-pub fn start(file: &Path) -> Result<()> {
+pub fn start(file: &Path, mut on_step: impl FnMut(InstallStep)) -> Result<()> {
     match install().context("this copy of Agentloft can't be updated from here")? {
         Install::Windows(dir) => {
+            on_step(InstallStep::Restarting);
             let log = file.with_file_name("install.log");
             let mut cmd = Command::new(file);
             cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"])
@@ -115,15 +127,19 @@ pub fn start(file: &Path) -> Result<()> {
             spawn(cmd)
         }
         Install::Mac(app) => {
-            replace_bundle(file, app)?;
+            replace_bundle(file, app, &mut on_step)?;
+            on_step(InstallStep::Restarting);
             relaunch(Path::new("/usr/bin/open"), Some(app))
         }
         Install::Linux(prefix) => {
-            run_install_script(file, prefix)?;
+            run_install_script(file, prefix, &mut on_step)?;
+            on_step(InstallStep::Restarting);
             relaunch(&prefix.join("share/agentloft/bin/agentloft"), None)
         }
         Install::Fake => {
+            on_step(InstallStep::Installing);
             std::fs::copy(file, file.with_file_name("installed"))?;
+            on_step(InstallStep::Restarting);
             Ok(())
         }
     }
@@ -163,13 +179,14 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
 }
 
 /// Copy the bundle in `dmg` beside `app`, then swap the two.
-fn replace_bundle(dmg: &Path, app: &Path) -> Result<()> {
+fn replace_bundle(dmg: &Path, app: &Path, on_step: &mut impl FnMut(InstallStep)) -> Result<()> {
     let folder = app.parent().context("the app has no folder")?;
     let name = app.file_name().context("the app has no name")?;
     let beside = |state: &str| folder.join(format!(".{}.{state}", name.to_string_lossy()));
     let (new, old) = (beside("new"), beside("old"));
     let mount = dmg.with_file_name("mounted");
     std::fs::create_dir_all(&mount)?;
+    on_step(InstallStep::Unpacking);
     run(
         Command::new("/usr/bin/hdiutil")
             .args([
@@ -184,6 +201,7 @@ fn replace_bundle(dmg: &Path, app: &Path) -> Result<()> {
         "open the download",
     )?;
     let _ = std::fs::remove_dir_all(&new);
+    on_step(InstallStep::Installing);
     let copied = run(
         Command::new("/usr/bin/ditto")
             .arg(mount.join("Agentloft.app"))
@@ -223,10 +241,15 @@ fn swap(new: &Path, current: &Path, old: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_install_script(archive: &Path, prefix: &Path) -> Result<()> {
+fn run_install_script(
+    archive: &Path,
+    prefix: &Path,
+    on_step: &mut impl FnMut(InstallStep),
+) -> Result<()> {
     let dir = archive.with_file_name("unpacked");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
+    on_step(InstallStep::Unpacking);
     run(
         Command::new("tar")
             .arg("-xzf")
@@ -235,6 +258,7 @@ fn run_install_script(archive: &Path, prefix: &Path) -> Result<()> {
             .arg(&dir),
         "unpack the download",
     )?;
+    on_step(InstallStep::Installing);
     let done = run(
         Command::new("/bin/sh")
             .arg(dir.join("agentloft/install.sh"))
@@ -308,7 +332,7 @@ mod tests {
             "make a test image",
         )
         .unwrap();
-        replace_bundle(&dmg, &app).unwrap();
+        replace_bundle(&dmg, &app, &mut |_| {}).unwrap();
         let now = std::fs::read_to_string(app.join("Contents/MacOS/agentloft")).unwrap();
         assert_eq!(now, "2");
         assert_eq!(std::fs::read_dir(app.parent().unwrap()).unwrap().count(), 1);
@@ -356,7 +380,7 @@ mod tests {
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "1").unwrap();
         assert_eq!(locate(&exe), Some(Install::Linux(prefix.clone())));
-        run_install_script(&archive, &prefix).unwrap();
+        run_install_script(&archive, &prefix, &mut |_| {}).unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "2");
     }
 }

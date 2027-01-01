@@ -15,16 +15,20 @@
 //! (`loft_client::update`). A browser only says there is a newer version:
 //! the update belongs to the computer Agentloft runs on.
 
+use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FontWeight, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use loft_config::{SettingValue, UpdateMode};
 use loft_protocol::{AppUpdateInfo, ReleaseNotes, Request, Response};
@@ -44,16 +48,42 @@ const JUST_LAUNCHED: Duration = Duration::from_secs(20);
 #[cfg(not(target_arch = "wasm32"))]
 const IDLE_CHECK: Duration = Duration::from_secs(10);
 
+/// How often to ask the daemon for bytes downloaded so far.
+const PROGRESS_POLL: Duration = Duration::from_millis(200);
+
+// A browser never installs.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStage {
+    Preparing,
+    Unpacking,
+    Installing,
+    Restarting,
+}
+
 // A browser never installs.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Idle,
     Checking,
-    Downloading,
+    Downloading {
+        /// Bytes written so far (`None` before the daemon reports progress).
+        done: Option<u64>,
+        /// Total expected size from the release metadata.
+        total: Option<u64>,
+        /// Installing right after download (user clicked Update now, or
+        /// auto-install on launch), rather than a quiet background download.
+        installing: bool,
+    },
     /// Downloaded; installing waits for running agents to finish.
     Waiting(PathBuf),
-    Installing,
+    Installing(InstallStage),
+}
+
+struct ToastHandle {
+    generation: u64,
+    window: AnyWindowHandle,
 }
 
 /// What has to outlast a restart (`<home>/updates/state.json`).
@@ -84,6 +114,11 @@ pub struct Updates {
     looping: bool,
     /// When a check last got an answer.
     checked: Option<Instant>,
+    /// Polls `CheckAppUpdate` while a download runs so progress updates live.
+    download_poll: Option<Task<()>>,
+    /// The window currently showing [`ReleaseToast`], if still open.
+    toast: Option<ToastHandle>,
+    next_toast_generation: u64,
 }
 
 struct Shared(Entity<Updates>);
@@ -157,6 +192,9 @@ pub fn shared(cx: &mut App) -> Entity<Updates> {
         noticed: None,
         looping: false,
         checked: None,
+        download_poll: None,
+        toast: None,
+        next_toast_generation: 0,
     });
     cx.set_global(Shared(updates.clone()));
     updates
@@ -392,7 +430,131 @@ impl Updates {
         };
         self.noticed = Some(version);
         self.saved.later = None;
-        release_toast(cx);
+        self.show_toast(cx);
+    }
+
+    fn show_toast(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = crate::windows::front(cx) else {
+            return;
+        };
+        let prev = self.toast.as_ref().map(|t| t.window);
+        self.next_toast_generation += 1;
+        let generation = self.next_toast_generation;
+        self.toast = Some(ToastHandle {
+            generation,
+            window: target,
+        });
+        cx.defer(move |cx| {
+            if let Some(prev) = prev
+                && prev != target
+            {
+                let _ = prev.update(cx, |_, window, cx| {
+                    window.remove_notification::<ReleaseToast>(cx);
+                });
+            }
+            let pushed = target.update(cx, |_, window, cx| {
+                let updates = shared(cx);
+                let view = cx.new(|cx| {
+                    cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+                    UpdateToastView { updates }
+                });
+                let note = Notification::new()
+                    .id::<ReleaseToast>()
+                    .autohide(false)
+                    .on_close(move |_, cx| {
+                        cx.defer(move |cx| {
+                            shared(cx).update(cx, |u, _| {
+                                if u.toast.as_ref().is_some_and(|t| t.generation == generation) {
+                                    u.toast = None;
+                                }
+                            });
+                        });
+                    })
+                    .content(move |_, _, _| view.clone().into_any_element());
+                window.push_notification(note, cx);
+            });
+            if pushed.is_err() {
+                shared(cx).update(cx, |u, _| {
+                    if u.toast.as_ref().is_some_and(|t| t.generation == generation) {
+                        u.toast = None;
+                    }
+                });
+            }
+        });
+    }
+
+    /// Make sure the update toast is open in the front window (if it already
+    /// is, keep it in place so it transitions cleanly without flickering).
+    fn ensure_toast(&mut self, cx: &mut Context<Self>) {
+        let front = crate::windows::front(cx);
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| front.is_none() || Some(t.window) == front)
+        {
+            return;
+        }
+        self.show_toast(cx);
+    }
+
+    fn close_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast = None;
+        close_release_toast(cx);
+    }
+
+    fn poll_download(&mut self, store: Entity<AppStore>, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROGRESS_POLL).await;
+                let client = this
+                    .update(cx, |this, cx| {
+                        matches!(
+                            this.phase,
+                            Phase::Downloading { .. } | Phase::Installing(InstallStage::Preparing)
+                        )
+                        .then(|| store.read(cx).client())
+                        .flatten()
+                    })
+                    .ok()
+                    .flatten();
+                let Some(client) = client else {
+                    break;
+                };
+                if let Ok(Response::AppUpdate { update }) = client
+                    .request(Request::CheckAppUpdate { force: false })
+                    .await
+                {
+                    let keep_going = this.update(cx, |this, cx| match &mut this.phase {
+                        Phase::Downloading { done, total, .. } => {
+                            let next_done = update.downloaded_bytes;
+                            let next_total = update.download_size.or(*total);
+                            if *done != next_done || *total != next_total {
+                                *done = next_done;
+                                *total = next_total;
+                                this.changed(cx);
+                            }
+                            true
+                        }
+                        Phase::Installing(InstallStage::Preparing) => {
+                            if let Some(bytes) = update.downloaded_bytes {
+                                this.phase = Phase::Downloading {
+                                    done: Some(bytes),
+                                    total: update.download_size,
+                                    installing: true,
+                                };
+                                this.changed(cx);
+                            }
+                            true
+                        }
+                        _ => false,
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        break;
+                    }
+                }
+            }
+        });
+        self.download_poll = Some(task);
     }
 
     /// Fetch the release (the daemon answers at once if it already has),
@@ -405,32 +567,59 @@ impl Updates {
             return;
         }
         let Some(store) = self.store(cx) else { return };
-        self.phase = Phase::Downloading;
+        let already_downloaded = self.info.as_ref().is_some_and(|i| i.downloaded);
+        let total = self.info.as_ref().and_then(|i| i.download_size);
+        self.phase = if install && already_downloaded {
+            Phase::Installing(InstallStage::Preparing)
+        } else {
+            Phase::Downloading {
+                done: None,
+                total,
+                installing: install,
+            }
+        };
         self.error = None;
+        if install {
+            self.ensure_toast(cx);
+        }
+        self.poll_download(store.clone(), cx);
         self.changed(cx);
         request_in(
             &store,
             Request::DownloadAppUpdate { version },
             cx,
             move |this, result, cx| {
-                this.phase = Phase::Idle;
+                this.download_poll = None;
+                let should_install = install
+                    || matches!(
+                        this.phase,
+                        Phase::Downloading {
+                            installing: true,
+                            ..
+                        } | Phase::Installing(_)
+                    );
                 match result {
                     Ok(Response::AppUpdateReady { path, .. }) => {
                         if let Some(info) = &mut this.info {
                             info.downloaded = true;
+                            info.downloaded_bytes = None;
                         }
-                        if install {
+                        if should_install {
                             this.install(PathBuf::from(path), cx);
                         } else {
                             // Fetched just now, not last time: however
                             // quick that was, it is offered, not installed.
+                            this.phase = Phase::Idle;
                             this.follow(false, cx);
                         }
                     }
-                    Ok(_) => {}
-                    Err(err) if install => this.fail(err.message, cx),
+                    Ok(_) => {
+                        this.phase = Phase::Idle;
+                    }
+                    Err(err) if should_install => this.fail(err.message, cx),
                     // Tried again at the next check.
                     Err(err) => {
+                        this.phase = Phase::Idle;
                         tracing::warn!(err = %err.message, "update not downloaded");
                         this.error = Some(err.message);
                     }
@@ -442,16 +631,24 @@ impl Updates {
 
     /// The user wants it now.
     pub fn update_now(&mut self, cx: &mut Context<Self>) {
-        close_release_toast(cx);
-        if self.installable() {
-            self.download(true, cx);
-        } else if let Some(url) = self.info.as_ref().and_then(|i| i.url.clone()) {
-            crate::file_links::open_outside(&url, cx);
+        if !self.installable() {
+            self.close_toast(cx);
+            if let Some(url) = self.info.as_ref().and_then(|i| i.url.clone()) {
+                crate::file_links::open_outside(&url, cx);
+            }
+            return;
         }
+        if let Phase::Downloading { installing, .. } = &mut self.phase {
+            *installing = true;
+            self.ensure_toast(cx);
+            self.changed(cx);
+            return;
+        }
+        self.download(true, cx);
     }
 
     pub fn later(&mut self, cx: &mut Context<Self>) {
-        close_release_toast(cx);
+        self.close_toast(cx);
         if let Some(version) = self.available().map(str::to_owned) {
             self.noticed = Some(version.clone());
             self.saved.later = Some((version, now_ms() + LATER_MS));
@@ -460,7 +657,7 @@ impl Updates {
     }
 
     pub fn skip(&mut self, cx: &mut Context<Self>) {
-        close_release_toast(cx);
+        self.close_toast(cx);
         let Some(version) = self.available().map(str::to_owned) else {
             return;
         };
@@ -479,7 +676,7 @@ impl Updates {
         };
         self.set(&["updates", "mode"], value, cx);
         match mode {
-            UpdateMode::Off => close_release_toast(cx),
+            UpdateMode::Off => self.close_toast(cx),
             _ => self.check(false, cx),
         }
     }
@@ -499,14 +696,17 @@ impl Updates {
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if matches!(self.phase, Phase::Waiting(_)) {
             self.phase = Phase::Idle;
+            self.close_toast(cx);
             self.changed(cx);
         }
     }
 
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         tracing::warn!(%message, "update failed");
+        self.download_poll = None;
         self.phase = Phase::Idle;
         self.error = Some(message.clone());
+        self.close_toast(cx);
         self.changed(cx);
         in_front_window(cx, move |window, cx| {
             window.push_notification(
@@ -520,7 +720,9 @@ impl Updates {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn install(&mut self, _: PathBuf, _: &mut Context<Self>) {}
+    fn install(&mut self, _: PathBuf, _: &mut Context<Self>) {
+        self.phase = Phase::Idle;
+    }
 
     /// Put the downloaded release in place and restart. On Windows the
     /// daemon stops first, and that waits for the agents' work.
@@ -530,8 +732,16 @@ impl Updates {
             self.replace(file, cx);
             return;
         }
-        let Some(store) = self.store(cx) else { return };
-        let first = self.phase == Phase::Idle;
+        let Some(store) = self.store(cx) else {
+            self.phase = Phase::Idle;
+            return;
+        };
+        let was_waiting = matches!(self.phase, Phase::Waiting(_));
+        if !was_waiting {
+            self.phase = Phase::Installing(InstallStage::Preparing);
+            self.ensure_toast(cx);
+            self.changed(cx);
+        }
         request_in(
             &store,
             Request::Shutdown {
@@ -542,10 +752,10 @@ impl Updates {
                 Ok(_) => this.replace(file, cx),
                 Err(err) if err.code == loft_protocol::ErrorCode::Conflict => {
                     this.phase = Phase::Waiting(file);
-                    this.changed(cx);
-                    if first {
-                        waiting_toast(cx);
+                    if !was_waiting {
+                        this.ensure_toast(cx);
                     }
+                    this.changed(cx);
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(IDLE_CHECK).await;
                         let _ = this.update(cx, |this, cx| {
@@ -564,16 +774,33 @@ impl Updates {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn replace(&mut self, file: PathBuf, cx: &mut Context<Self>) {
-        self.phase = Phase::Installing;
+        self.phase = Phase::Installing(InstallStage::Installing);
         self.saved.installing = self.available().map(str::to_owned);
         self.saved.told = false;
         self.saved.later = None;
         self.save(cx);
+        self.ensure_toast(cx);
         self.changed(cx);
-        let started = cx
-            .background_executor()
-            .spawn(async move { loft_client::update::start(&file) });
+        let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = cx.background_executor().spawn(async move {
+            let result = loft_client::update::start(&file, |step| {
+                let _ = step_tx.send(step);
+            });
+            drop(step_tx);
+            result
+        });
         cx.spawn(async move |this, cx| {
+            while let Some(step) = step_rx.recv().await {
+                let stage = match step {
+                    loft_client::update::InstallStep::Unpacking => InstallStage::Unpacking,
+                    loft_client::update::InstallStep::Installing => InstallStage::Installing,
+                    loft_client::update::InstallStep::Restarting => InstallStage::Restarting,
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.phase = Phase::Installing(stage);
+                    this.changed(cx);
+                });
+            }
             let result = started.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
@@ -590,8 +817,6 @@ impl Updates {
 // -- what the user sees ------------------------------------------------------
 
 struct ReleaseToast;
-#[cfg(not(target_arch = "wasm32"))]
-struct WaitingToast;
 
 /// Run `f` in the workspace window in front (else any).
 fn in_front_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
@@ -610,6 +835,102 @@ fn close_release_toast(cx: &mut App) {
             });
         }
     });
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 100_000_000 {
+        format!("{:.0} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else {
+        format!("{} KB", (bytes / 1_000).max(1))
+    }
+}
+
+/// Status caption, optional percentage, and optional fill fraction (0..=1)
+/// for a download in progress.
+fn download_progress(done: Option<u64>, total: Option<u64>) -> (String, Option<u32>, Option<f32>) {
+    match (done, total) {
+        (Some(done), Some(total)) if total > 0 && done >= total => {
+            ("Verifying download…".to_owned(), Some(100), Some(1.0))
+        }
+        (Some(done), Some(total)) if total > 0 && done > 0 => {
+            let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u32;
+            (
+                format!(
+                    "Downloading… {} / {}",
+                    format_size(done),
+                    format_size(total)
+                ),
+                Some(pct),
+                Some(frac),
+            )
+        }
+        (Some(done), _) if done > 0 => (format!("Downloading… {}", format_size(done)), None, None),
+        (_, Some(total)) if total > 0 => {
+            (format!("Downloading ({})…", format_size(total)), None, None)
+        }
+        _ => ("Downloading…".to_owned(), None, None),
+    }
+}
+
+fn install_stage_progress(stage: InstallStage) -> (&'static str, Option<f32>) {
+    match stage {
+        InstallStage::Preparing => ("Preparing update…", None),
+        InstallStage::Unpacking => ("Unpacking update…", None),
+        InstallStage::Installing => ("Installing update… Agentloft will restart shortly.", None),
+        InstallStage::Restarting => ("Restarting Agentloft…", Some(1.0)),
+    }
+}
+
+/// Determinate (`Some(0..=1)`) or smoothly gliding indeterminate (`None`)
+/// progress bar.
+fn progress_bar(fraction: Option<f32>, p: &Palette) -> AnyElement {
+    let accent = p.accent;
+    let border = p.border;
+    if let Some(frac) = fraction {
+        return div()
+            .w_full()
+            .h(px(4.))
+            .rounded_full()
+            .bg(border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .bg(accent)
+                    .w(relative(frac.clamp(0.0, 1.0))),
+            )
+            .into_any_element();
+    }
+    crate::spinner::looping(Duration::from_millis(1400), move |at| {
+        let span = 0.35_f32;
+        let pos = 0.5 - 0.5 * (at * std::f32::consts::TAU).cos();
+        let offset = pos * (1.0 - span);
+        div()
+            .relative()
+            .w_full()
+            .h(px(4.))
+            .rounded_full()
+            .bg(border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(offset))
+                    .w(relative(span))
+                    .rounded_full()
+                    .bg(accent),
+            )
+            .into_any_element()
+    })
+    .into_any_element()
 }
 
 /// The first few changes, as plain lines for the notification.
@@ -637,36 +958,119 @@ fn update_label(u: &Updates) -> &'static str {
     }
 }
 
-fn release_toast(cx: &mut App) {
-    in_front_window(cx, |window, cx| {
-        let updates = shared(cx);
-        let Some(version) = updates.read(cx).available().map(str::to_owned) else {
-            return;
+/// Reactive body of [`ReleaseToast`]: offers a newer release, then morphs
+/// in-place into download/install progress (or waiting for agents) once
+/// started, so clicking "Update now" gives immediate feedback.
+struct UpdateToastView {
+    updates: Entity<Updates>,
+}
+
+impl Render for UpdateToastView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let u = self.updates.read(cx);
+        let version = u.available().map(str::to_owned);
+        let updating_title = match &version {
+            Some(v) => format!("Updating to Agentloft {v}"),
+            None => "Updating Agentloft".to_owned(),
         };
-        let note = Notification::new()
-            .id::<ReleaseToast>()
-            .title(format!("Agentloft {version} is available"))
-            .with_type(NotificationType::Info)
-            .autohide(false)
-            .content(move |_, _, cx| {
-                let p = Palette::of(cx);
-                let u = updates.read(cx);
+
+        let (leading, title, body): (AnyElement, String, AnyElement) = match &u.phase {
+            Phase::Downloading {
+                done,
+                total,
+                installing: true,
+            } => {
+                let (caption, pct, fraction) = download_progress(*done, *total);
+                let body = v_flex()
+                    .pt_1p5()
+                    .gap_1p5()
+                    .child(progress_bar(fraction, &p))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(div().flex_1().min_w_0().truncate().child(caption))
+                            .when_some(pct, |row, pct| row.child(format!("{pct}%"))),
+                    )
+                    .into_any_element();
+                (
+                    Spinner::new().small().color(p.accent).into_any_element(),
+                    updating_title,
+                    body,
+                )
+            }
+            Phase::Installing(stage) => {
+                let (caption, fraction) = install_stage_progress(*stage);
+                let body = v_flex()
+                    .pt_1p5()
+                    .gap_1p5()
+                    .child(progress_bar(fraction, &p))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(caption),
+                    )
+                    .into_any_element();
+                (
+                    Spinner::new().small().color(p.accent).into_any_element(),
+                    updating_title,
+                    body,
+                )
+            }
+            Phase::Waiting(_) => {
+                let updates = self.updates.clone();
+                let body = v_flex()
+                    .pt_1()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(p.muted_foreground)
+                    .child("Agentloft restarts with the update once they're done.")
+                    .child(
+                        h_flex().child(
+                            Button::new("update-cancel")
+                                .small()
+                                .outline()
+                                .cursor_pointer()
+                                .label("Not now")
+                                .on_click(move |_, _, cx| {
+                                    updates.update(cx, |u, cx| u.cancel(cx));
+                                }),
+                        ),
+                    )
+                    .into_any_element();
+                (
+                    Icon::new(IconName::Info)
+                        .text_color(p.info)
+                        .into_any_element(),
+                    "Agents are working".to_owned(),
+                    body,
+                )
+            }
+            Phase::Idle | Phase::Checking | Phase::Downloading { .. } => {
                 let notes = u.info.as_ref().map(|i| i.notes.as_slice()).unwrap_or(&[]);
                 let (lines, more) = highlights(notes, 3);
                 let label = update_label(u);
+                let title = match &version {
+                    Some(v) => format!("Agentloft {v} is available"),
+                    None => "An update is available".to_owned(),
+                };
                 let mut buttons = h_flex().gap_1p5().pt_2().flex_wrap();
                 if !crate::host::IS_WEB {
-                    let updates = updates.clone();
+                    let updates = self.updates.clone();
                     buttons = buttons.child(
                         Button::new("update-now")
                             .small()
                             .primary()
                             .cursor_pointer()
                             .label(label)
-                            .on_click(cx.listener(move |note, _, window, cx| {
-                                note.dismiss(window, cx);
+                            .on_click(move |_, _, cx| {
                                 updates.update(cx, |u, cx| u.update_now(cx));
-                            })),
+                            }),
                     );
                 }
                 buttons = buttons.child(
@@ -678,21 +1082,20 @@ fn release_toast(cx: &mut App) {
                         .on_click(|_, window, cx| open_notes(window, cx)),
                 );
                 {
-                    let updates = updates.clone();
+                    let updates = self.updates.clone();
                     buttons = buttons.child(
                         Button::new("update-later")
                             .small()
                             .ghost()
                             .cursor_pointer()
                             .label("Later")
-                            .on_click(cx.listener(move |note, _, window, cx| {
-                                note.dismiss(window, cx);
+                            .on_click(move |_, _, cx| {
                                 updates.update(cx, |u, cx| u.later(cx));
-                            })),
+                            }),
                     );
                 }
                 if !crate::host::IS_WEB {
-                    let updates = updates.clone();
+                    let updates = self.updates.clone();
                     buttons = buttons.child(
                         Button::new("update-skip")
                             .small()
@@ -700,13 +1103,12 @@ fn release_toast(cx: &mut App) {
                             .cursor_pointer()
                             .label("Skip")
                             .tooltip("Don't offer this version again")
-                            .on_click(cx.listener(move |note, _, window, cx| {
-                                note.dismiss(window, cx);
+                            .on_click(move |_, _, cx| {
                                 updates.update(cx, |u, cx| u.skip(cx));
-                            })),
+                            }),
                     );
                 }
-                v_flex()
+                let body = v_flex()
                     .pt_1()
                     .gap_1()
                     .text_sm()
@@ -725,37 +1127,36 @@ fn release_toast(cx: &mut App) {
                         )
                     })
                     .child(buttons)
-                    .into_any_element()
-            });
-        window.push_notification(note, cx);
-    });
-}
+                    .into_any_element();
+                (
+                    Icon::new(IconName::Info)
+                        .text_color(p.info)
+                        .into_any_element(),
+                    title,
+                    body,
+                )
+            }
+        };
 
-#[cfg(not(target_arch = "wasm32"))]
-fn waiting_toast(cx: &mut App) {
-    in_front_window(cx, |window, cx| {
-        let updates = shared(cx);
-        window.push_notification(
-            Notification::new()
-                .id::<WaitingToast>()
-                .title("Agents are working")
-                .message("Agentloft restarts with the update once they're done.")
-                .with_type(NotificationType::Info)
-                .autohide(false)
-                .action(move |_, _, cx| {
-                    let updates = updates.clone();
-                    Button::new("update-cancel")
-                        .outline()
-                        .cursor_pointer()
-                        .label("Not now")
-                        .on_click(cx.listener(move |note, _, window, cx| {
-                            note.dismiss(window, cx);
-                            updates.update(cx, |u, cx| u.cancel(cx));
-                        }))
-                }),
-            cx,
-        );
-    });
+        h_flex()
+            .items_start()
+            .gap_2p5()
+            .w_full()
+            .child(div().flex_none().mt(px(2.)).child(leading))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .child(title),
+                    )
+                    .child(body),
+            )
+    }
 }
 
 fn updated_toast(version: String, notes: Option<ReleaseNotes>, cx: &mut App) {
@@ -944,16 +1345,20 @@ pub(crate) fn status(cx: &mut App) -> (String, AnyElement) {
     let version = crate::brand::VERSION;
     let latest = u.available().map(str::to_owned);
     let skipped = u.skipped();
+    let p = Palette::of(cx);
     let hint = match (&u.phase, &u.error, &u.info) {
         (Phase::Checking, ..) => "Checking for a newer version…".to_owned(),
-        (Phase::Downloading, ..) => {
-            let mb = u.info.as_ref().and_then(|i| i.download_size).unwrap_or(0) / 1_000_000;
-            format!("Downloading the update ({mb} MB)…")
+        (Phase::Downloading { done, total, .. }, ..) => {
+            let (caption, pct, _) = download_progress(*done, *total);
+            match pct {
+                Some(pct) if caption.starts_with("Downloading") => format!("{caption} ({pct}%)"),
+                _ => caption,
+            }
         }
         (Phase::Waiting(_), ..) => {
             "Agents are working. Agentloft restarts with the update once they're done.".to_owned()
         }
-        (Phase::Installing, ..) => "Installing. Agentloft will restart.".to_owned(),
+        (Phase::Installing(stage), ..) => install_stage_progress(*stage).0.to_owned(),
         (_, Some(err), _) => err.clone(),
         (_, _, Some(i)) if skipped => format!(
             "You skipped Agentloft {}. You have {}.",
@@ -991,6 +1396,35 @@ pub(crate) fn status(cx: &mut App) -> (String, AnyElement) {
             button("app-update-cancel", "Not now")
                 .outline()
                 .on_click(move |_, _, cx| updates.update(cx, |u, cx| u.cancel(cx))),
+        );
+        return (hint, row.into_any_element());
+    }
+    if let Phase::Downloading { done, total, .. } = u.phase {
+        let (_, pct, fraction) = download_progress(done, total);
+        row = row.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().w(px(90.)).child(progress_bar(fraction, &p)))
+                .when_some(pct, |r, pct| {
+                    r.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(format!("{pct}%")),
+                    )
+                }),
+        );
+        return (hint, row.into_any_element());
+    }
+    if let Phase::Installing(stage) = u.phase {
+        let (_, fraction) = install_stage_progress(stage);
+        row = row.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(Spinner::new().xsmall().color(p.accent))
+                .child(div().w(px(90.)).child(progress_bar(fraction, &p))),
         );
         return (hint, row.into_any_element());
     }
@@ -1144,5 +1578,33 @@ mod tests {
         let (lines, more) = highlights(&notes, 3);
         assert_eq!(lines, ["Fast: uses x", "Two", "Three"]);
         assert_eq!(more, 1);
+    }
+
+    #[test]
+    fn download_progress_formats_bytes_and_stages() {
+        assert_eq!(
+            download_progress(None, None),
+            ("Downloading…".into(), None, None)
+        );
+        assert_eq!(
+            download_progress(None, Some(82_400_000)),
+            ("Downloading (82.4 MB)…".into(), None, None)
+        );
+        let (caption, pct, frac) = download_progress(Some(41_200_000), Some(82_400_000));
+        assert_eq!(caption, "Downloading… 41.2 MB / 82.4 MB");
+        assert_eq!(pct, Some(50));
+        assert!((frac.unwrap() - 0.5).abs() < 1e-5);
+        assert_eq!(
+            download_progress(Some(82_400_000), Some(82_400_000)),
+            ("Verifying download…".into(), Some(100), Some(1.0))
+        );
+        assert_eq!(
+            download_progress(Some(500_000), None),
+            ("Downloading… 500 KB".into(), None, None)
+        );
+        assert_eq!(
+            install_stage_progress(InstallStage::Restarting),
+            ("Restarting Agentloft…", Some(1.0))
+        );
     }
 }

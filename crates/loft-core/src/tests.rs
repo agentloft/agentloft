@@ -5960,8 +5960,9 @@ async fn a_newer_agentloft_is_found_downloaded_and_checked() {
                 Ok(body.clone())
             })),
             // The first download arrives damaged.
-            download: Some(Arc::new(move |_, file, _| {
+            download: Some(Arc::new(move |_, file, _, on_progress| {
                 std::fs::write(file, "new")?;
+                on_progress(3);
                 let first = f.fetch_add(1, Ordering::SeqCst) == 0;
                 Ok(if first {
                     "00".repeat(32)
@@ -6003,6 +6004,96 @@ async fn a_newer_agentloft_is_found_downloaded_and_checked() {
     download("99.0.0").await.unwrap();
     assert_eq!(fetched.load(Ordering::SeqCst), 2);
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn app_update_reports_download_progress_while_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let sum = "ab".repeat(32);
+    let assets: Vec<_> = [
+        "Agentloft-macos-arm64.dmg",
+        "Agentloft-windows-x64-setup.exe",
+        "Agentloft-linux-x64.tar.gz",
+    ]
+    .iter()
+    .map(|name| {
+        serde_json::json!({
+            "name": name, "size": 100, "digest": format!("sha256:{sum}"),
+            "browser_download_url": format!(
+                "https://github.com/agentloft/agentloft/releases/download/v99.0.0/{name}"
+            ),
+        })
+    })
+    .collect();
+    let body = serde_json::json!([{
+        "tag_name": "v99.0.0", "body": "## What's new\n- Progress", "assets": assets,
+    }])
+    .to_string();
+    let (half_tx, half_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let half_tx = Arc::new(std::sync::Mutex::new(Some(half_tx)));
+    let finish_rx = Arc::new(std::sync::Mutex::new(finish_rx));
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            fetch: Some(Arc::new(move |_| Ok(body.clone()))),
+            download: Some(Arc::new(move |_, file, _, on_progress| {
+                std::fs::write(file, "half")?;
+                on_progress(42);
+                if let Some(tx) = half_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = finish_rx.lock().unwrap().recv();
+                std::fs::write(file, "done")?;
+                on_progress(100);
+                Ok("ab".repeat(32))
+            })),
+            updates_dir: dir.path().join("updates"),
+            ..Default::default()
+        },
+    );
+    let Response::AppUpdate { update } = core
+        .handle(Request::CheckAppUpdate { force: false })
+        .await
+        .unwrap()
+    else {
+        panic!("expected AppUpdate");
+    };
+    if update.download_size.is_none() {
+        return; // No release for this platform.
+    }
+    assert_eq!(update.downloaded_bytes, None);
+    let dl = {
+        let core = core.clone();
+        tokio::spawn(async move {
+            core.handle(Request::DownloadAppUpdate {
+                version: "99.0.0".into(),
+            })
+            .await
+        })
+    };
+    half_rx.await.unwrap();
+    let Response::AppUpdate { update: during } = core
+        .handle(Request::CheckAppUpdate { force: false })
+        .await
+        .unwrap()
+    else {
+        panic!("expected AppUpdate");
+    };
+    assert!(!during.downloaded);
+    assert_eq!(during.downloaded_bytes, Some(42));
+    let _ = finish_tx.send(());
+    dl.await.unwrap().unwrap();
+    let Response::AppUpdate { update: after } = core
+        .handle(Request::CheckAppUpdate { force: false })
+        .await
+        .unwrap()
+    else {
+        panic!("expected AppUpdate");
+    };
+    assert!(after.downloaded);
+    assert_eq!(after.downloaded_bytes, None);
 }
 
 #[tokio::test]

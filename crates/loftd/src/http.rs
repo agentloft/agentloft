@@ -41,13 +41,19 @@ pub(crate) fn get_text(url: &str, limit: u64) -> anyhow::Result<String> {
 }
 
 /// Write `url`'s body to `file`, up to `limit` bytes, given half an hour.
-/// Answers its SHA-256.
-pub(crate) fn download(url: &str, file: &Path, limit: u64) -> anyhow::Result<String> {
+/// Calls `on_progress` with bytes written so far and answers its SHA-256.
+pub(crate) fn download(
+    url: &str,
+    file: &Path,
+    limit: u64,
+    on_progress: &dyn Fn(u64),
+) -> anyhow::Result<String> {
     let mut response = agent(Duration::from_secs(30 * 60)).get(url).call()?;
     let mut body = response.body_mut().with_config().limit(limit).reader();
     let mut out = std::fs::File::create(file)?;
     let mut sum = sha2::Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
     loop {
         let n = body.read(&mut buf)?;
         if n == 0 {
@@ -55,6 +61,8 @@ pub(crate) fn download(url: &str, file: &Path, limit: u64) -> anyhow::Result<Str
         }
         sum.update(&buf[..n]);
         out.write_all(&buf[..n])?;
+        done += n as u64;
+        on_progress(done);
     }
     out.sync_all()?;
     Ok(sum.finalize().iter().map(|b| format!("{b:02x}")).collect())

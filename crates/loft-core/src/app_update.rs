@@ -12,12 +12,15 @@
 use crate::{Core, CoreResult, internal, lock};
 use loft_protocol::{AppUpdateInfo, ErrorBody, ErrorCode, ReleaseNotes};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Fetches a URL into a file (at most this many bytes) and answers its
-/// SHA-256 in lowercase hex.
-pub type Downloader = Arc<dyn Fn(&str, &Path, u64) -> anyhow::Result<String> + Send + Sync>;
+/// Fetches a URL into a file (at most this many bytes), calls the progress
+/// callback with bytes written so far, and answers its SHA-256 in lowercase
+/// hex.
+pub type Downloader =
+    Arc<dyn Fn(&str, &Path, u64, &dyn Fn(u64)) -> anyhow::Result<String> + Send + Sync>;
 
 /// Where Agentloft's releases are listed.
 pub const FEED: &str = "https://api.github.com/repos/agentloft/agentloft/releases?per_page=20";
@@ -56,11 +59,24 @@ struct Found {
     asset: Option<Asset>,
 }
 
+type DownloadProgress = Arc<Mutex<Option<(String, Arc<AtomicU64>)>>>;
+
 #[derive(Default)]
 pub(crate) struct AppUpdates {
     last: Mutex<Option<(Instant, Found)>>,
     /// One download at a time: a second ask waits and finds the file.
     downloading: tokio::sync::Mutex<()>,
+    /// Active download's version and bytes written so far.
+    progress: DownloadProgress,
+}
+
+/// Clears `progress` when the blocking download ends (even on error or panic).
+struct ClearProgress(DownloadProgress);
+
+impl Drop for ClearProgress {
+    fn drop(&mut self) {
+        *lock(&self.0) = None;
+    }
 }
 
 /// The "What's new" part of a release's text (the rest says how to install
@@ -171,6 +187,7 @@ fn parse(current: &str, body: &str, feed: &str) -> CoreResult<Found> {
                 .map(|(v, r)| notes(v, r)),
             download_size: asset.as_ref().map(|a| a.size),
             downloaded: false,
+            downloaded_bytes: None,
         },
         asset,
     })
@@ -220,6 +237,12 @@ impl Core {
         let Found { mut info, asset } = self.find_app_update(force).await?;
         if let (Some(version), Some(asset)) = (&info.latest, &asset) {
             info.downloaded = self.app_update_file(version, asset).is_file();
+            if !info.downloaded {
+                info.downloaded_bytes = lock(&self.app_updates.progress)
+                    .as_ref()
+                    .filter(|(v, _)| v == version)
+                    .map(|(_, bytes)| bytes.load(Ordering::Relaxed));
+            }
         }
         Ok(info)
     }
@@ -245,8 +268,12 @@ impl Core {
         if file.is_file() {
             return Ok(file);
         }
+        let bytes = Arc::new(AtomicU64::new(0));
+        *lock(&self.app_updates.progress) = Some((version.to_owned(), bytes.clone()));
+        let progress = self.app_updates.progress.clone();
         let dir = self.opts.updates_dir.clone();
         tokio::task::spawn_blocking(move || {
+            let _clear = ClearProgress(progress);
             let failed = |e: &dyn std::fmt::Display| {
                 ErrorBody::new(
                     ErrorCode::Internal,
@@ -262,7 +289,8 @@ impl Core {
             }
             std::fs::create_dir_all(folder).map_err(|e| failed(&e))?;
             let part = folder.join("download.part");
-            let done = download(&asset.url, &part, MAX_DOWNLOAD)
+            let on_progress = |done: u64| bytes.store(done, Ordering::Relaxed);
+            let done = download(&asset.url, &part, MAX_DOWNLOAD, &on_progress)
                 .map_err(|e| failed(&e))
                 .and_then(|sum| {
                     if sum.eq_ignore_ascii_case(&asset.sha256) {
